@@ -37,6 +37,9 @@ const ID_TOKEN_FILE: &str = "id-token";
 /// File holding the minted Gang bearer token (see `StoredToken`).
 const TOKEN_FILE: &str = "token";
 
+/// File holding the failure of the latest background token refresh (see `RefreshFailure`).
+const REFRESH_FAILURE_FILE: &str = "refresh-failure.json";
+
 /// File holding the identity provider's refresh token.
 const REFRESH_TOKEN_FILE: &str = "refresh-token";
 
@@ -135,6 +138,12 @@ impl ClientHome {
     #[must_use]
     pub fn refresh_token_file(&self) -> PathBuf {
         self.dir.join(REFRESH_TOKEN_FILE)
+    }
+
+    /// The record of the latest failed background token refresh.
+    #[must_use]
+    pub fn refresh_failure_file(&self) -> PathBuf {
+        self.dir.join(REFRESH_FAILURE_FILE)
     }
 
     /// The lock file that serializes the client operations which rewrite the identity files.

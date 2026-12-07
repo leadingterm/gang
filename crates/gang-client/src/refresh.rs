@@ -1,0 +1,221 @@
+//! When a stored bearer token is used as it is, when it is replaced behind the caller, and when
+//! the caller waits for its replacement, plus the record of a replacement that failed.
+//!
+//! A token passes through three zones as it ages, split by two margins before its expiry:
+//! the refresh margin (`token_refresh_margin`) and the smaller expiry margin
+//! (`token_expiry_margin`). This is the shape of `google-auth-library-java`'s `OAuth2Credentials`:
+//! a *stale* token is served while a single-flight refresh replaces it, and only an *expiring*
+//! one makes the caller wait.
+
+use gang_clock::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::options::ClientOptions;
+use crate::stored::StoredToken;
+
+/// How far a stored token has aged. Ordered from the best to the worst state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Zone {
+    /// More than the refresh margin remains: use it as it is.
+    Fresh,
+    /// Between the expiry and refresh margins: use it, and have it replaced in the background.
+    Stale,
+    /// Less than the expiry margin remains, or none: replace it before answering.
+    Expiring,
+}
+
+/// A stored token's [`Zone`] at one instant, and how long a caller may keep what it is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Freshness {
+    pub zone: Zone,
+    /// When the caller must ask again: the moment this token leaves its current zone. A caller
+    /// that caches the token until then asks again while the token can still be served at once
+    /// (from its replacement, or from itself and a refresh under way), and never presents a
+    /// token inside the expiry margin, which covers clock skew and server-side expiry.
+    pub reuse_until: Timestamp,
+}
+
+impl Freshness {
+    /// The freshness of `stored` at `now`. Both margins are capped by the configured percentage
+    /// of the token's lifetime, and the expiry margin never exceeds the refresh margin.
+    pub(crate) fn of(stored: &StoredToken, now: Timestamp, options: &ClientOptions) -> Self {
+        let lifetime = stored
+            .expires_at
+            .saturating_duration_since(stored.issued_at);
+        let cap = options.token_refresh_cap.of_duration(lifetime);
+        let refresh = options.token_refresh_margin.min(cap);
+        let expiry = options.token_expiry_margin.min(refresh);
+        let remaining = stored.expires_at.saturating_duration_since(now);
+        let (zone, reuse_until) = if remaining <= expiry {
+            (Zone::Expiring, stored.expires_at)
+        } else if remaining <= refresh {
+            (Zone::Stale, stored.expires_at - expiry)
+        } else {
+            (Zone::Fresh, stored.expires_at - refresh)
+        };
+        Self { zone, reuse_until }
+    }
+}
+
+/// What a refresh found and did.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    /// Another process is refreshing the token; nothing was done.
+    InFlight,
+    /// The stored token is fresh; nothing was done.
+    Current,
+    /// A new token was minted and stored.
+    Minted,
+}
+
+/// A failed refresh, kept in the client directory until a token is minted again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshFailure {
+    /// When the refresh failed.
+    pub at: Timestamp,
+    /// The failure and its causes, outermost first.
+    pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gang_clock::Timestamp;
+    use gang_types::{AccessToken, Percent};
+
+    use super::{Freshness, Zone};
+    use crate::options::ClientOptions;
+    use crate::stored::StoredToken;
+
+    fn stored(issued_at: Timestamp, lifetime: Duration) -> StoredToken {
+        StoredToken {
+            generation: None,
+            token: AccessToken::new("bearer"),
+            issued_at,
+            expires_at: issued_at + lifetime,
+        }
+    }
+
+    fn zone(stored: &StoredToken, now: Timestamp, options: &ClientOptions) -> Zone {
+        Freshness::of(stored, now, options).zone
+    }
+
+    fn issued() -> Timestamp {
+        Timestamp::from_unix_millis(1_000_000)
+    }
+
+    #[test]
+    fn default_margins_split_a_ten_minute_token_at_two_minutes_and_thirty_seconds() {
+        let token = stored(issued(), Duration::from_mins(10));
+        let options = ClientOptions::default();
+        let expires = token.expires_at;
+        let ms = Duration::from_millis(1);
+
+        let cases = [
+            (Duration::from_mins(2) + ms, Zone::Fresh),
+            (Duration::from_mins(2), Zone::Stale),
+            (Duration::from_secs(30) + ms, Zone::Stale),
+            (Duration::from_secs(30), Zone::Expiring),
+            (Duration::ZERO, Zone::Expiring),
+        ];
+        for (remaining, expected) in cases {
+            assert_eq!(
+                zone(&token, expires - remaining, &options),
+                expected,
+                "with {remaining:?} left"
+            );
+        }
+    }
+
+    #[test]
+    fn reuse_until_is_where_the_token_leaves_its_zone() {
+        let token = stored(issued(), Duration::from_mins(10));
+        let options = ClientOptions::default();
+        let expires = token.expires_at;
+
+        let fresh = Freshness::of(&token, issued(), &options);
+        let stale = Freshness::of(&token, expires - Duration::from_mins(1), &options);
+        let expiring = Freshness::of(&token, expires - Duration::from_secs(5), &options);
+
+        assert_eq!(fresh.reuse_until, expires - Duration::from_mins(2));
+        assert_eq!(stale.reuse_until, expires - Duration::from_secs(30));
+        assert_eq!(expiring.reuse_until, expires);
+    }
+
+    #[test]
+    fn short_lived_token_uses_the_configured_refresh_cap() {
+        let token = stored(issued(), Duration::from_secs(20));
+        let options = ClientOptions {
+            token_refresh_cap: Percent::from_percent(50),
+            token_expiry_margin: Duration::from_secs(2),
+            ..ClientOptions::default()
+        };
+        let threshold = Duration::from_secs(10);
+
+        assert_eq!(
+            zone(
+                &token,
+                token.expires_at - threshold - Duration::from_millis(1),
+                &options
+            ),
+            Zone::Fresh
+        );
+        assert_eq!(
+            zone(&token, token.expires_at - threshold, &options),
+            Zone::Stale
+        );
+    }
+
+    #[test]
+    fn expiry_margin_never_exceeds_the_refresh_margin() {
+        let token = stored(issued(), Duration::from_mins(10));
+        let options = ClientOptions {
+            token_refresh_margin: Duration::from_secs(10),
+            token_expiry_margin: Duration::from_mins(1),
+            ..ClientOptions::default()
+        };
+        let margin = Duration::from_secs(10);
+
+        // The stale zone is empty: a token is fresh until the margin, then expiring.
+        assert_eq!(
+            zone(
+                &token,
+                token.expires_at - margin - Duration::from_millis(1),
+                &options
+            ),
+            Zone::Fresh
+        );
+        assert_eq!(
+            zone(&token, token.expires_at - margin, &options),
+            Zone::Expiring
+        );
+    }
+
+    #[test]
+    fn expired_token_is_expiring_under_any_margins() {
+        let token = stored(issued(), Duration::from_mins(10));
+        let zero = ClientOptions {
+            token_refresh_margin: Duration::ZERO,
+            token_expiry_margin: Duration::ZERO,
+            ..ClientOptions::default()
+        };
+
+        assert_eq!(zone(&token, token.expires_at, &zero), Zone::Expiring);
+        assert_eq!(
+            zone(&token, token.expires_at - Duration::from_millis(1), &zero),
+            Zone::Fresh
+        );
+    }
+
+    #[test]
+    fn token_with_zero_lifetime_is_expiring() {
+        let token = stored(issued(), Duration::ZERO);
+
+        assert_eq!(
+            zone(&token, issued(), &ClientOptions::default()),
+            Zone::Expiring
+        );
+    }
+}

@@ -3,12 +3,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
-use gang_client::{BazelrcRequest, CA_FILE_NAME};
+use gang_client::{BazelrcRequest, CA_FILE_NAME, ClientError};
 
-use crate::cli::BazelrcArgs;
+use crate::cli::{BazelrcArgs, REFRESH_COMMAND};
 use crate::client_command::client;
 use crate::errors::{MainError, Result};
 use crate::output::{Line, Output, Record};
@@ -19,12 +20,49 @@ use crate::runtime;
 const REQUEST_WAIT_LABEL: &str = "reading a credential request on stdin";
 
 /// Answers the credential request read from standard input and prints the reply on standard output.
+///
+/// A token that is stale, or whose replacement timed out, is replaced by a detached process, so
+/// the answer never waits for the network.
 pub(crate) fn get(out: &Output) -> Result<ExitCode> {
     let request = read_request(out)?;
     let client = client(out)?;
-    let reply = runtime::block_on(client.get(&request))?;
-    present_reply(out, reply)?;
-    Ok(ExitCode::SUCCESS)
+    match runtime::block_on_helper(client.get(&request)) {
+        Ok(answer) => {
+            present_reply(out, answer.reply)?;
+            if answer.refresh_due {
+                start_refresh(out);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            if matches!(
+                error,
+                MainError::Client(ClientError::TokenRefreshTimedOut { .. })
+            ) {
+                start_refresh(out);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Starts `gang __refresh` detached: in its own process group, with no standard streams, so that
+/// Bazel, which waits for the helper's pipes to close, never waits for it.
+fn start_refresh(out: &Output) {
+    let started = std::env::current_exe().and_then(|program| {
+        Command::new(program)
+            .arg(REFRESH_COMMAND)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+    });
+    if let Err(error) = started {
+        out.notice(format!(
+            "cannot start the background token refresh: {error}"
+        ));
+    }
 }
 
 /// Prints the credential reply as data: Bazel reads it from stdout, so it is never styled.

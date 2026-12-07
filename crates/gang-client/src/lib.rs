@@ -31,6 +31,7 @@ mod options;
 mod proof_source;
 mod providers;
 mod rc_file;
+mod refresh;
 mod server_probe;
 mod session;
 mod setup;
@@ -51,7 +52,7 @@ pub use conflicts::{
     Conflict, ConflictReason, NOT_GANG_CONFIG, RcEdit, Writable, find_conflicts, rc_edits, writable,
 };
 pub use console::Console;
-pub use credential_helper::CredentialRequest;
+pub use credential_helper::{CredentialRequest, HelperReply};
 pub use doctor::{Doctor, Event};
 pub use doctor_report::{Check, Finding, Report, Status};
 pub use errors::{BazelError, ClientError};
@@ -59,6 +60,7 @@ pub use home::ClientHome;
 pub use options::{ClientOptions, DEFAULT_BROWSER_COMMAND};
 pub use proof_source::ProofSource;
 pub use providers::LoginProviders;
+pub use refresh::{Refresh, RefreshFailure};
 pub use server_probe::{
     ClientProbe, CredentialFault, ServerFault, ServerProbe, ServerReading, StoredLogin, pin_for,
     same_server, stored_login,

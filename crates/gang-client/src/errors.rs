@@ -234,6 +234,12 @@ pub enum ClientError {
         #[source]
         source: gang_os::RunError,
     },
+    /// Replacing a bearer token that is about to expire took longer than the helper may wait.
+    #[error("the bearer token was not renewed within {seconds} seconds")]
+    TokenRefreshTimedOut {
+        /// The time allowed, in whole seconds.
+        seconds: u64,
+    },
     /// The credential helper request from Bazel is not the expected JSON.
     #[error("the credential request is not valid")]
     CredentialRequest(#[source] serde_json::Error),
@@ -292,6 +298,9 @@ impl Fix for ClientError {
             )),
             Self::DeviceApprovalTimedOut => Some(Cow::Borrowed(
                 "run gang login again and approve its code in a browser before it expires",
+            )),
+            Self::TokenRefreshTimedOut { .. } => Some(Cow::Borrowed(
+                "run the build again, the renewal continues in the background; gang doctor checks the server",
             )),
             Self::TokenCommand { .. } => Some(Cow::Borrowed(
                 "check that the proof command exists and is executable",

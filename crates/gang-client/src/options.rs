@@ -49,10 +49,19 @@ pub struct ClientOptions {
     pub login_timeout: NonZeroDuration,
     /// The time allowed for one loopback connection to deliver its request. Must not be zero.
     pub callback_read_timeout: NonZeroDuration,
-    /// A cached bearer token is minted again once its remaining life is below this margin,
-    /// capped by `token_refresh_cap`. Zero is a valid margin.
+    /// A cached bearer token is replaced in the background once its remaining life is below this
+    /// margin, capped by `token_refresh_cap`; `gang get` still answers with it at once. Zero is a
+    /// valid margin.
     #[serde(with = "gang_types::duration")]
     pub token_refresh_margin: Duration,
+    /// A cached bearer token is replaced before `gang get` answers once its remaining life is
+    /// below this margin, never larger than the refresh margin. It also keeps Bazel from
+    /// presenting a token the server may already count as expired. Zero is a valid margin.
+    #[serde(with = "gang_types::duration")]
+    pub token_expiry_margin: Duration,
+    /// The longest `gang get` waits to replace a token inside its expiry margin, lock wait
+    /// included, before it fails. Bazel gives its credential helper ten seconds. Must not be zero.
+    pub token_refresh_deadline: NonZeroDuration,
     /// Maximum bearer-token refresh margin as a percentage of its lifetime. Defaults to 20%.
     pub token_refresh_cap: Percent,
     /// A stored ID token is fresh only while more than this margin remains. Defaults to one
@@ -90,7 +99,9 @@ impl Default for ClientOptions {
             max_error_message_chars: DEFAULT_MAX_ERROR_MESSAGE_CHARS,
             login_timeout: NonZeroDuration::from_mins(5),
             callback_read_timeout: NonZeroDuration::from_secs(5),
-            token_refresh_margin: Duration::from_mins(1),
+            token_refresh_margin: Duration::from_mins(2),
+            token_expiry_margin: Duration::from_secs(30),
+            token_refresh_deadline: NonZeroDuration::from_secs(5),
             token_refresh_cap: Percent::from_percent(20),
             id_token_refresh_margin: Duration::from_mins(1),
             browser_command: None,
@@ -130,7 +141,12 @@ mod tests {
         );
         assert_eq!(options.login_timeout, NonZeroDuration::from_mins(5));
         assert_eq!(options.callback_read_timeout, NonZeroDuration::from_secs(5));
-        assert_eq!(options.token_refresh_margin, Duration::from_mins(1));
+        assert_eq!(options.token_refresh_margin, Duration::from_mins(2));
+        assert_eq!(options.token_expiry_margin, Duration::from_secs(30));
+        assert_eq!(
+            options.token_refresh_deadline,
+            NonZeroDuration::from_secs(5)
+        );
         assert_eq!(options.token_refresh_cap, Percent::from_percent(20));
         assert_eq!(options.id_token_refresh_margin, Duration::from_mins(1));
         assert_eq!(options.browser_command, None);
@@ -156,6 +172,8 @@ mod tests {
             login_timeout: NonZeroDuration::from_secs(90),
             callback_read_timeout: NonZeroDuration::from_secs(2),
             token_refresh_margin: Duration::from_secs(30),
+            token_expiry_margin: Duration::from_secs(9),
+            token_refresh_deadline: NonZeroDuration::from_secs(3),
             token_refresh_cap: Percent::from_percent(35),
             id_token_refresh_margin: Duration::from_secs(15),
             browser_command: Some("firefox".to_owned()),
@@ -188,7 +206,12 @@ mod tests {
         assert_eq!(options.max_response_size, NonZeroBytes::mib(1));
         assert_eq!(options.callback_max_head_size, NonZeroBytes::kib(64));
         assert_eq!(options.callback_read_timeout, NonZeroDuration::from_secs(5));
-        assert_eq!(options.token_refresh_margin, Duration::from_mins(1));
+        assert_eq!(options.token_refresh_margin, Duration::from_mins(2));
+        assert_eq!(options.token_expiry_margin, Duration::from_secs(30));
+        assert_eq!(
+            options.token_refresh_deadline,
+            NonZeroDuration::from_secs(5)
+        );
         assert_eq!(options.token_refresh_cap, Percent::from_percent(20));
         assert_eq!(options.id_token_refresh_margin, Duration::from_mins(1));
         assert_eq!(

@@ -1,6 +1,7 @@
 //! The wire format of Bazel's credential helper protocol: the request Bazel writes to the helper's
 //! standard input, and the reply the helper writes to its standard output.
 
+use gang_clock::Timestamp;
 use gang_types::Url;
 use serde::Deserialize;
 
@@ -13,15 +14,34 @@ pub struct CredentialRequest {
     pub uri: Url,
 }
 
-/// The helper's reply for `token`: the authorization header and the time Bazel should stop using
-/// it. Bazel expects exactly this shape on standard output.
+/// The helper's answer to one request.
 #[must_use]
-pub fn credential_reply(token: &BearerToken) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperReply {
+    /// The JSON Bazel reads from standard output.
+    pub reply: String,
+    /// Whether the token in `reply` is stale, so a replacement is due now. The process that
+    /// prints the reply starts it (see [`crate::Client::refresh`]).
+    pub refresh_due: bool,
+}
+
+/// The helper's reply for `token`: the authorization header and the time Bazel should ask again,
+/// `expires`. Bazel caches the reply until then (`CredentialCacheExpiry`), so `expires` is chosen
+/// by the caller: before the token's own expiry, while it can still be answered from quickly.
+/// Bazel expects exactly this shape on standard output.
+#[must_use]
+pub fn credential_reply(token: &BearerToken, expires: Timestamp) -> String {
     serde_json::json!({
         "headers": {"authorization": [format!("Bearer {}", token.value.expose())]},
-        "expires": token.expires_at.to_rfc3339_seconds(),
+        "expires": round_up_to_second(expires).to_rfc3339_seconds(),
     })
     .to_string()
+}
+
+/// `instant` rounded up to a whole second, the precision of `expires`. Rounding down would have
+/// Bazel ask again just before `instant`, still inside the zone it is meant to leave.
+fn round_up_to_second(instant: Timestamp) -> Timestamp {
+    Timestamp::from_unix_millis(instant.as_unix_millis().div_ceil(1_000) * 1_000)
 }
 
 #[cfg(test)]
@@ -60,7 +80,7 @@ mod tests {
             expires_at: Timestamp::from_unix_millis(1_793_966_400_000),
         };
 
-        let reply = credential_reply(&token);
+        let reply = credential_reply(&token, token.expires_at);
 
         let parsed: serde_json::Value = serde_json::from_str(&reply).expect("reply is JSON");
 
@@ -81,21 +101,28 @@ mod tests {
         };
 
         let parsed: serde_json::Value =
-            serde_json::from_str(&credential_reply(&token)).expect("reply is JSON");
+            serde_json::from_str(&credential_reply(&token, token.expires_at))
+                .expect("reply is JSON");
 
         assert_eq!(parsed["headers"]["authorization"][0], "Bearer a\"b");
     }
 
     #[test]
-    fn reply_expiry_is_whole_seconds() {
+    fn reply_expiry_is_the_given_instant_rounded_up_to_whole_seconds() {
         let token = BearerToken {
             value: AccessToken::new("gang-token"),
-            expires_at: Timestamp::from_unix_millis(1_700_000_000_000),
+            expires_at: Timestamp::from_unix_millis(1_800_000_000_000),
         };
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(&credential_reply(&token)).expect("reply is JSON");
+        for (millis, expected) in [
+            (1_700_000_000_000, "2023-11-14T22:13:20Z"),
+            (1_700_000_000_001, "2023-11-14T22:13:21Z"),
+            (1_700_000_000_999, "2023-11-14T22:13:21Z"),
+        ] {
+            let reply = credential_reply(&token, Timestamp::from_unix_millis(millis));
+            let parsed: serde_json::Value = serde_json::from_str(&reply).expect("reply is JSON");
 
-        assert_eq!(parsed["expires"], "2023-11-14T22:13:20Z");
+            assert_eq!(parsed["expires"], expected, "for {millis}");
+        }
     }
 }
