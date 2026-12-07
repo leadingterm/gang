@@ -36,6 +36,9 @@ struct FleetQueue {
     /// Whether a hold left or a holder's reservation changed since the holds were last
     /// re-planned.
     replan: bool,
+    /// Holds this scan's re-plan displaced with nowhere to go, sorted by head. They return if
+    /// the head that took their worker starts before the tier scan, and are released otherwise.
+    parked: Vec<HeadroomHold>,
 }
 
 impl Default for FleetQueue {
@@ -49,6 +52,7 @@ impl Default for FleetQueue {
             pinned: Vec::new(),
             age_check_at: [None; PriorityTier::DISPATCH_ORDER.len()],
             replan: false,
+            parked: Vec::new(),
         }
     }
 }
@@ -641,6 +645,65 @@ impl OperationQueue {
             HeadroomRelease::Displaced => &mut events.displaced,
         };
         *count = count.saturating_add(1);
+    }
+
+    /// Takes `head`'s hold off its worker without releasing it: re-planning displaced it with
+    /// nowhere to go. Its backfill shadow goes, so the worker's leases are re-bounded.
+    pub(crate) fn park_headroom(&mut self, fleet: usize, head: QueueKey) {
+        let Some(index) = self.by_fleet.get_mut(fleet) else {
+            return;
+        };
+        let Ok(position) = index.holds.binary_search_by_key(&head, |hold| hold.head) else {
+            return;
+        };
+        let mut hold = index.holds.remove(position);
+        index.unpin(hold.worker);
+        index.replan = true;
+        if hold.shadow.take().is_some() {
+            self.released_backfills.push(hold.worker);
+        }
+        let position = index.parked.partition_point(|parked| parked.head < head);
+        index.parked.insert(position, hold);
+    }
+
+    /// The first parked head in `fleet` after `after`.
+    pub(crate) fn next_parked(&self, fleet: usize, after: Option<QueueKey>) -> Option<QueueKey> {
+        let parked = &self.by_fleet.get(fleet)?.parked;
+        let start = after.map_or(0, |after| parked.partition_point(|hold| hold.head <= after));
+        parked.get(start).map(|hold| hold.head)
+    }
+
+    /// Returns `head`'s parked hold to `worker`, keeping when it started.
+    pub(crate) fn unpark_headroom(
+        &mut self,
+        fleet: usize,
+        head: QueueKey,
+        worker: WorkerKey,
+        drain: Option<Tick>,
+    ) {
+        let Some(index) = self.by_fleet.get_mut(fleet) else {
+            return;
+        };
+        let Ok(position) = index.parked.binary_search_by_key(&head, |hold| hold.head) else {
+            return;
+        };
+        let mut hold = index.parked.remove(position);
+        hold.worker = worker;
+        hold.drain = drain;
+        let position = index.holds.partition_point(|held| held.head < head);
+        index.holds.insert(position, hold);
+        index.pin(worker, head);
+    }
+
+    /// Releases every hold still parked in `fleet` as displaced.
+    pub(crate) fn release_parked(&mut self, fleet: usize) {
+        let Some(index) = self.by_fleet.get_mut(fleet) else {
+            return;
+        };
+        for hold in index.parked.drain(..) {
+            let events = &mut self.headroom_events[hold.head.tier().dispatch_index()];
+            events.displaced = events.displaced.saturating_add(1);
+        }
     }
 
     pub(crate) fn set_headroom_tuning(

@@ -698,11 +698,11 @@ fn start_headroom(
 /// A head that cannot start on its pin moves where [`PinCandidate::precedes`] allows: to a free
 /// worker, to one a younger hold of its tier pins, or, for a Gate head with dispatch credit, to
 /// one a lower tier holds beyond its share ([`gate_preempts`]) that can move aside. The hold it
-/// takes over moves to the worker the
-/// head leaves when it can drain that worker, else to its best unheld fit; a younger hold of the
-/// head's tier with nowhere to go is released. Older heads never lose a worker to younger ones
-/// and a move needs a strictly earlier start, so pins never oscillate. A hold that stays is
-/// re-planned no later than `overdue_horizon` after its worker's projected drain.
+/// takes over moves to the worker the head leaves when it can drain that worker, else to its best
+/// unheld fit; one with nowhere to go is parked ([`return_parked_holds`]). Older heads never lose
+/// a worker to younger ones and a move needs a strictly earlier start, so pins never oscillate.
+/// A hold that stays is re-planned no later than `overdue_horizon` after its worker's projected
+/// drain.
 fn replan_holds(
     fleet: usize,
     queue: &mut OperationQueue,
@@ -769,9 +769,40 @@ fn replan_holds(
             workers,
             Some(&mut *projection),
         ) {
-            queue.clear_headroom(fleet, occupant, HeadroomRelease::Displaced);
+            queue.park_headroom(fleet, occupant);
         }
         queue.move_headroom(fleet, head, pin.key, drain);
+    }
+}
+
+/// Returns each hold [`replan_holds`] parked to its best unheld worker, while the fleet has room
+/// for it without displacing another. A returning hold needs no tier credit: it was never
+/// released.
+fn return_parked_holds(
+    fleet: usize,
+    queue: &mut OperationQueue,
+    operations: &Operations,
+    workers: &WorkerRegistry,
+    mut projection: Option<&mut Backfill<'_>>,
+) {
+    let mut after = None;
+    while let Some(head) = queue.next_parked(fleet, after) {
+        after = Some(head);
+        if !matches!(hold_room(fleet, head, queue, workers), Some(HoldRoom::Free)) {
+            continue;
+        }
+        let pin = pin_worker(
+            fleet,
+            head,
+            |_| false,
+            operations,
+            queue,
+            workers,
+            projection.as_deref_mut(),
+        );
+        if let Some(pin) = pin.filter(|pin| pin.occupied.is_none()) {
+            queue.unpark_headroom(fleet, head, pin.key, pin.fit.map(|fit| fit.at));
+        }
     }
 }
 
@@ -1136,6 +1167,23 @@ impl ScanTarget {
     }
 }
 
+/// A head that just dispatched left its hold: the holds it displaced in re-planning take their
+/// best workers again before the tier scan offers what that dispatch left to anyone else, and
+/// the parked holds that found none are released.
+fn replan_after_heads(
+    fleet: usize,
+    queue: &mut OperationQueue,
+    operations: &Operations,
+    workers: &WorkerRegistry,
+    mut backfill: Option<&mut Backfill<'_>>,
+) {
+    if queue.take_replan(fleet) {
+        replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
+        return_parked_holds(fleet, queue, operations, workers, backfill);
+    }
+    queue.release_parked(fleet);
+}
+
 pub(crate) fn scan_queue(
     target: ScanTarget,
     scan_limit: usize,
@@ -1180,11 +1228,7 @@ pub(crate) fn scan_queue(
             out.push(assignment);
         }
     }
-    // A head that just dispatched left its hold: the holds it displaced in re-planning take their
-    // best workers again before the tier scan offers what that dispatch left to anyone else.
-    if queue.take_replan(fleet) {
-        replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
-    }
+    replan_after_heads(fleet, queue, operations, workers, backfill.as_deref_mut());
     let mut skipped = 0_usize;
     let mut saw_feasible = [false; 2];
     let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
@@ -2243,6 +2287,62 @@ mod tests {
         );
         assert!(
             fleet.queue.held_by(0, background).is_some(),
+            "Background keeps waiting"
+        );
+    }
+
+    /// As above, but the older head's own worker is too small for the younger, and so is every
+    /// other: re-planning cannot move the younger's hold, so it parks it. Once the older
+    /// dispatches, that hold still returns to the room left on the freed worker before the tier
+    /// scan, so Background cannot take it.
+    #[test]
+    fn a_hold_displaced_with_nowhere_to_go_returns_before_lower_tiers_scan() {
+        let (mut fleet, keys) = PinFleet::sized(&[3_000, 8_000, 3_000, 3_000]);
+        fleet.run(keys[0], resources(3_000, 1, 1), 100);
+        let freed = fleet.run(keys[1], resources(8_000, 1, 1), 200);
+        fleet.run(keys[2], resources(3_000, 1, 1), 900);
+        fleet.run(keys[3], resources(3_000, 1, 1), 950);
+        let older = fleet.admit(100, resources(2_000, 1, 1));
+        let younger = fleet.admit(100, resources(4_000, 1, 1));
+        let background = fleet.admit(10, resources(4_000, 1, 1));
+        fleet.at = now(31);
+        assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
+        assert_eq!(
+            [older, younger].map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1])]
+        );
+        let attempt = fleet.attempts.lookup_id(&freed).unwrap();
+        let reservation = fleet.attempts.get(attempt).unwrap().reservation;
+        fleet
+            .workers
+            .on_attempt_aborted(
+                keys[1],
+                reservation,
+                qos::PriorityTier::Background,
+                false,
+                0,
+            )
+            .unwrap();
+        for _ in 1..qos::PriorityTier::Interactive.dispatch_weight() {
+            fleet.queue.record_dispatch(0, 100);
+        }
+        fleet.at = now(40);
+        let placed = fleet.scan(ScanTarget::Fleet(0));
+        let started: Vec<_> = placed
+            .iter()
+            .map(|assignment| (assignment.operation, assignment.worker))
+            .collect();
+        assert_eq!(
+            started,
+            [(older.key, keys[1]), (younger.key, keys[1])],
+            "the younger's hold returns to the room left on the freed worker, so the younger \
+             starts there, not the Background action"
+        );
+        assert!(
+            fleet
+                .ops
+                .get(background.key)
+                .is_some_and(|op| op.stage == OperationStage::Queued),
             "Background keeps waiting"
         );
     }
