@@ -2581,29 +2581,27 @@ mod harness {
             "interactive worker released",
             true,
         );
+        // With two hold slots, Gate and Interactive have one each: the Interactive hold is within
+        // its share, so the waiting Gate head cannot preempt it.
         assert_eq!(
-            running_attempt(&sim, gate).0,
+            running_attempt(&sim, interactive).0,
             worker,
-            "the waiting Gate head outranks the Interactive hold and takes the freed worker"
+            "the Interactive head takes the worker its hold drained"
         );
         assert_eq!(
-            sim.scheduler
-                .operations()
-                .get(interactive)
-                .expect("large")
-                .stage,
+            sim.scheduler.operations().get(gate).expect("gate").stage,
             OperationStage::Queued
         );
         assert_eq!(
             sim.scheduler
                 .queue()
                 .headrooms(0)
-                .find_map(|(head, pinned)| (head.key == interactive).then_some(pinned)),
+                .find_map(|(head, pinned)| (head.key == gate).then_some(pinned)),
             Some(gate_worker),
-            "the Interactive hold takes the worker the Gate head left"
+            "the Gate head keeps draining its own worker"
         );
         let events = sim.headroom[PriorityTier::Interactive.dispatch_index()];
-        assert_eq!((events.displaced, events.repinned), (0, 1));
+        assert_eq!((events.displaced, events.repinned), (0, 0));
         sim.run_to_quiescence();
     }
 
@@ -2732,10 +2730,16 @@ mod harness {
         );
         sim.advance_clock(1_000, false);
         release_compute(&mut sim, held, long);
+        // With two hold slots, Gate and Interactive have one each: the aged Interactive hold is
+        // within its share, so the waiting Gate head cannot preempt it.
         assert_eq!(
-            running_attempt(&sim, gate).0,
+            running_attempt(&sim, interactive).0,
             held,
-            "at 261 s the drained worker goes to the Gate head, which outranks the aged hold"
+            "at 261 s the drained worker goes to the aged Interactive hold's head"
+        );
+        assert_eq!(
+            sim.scheduler.operations().get(gate).expect("gate").stage,
+            OperationStage::Queued
         );
         sim.run_to_quiescence();
     }
@@ -3524,17 +3528,18 @@ mod harness {
     /// (1,260 s) and of the second (1,860 s) with at most one hold per priority tier, the rule this
     /// change replaced (measured at 8b73c74; the knob that selected it no longer exists).
     const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: [u64; 2] = [15_360, 43_200];
-    /// The shares of those the shipped rule must keep while Gate shards hold most workers: 37% and
-    /// 16%. The scenario has no jitter, so the measured 5,820 (37.9%) and 7,080 (16.4%)
+    /// The shares of those the shipped rule must keep while Gate shards hold most workers: 38% and
+    /// 24%. The scenario has no jitter, so the measured 5,880 (38.3%) and 10,440 (24.2%)
     /// core-seconds only move when the policy does; rounding down to a whole percent absorbs
     /// tie-break shifts but fails any change that costs Interactive a test.
-    const COHORT_INTERACTIVE_FLOOR_PERCENT: [u64; 2] = [37, 16];
+    const COHORT_INTERACTIVE_FLOOR_PERCENT: [u64; 2] = [38, 24];
 
     /// The Gate shard cohort with the mixed scenario's Interactive rounds queued behind it. Hold
     /// slots follow the tier dispatch weights, so Gate keeps 9 of the 12 and Interactive 3 while
-    /// both have aged blocked heads. Interactive keeps a measured floor of its throughput under one
-    /// hold per tier through each wave and finishes all of its work by 3,600 s, as it does under
-    /// one hold per tier, and the shards still start within two waves.
+    /// both have aged blocked heads, and Gate preempts no Interactive hold within that share.
+    /// Interactive keeps a measured floor of its throughput under one hold per tier through each
+    /// wave and finishes all of its work by 3,600 s, as it does under one hold per tier, and the
+    /// shards still start within two waves (the last at 1,800 s; 1,740 s without Interactive).
     #[test]
     fn a_gate_cohort_leaves_interactive_a_floor() {
         let mut fleet = DrainFleet::shard_cohort(true);
@@ -3684,9 +3689,10 @@ mod harness {
     }
 
     /// The review's eviction scenario on four workers (hold limit 3): a Gate head and two
-    /// Interactive heads hold the drains at 100, 200 and 300 s. A second Gate head ages and pins
-    /// the 200 s drain, held by the Interactive tier's first; the tier's youngest extra gives way
-    /// and the first moves to its worker, so no Interactive head is left ranking ahead of a holder.
+    /// Interactive heads hold the drains at 100, 200 and 300 s. A second Gate head ages: with
+    /// three slots Gate's share is two and Interactive's one, so the youngest Interactive hold,
+    /// beyond that share, gives way and Gate pins its drain, while the Interactive tier's first
+    /// keeps its own; no Interactive head is left ranking ahead of a holder.
     #[test]
     fn a_gate_eviction_keeps_the_interactive_first_hold() {
         let drains = [100_000, 200_000, 300_000, 400_000];
@@ -3723,7 +3729,7 @@ mod harness {
         fleet.run_until(fleet.started_ms + 60_000);
         assert_eq!(
             [late_gate, interactive[0], interactive[1]].map(|head| fleet.pinned(head)),
-            [Some(w2), Some(w3), None]
+            [Some(w3), Some(w2), None]
         );
     }
 

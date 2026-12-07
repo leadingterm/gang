@@ -7,8 +7,10 @@
   hold limit, so they drain in parallel instead of each waiting for the previous one to start;
   every aged action that cannot start takes its hold in the same scan. At the limit the hold
   slots are shared by the tier dispatch weights (Gate 10, Interactive 3, Background 1), so one
-  tier cannot keep every slot while another has aged blocked work.
-  Gate actions may take the earliest-draining worker from a lower-tier hold, which moves aside.
+  tier cannot keep every slot while another has aged blocked work. A tier's holds within its
+  share are never preempted; the slots it borrows beyond its share can be reclaimed.
+  Gate actions may take the earliest-draining worker from a lower-tier hold beyond that tier's
+  share, which moves aside.
 - Holds are re-planned every scheduling step, oldest first: any hold moves to a worker where its
   action starts strictly sooner on firm ground, never onto a guess about a late attempt. Capacity
   that frees early goes to the older of two same-tier holds, and the younger takes the older's

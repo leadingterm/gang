@@ -464,9 +464,30 @@ fn hold_room(
     victim.map(HoldRoom::Evict)
 }
 
-/// Whether a Gate `head` may pin a worker that `holder` pins for a lower tier.
-fn gate_outranks(head: QueueKey, holder: QueueKey) -> bool {
-    head.tier().is_gate() && holder.tier() < head.tier()
+/// Whether a Gate `head` may pin the worker `holder` pins for a lower tier: only when that hold
+/// is beyond its tier's [`hold_shares`] share, counting `head`'s tier as demanding. A tier's
+/// holds within its share are its guarantee and are never preempted; the ones beyond it, its
+/// youngest, borrow slots other tiers may reclaim.
+fn gate_preempts(
+    fleet: usize,
+    head: QueueKey,
+    holder: QueueKey,
+    queue: &OperationQueue,
+    workers: &WorkerRegistry,
+) -> bool {
+    if !head.tier().is_gate() || holder.tier() >= head.tier() {
+        return false;
+    }
+    let holds = queue.holds_by_tier(fleet);
+    let mut demand = holds.map(|count| count > 0);
+    demand[head.tier().dispatch_index()] = true;
+    let share =
+        hold_shares(fleet_hold_limit(fleet, workers), demand)[holder.tier().dispatch_index()];
+    let rank = queue
+        .headrooms(fleet)
+        .filter(|&(other, _)| other.tier() == holder.tier() && other < holder)
+        .count();
+    rank >= share
 }
 
 /// Whether `occupant`'s hold has somewhere to go when another head takes its worker: `freed`,
@@ -616,9 +637,9 @@ fn pin_worker<'a>(
 /// Starts `head`'s hold on the worker it is projected to fit first.
 ///
 /// Every blocked head may hold one worker, within [`hold_room`]. It may pin the worker of the
-/// hold it evicts, and a Gate head a worker held for a lower tier when that hold can move aside,
-/// to the evicted hold's worker or an unheld one; the hold that gives way is always the one
-/// [`hold_room`] chose.
+/// hold it evicts, and a Gate head a worker held for a lower tier beyond that tier's share
+/// ([`gate_preempts`]) when that hold can move aside, to the evicted hold's worker or an unheld
+/// one; the hold that gives way is always the one [`hold_room`] chose.
 fn start_headroom(
     fleet: usize,
     head: QueueKey,
@@ -642,7 +663,7 @@ fn start_headroom(
     let freed = victim.and_then(|victim| queue.held_by(fleet, victim));
     let may_take = |held| {
         Some(held) == victim
-            || (gate_outranks(head, held)
+            || (gate_preempts(fleet, head, held, queue, workers)
                 && can_move_aside(fleet, held, freed, operations, queue, workers))
     };
     let Some(pin) = pin_worker(
@@ -676,7 +697,8 @@ fn start_headroom(
 ///
 /// A head that cannot start on its pin moves where [`PinCandidate::precedes`] allows: to a free
 /// worker, to one a younger hold of its tier pins, or, for a Gate head with dispatch credit, to
-/// one a lower tier holds that can move aside. The hold it takes over moves to the worker the
+/// one a lower tier holds beyond its share ([`gate_preempts`]) that can move aside. The hold it
+/// takes over moves to the worker the
 /// head leaves when it can drain that worker, else to its best unheld fit; a younger hold of the
 /// head's tier with nowhere to go is released. Older heads never lose a worker to younger ones
 /// and a move needs a strictly earlier start, so pins never oscillate. A hold that stays is
@@ -707,7 +729,7 @@ fn replan_holds(
         let may_take = |held: QueueKey| {
             (held.tier() == head.tier() && held > head)
                 || (displaces
-                    && gate_outranks(head, held)
+                    && gate_preempts(fleet, head, held, queue, workers)
                     && can_move_aside(fleet, held, Some(pinned), operations, queue, workers))
         };
         let sooner = pin_worker(
@@ -1932,8 +1954,10 @@ mod tests {
         }
     }
 
+    /// A Gate head leaves a lower tier's hold within that tier's share alone and pins the next
+    /// earliest free worker: with two hold slots, Gate and Interactive have one each.
     #[test]
-    fn gate_pin_moves_an_earlier_lower_tier_hold_aside() {
+    fn gate_pin_leaves_an_in_share_hold_alone() {
         let (mut fleet, keys) = PinFleet::new(3);
         for (worker, runtime) in keys.iter().zip([100, 300, 500]) {
             fleet.run(*worker, resources(6_000, 1, 1), runtime);
@@ -1945,22 +1969,44 @@ mod tests {
         );
         let (gate, pinned) = fleet.hold(200, resources(6_000, 1, 1));
         assert_eq!(
-            pinned, keys[0],
-            "Gate outranks the Interactive hold on the earliest drain, not a later free worker"
+            pinned, keys[1],
+            "the Interactive hold is within its share, so Gate takes the next free drain"
         );
-        assert_eq!(fleet.queue.held_by(0, gate), Some(keys[0]));
-        assert_eq!(
-            fleet.queue.held_by(0, interactive),
-            Some(keys[1]),
-            "the Interactive hold moves to its next best fit instead of losing its hold"
-        );
+        assert_eq!(fleet.queue.held_by(0, gate), Some(keys[1]));
+        assert_eq!(fleet.queue.held_by(0, interactive), Some(keys[0]));
         let events =
             fleet.queue.take_headroom_events()[qos::PriorityTier::Interactive.dispatch_index()];
-        assert_eq!((events.displaced, events.repinned), (0, 1));
+        assert_eq!((events.displaced, events.repinned), (0, 0));
     }
 
-    /// At the limit, a Gate head that pins a worker held by another tier's first hold evicts the
-    /// hold [`hold_room`] chose, the tier's youngest extra, and moves the first hold aside.
+    /// Gate preempts only borrowed capacity: of two Interactive holds where Interactive's share is
+    /// one, Gate cannot take the in-share hold's earlier drain but takes the beyond-share one's,
+    /// and that hold moves to a free worker.
+    #[test]
+    fn gate_preempts_only_holds_beyond_their_tier_share() {
+        let (mut fleet, keys) = PinFleet::new(4);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        let (first, pinned) = fleet.hold(100, resources(6_000, 1, 1));
+        assert_eq!(pinned, keys[0]);
+        let borrowed = fleet.admit(100, resources(6_000, 1, 1));
+        fleet.at = now(31);
+        assert!(fleet.place(borrowed).is_none());
+        assert_eq!(fleet.queue.held_by(0, borrowed), Some(keys[1]));
+        let gate = fleet.admit(200, resources(6_000, 1, 1));
+        assert!(fleet.place(gate).is_none());
+        assert_eq!(
+            [gate, first, borrowed].map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[1]), Some(keys[0]), Some(keys[2])],
+            "with three slots Gate's share is two and Interactive's one: Gate takes the borrowed \
+             hold's drain, not the in-share one's earlier drain"
+        );
+    }
+
+    /// At the limit, a Gate head evicts the hold [`hold_room`] chose, the youngest hold of the
+    /// tier over its share, and pins that hold's worker: the Interactive tier's first is within
+    /// its share, so Gate does not take its earlier drain.
     #[test]
     fn gate_eviction_keeps_the_tier_first_hold() {
         let (mut fleet, keys) = PinFleet::new(4);
@@ -1982,18 +2028,18 @@ mod tests {
         assert!(fleet.place(gate).is_none());
         assert_eq!(
             fleet.queue.held_by(0, gate),
-            Some(keys[1]),
-            "the Gate head pins the earliest drain, held by the Interactive tier's first"
+            Some(keys[2]),
+            "the Gate head pins the evicted hold's drain; the earlier one is Interactive's own"
         );
         assert_eq!(
             fleet.queue.held_by(0, interactive[1]),
             None,
-            "the youngest Interactive extra gives way"
+            "the youngest Interactive hold, beyond its share of one, gives way"
         );
         assert_eq!(
             fleet.queue.held_by(0, interactive[0]),
-            Some(keys[2]),
-            "the Interactive tier's first moves to the evicted hold's worker"
+            Some(keys[1]),
+            "the Interactive tier's first keeps its worker"
         );
     }
 
@@ -2185,35 +2231,43 @@ mod tests {
         );
     }
 
-    /// A Gate head displaces a lower tier's hold in re-planning only with dispatch credit, like
-    /// any new Gate hold.
+    /// A Gate head displaces a lower tier's beyond-share hold in re-planning only with dispatch
+    /// credit, like any new Gate hold.
     #[test]
     fn gate_replan_displaces_only_with_credit() {
         for credited in [false, true] {
-            let (mut fleet, keys) = PinFleet::new(3);
-            for (worker, runtime) in keys.iter().zip([60, 200, 400]) {
+            let (mut fleet, keys) = PinFleet::new(4);
+            for (worker, runtime) in keys.iter().zip([60, 200, 250, 400]) {
                 fleet.run(*worker, resources(8_000, 1, 1), runtime);
             }
             let (gate, pinned) = fleet.hold(200, resources(6_000, 1, 1));
             assert_eq!(pinned, keys[0]);
-            let interactive = fleet.admit(100, resources(6_000, 1, 1));
+            let interactive =
+                [100, 100].map(|priority| fleet.admit(priority, resources(6_000, 1, 1)));
             fleet.at = now(31);
-            assert!(fleet.place(interactive).is_none());
-            assert_eq!(fleet.queue.held_by(0, interactive), Some(keys[1]));
+            for entry in interactive {
+                assert!(fleet.place(entry).is_none());
+            }
+            assert_eq!(
+                interactive.map(|entry| fleet.queue.held_by(0, entry)),
+                [Some(keys[1]), Some(keys[2])]
+            );
             if !credited {
                 for _ in 0..qos::PriorityTier::Gate.dispatch_weight() {
                     fleet.queue.record_dispatch(0, 200);
                 }
             }
+            // At 190 s Gate's 60 s blocker is a guess; the beyond-share Interactive hold's worker
+            // drains firmly at 252 s, the in-share one's at 202 s.
             fleet.at = now(190);
             assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
             let expected = if credited {
-                [Some(keys[1]), Some(keys[0])]
+                [Some(keys[2]), Some(keys[1]), Some(keys[0])]
             } else {
-                [Some(keys[0]), Some(keys[1])]
+                [Some(keys[0]), Some(keys[1]), Some(keys[2])]
             };
             assert_eq!(
-                [gate, interactive].map(|entry| fleet.queue.held_by(0, entry)),
+                [gate, interactive[0], interactive[1]].map(|entry| fleet.queue.held_by(0, entry)),
                 expected,
                 "credited: {credited}"
             );
