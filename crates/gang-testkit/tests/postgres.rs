@@ -99,6 +99,27 @@ async fn shares_only_while_held() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn servers_stay_usable_after_a_sibling_stops() -> TestResult {
+    let stopped = PostgresServer::from_env()?;
+    let survivor = PostgresServer::from_env()?;
+    drop(stopped);
+    let database = survivor.create_database().await?;
+    let (client, connection) = tokio_postgres::Config::new()
+        .host_path(survivor.socket_dir())
+        .port(survivor.port())
+        .user(SUPERUSER)
+        .dbname(&database)
+        .connect(tokio_postgres::NoTls)
+        .await?;
+    let task = tokio::spawn(connection);
+    let row = client.query_one("SELECT 1::int4", &[]).await?;
+    assert_eq!(row.get::<_, i32>(0), 1);
+    drop(client);
+    task.await??;
+    Ok(())
+}
+
 #[test]
 fn drop_stops_postmaster() -> TestResult {
     let server = PostgresServer::from_env()?;
