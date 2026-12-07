@@ -391,7 +391,6 @@ module "controller" {
 
   name                          = "${var.name}-controller"
   shape                         = local.controller_shape
-  ecs_migration_phase           = var.ecs_migration_phase
   controller_count              = var.controller_count
   subnet_ids                    = values(module.network.private_subnet_ids)
   target_groups                 = local.group && var.load_balancer != null ? module.load_balancer[0].target_groups : {}

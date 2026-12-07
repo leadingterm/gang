@@ -412,8 +412,7 @@ fn serving_current(fleet: &FleetPass, hosted: &HostedSnapshot, index: usize) -> 
                     .workers_on(&fleet.policy.name, &member.id)
                     .any(|worker| {
                         let worker = &hosted.snapshot().workers[worker];
-                        worker.protocol.is_compatible()
-                            && worker.current_build
+                        worker.current_build
                             && !worker.paused
                             && !worker.draining
                             && !worker.placement.standby

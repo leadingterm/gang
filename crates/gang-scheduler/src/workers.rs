@@ -5,7 +5,6 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use gang_spi::WorkerCacheStats;
-use gang_spi::WorkerProtocol;
 use gang_types::ActionEnvironment;
 use gang_types::ActionResources;
 use gang_types::AttemptId;
@@ -185,8 +184,6 @@ pub fn mint_random_worker_id(instance: &InstanceId) -> Result<WorkerId, WorkerId
 /// Registration payload for a newly connected worker generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRegistration {
-    /// Protocol selected by the connection route.
-    pub protocol: WorkerProtocol,
     /// Physical instance hosting this worker process.
     pub instance: Arc<InstanceId>,
     /// Fleet name the worker belongs to.
@@ -385,7 +382,6 @@ pub struct Worker {
     /// Last accepted CPU sample sequence.
     pub last_load_sample_seq: u64,
     cpu_tuning: gang_config::CpuTuning,
-    pub(crate) protocol: WorkerProtocol,
     flags: WorkerFlags,
 }
 
@@ -531,24 +527,18 @@ impl Worker {
         self.environment.as_ref()
     }
 
-    /// Whether the worker keeps its rootfs identity served: its protocol dispatches and it is not
-    /// being retired for good. Controller handoff, standby and pause are holds, not a loss of
+    /// Whether the worker keeps its rootfs identity served: it is not being retired for good.
+    /// Controller handoff, standby and pause are holds, not a loss of
     /// service, so the exact complement of [`DrainSources::is_retiring`] counts.
     #[must_use]
     pub const fn serves_work(&self) -> bool {
-        self.protocol.is_compatible() && !self.drain().is_retiring()
+        !self.drain().is_retiring()
     }
 
     /// Returns `true` when the worker's `gang_version` matches the controller's build.
     #[must_use]
     pub const fn is_current_build(&self) -> bool {
         self.flags.get(WorkerFlags::CURRENT_BUILD)
-    }
-
-    /// Returns whether this worker's protocol supports dispatch.
-    #[must_use]
-    pub const fn is_compatible(&self) -> bool {
-        self.protocol.is_compatible()
     }
 
     /// Returns `true` when this worker is configured for single-use execution.
@@ -572,8 +562,7 @@ impl Worker {
     /// Returns whether this worker can drain to an empty ledger for a headroom hold: it accepts
     /// assignments, and a single-use worker has neither started nor retired its action.
     pub(crate) fn can_drain(&self) -> bool {
-        !self.drain.blocks_assignment()
-            && self.is_compatible()
+        !self.drain().blocks_assignment()
             && (!self.is_single_use()
                 || (!self.is_single_use_exhausted() && self.inflight_attempts == 0))
     }
@@ -604,12 +593,11 @@ impl Worker {
         self.slot_ceiling() > before
     }
 
-    /// Returns `true` when the worker's flags, protocol, disk hold, and slot limit allow
+    /// Returns `true` when the worker's drain state, disk hold, and slot limit allow
     /// scheduling new work onto it (before checking an operation's fleet/resource fit).
     #[must_use]
     pub fn is_available_for_dispatch(&self) -> bool {
         !self.drain().blocks_assignment()
-            && self.is_compatible()
             && !self.has_disk_hold()
             && !self.is_cpu_blocked(PriorityTier::Gate)
             && self.has_inflight_slot()
@@ -623,7 +611,7 @@ pub struct InstanceState {
     pub generations: Vec<WorkerKey>,
     /// Persistent operator/reconciler drain intent for this physical instance.
     pub draining: bool,
-    /// Persistent cordon state (e.g. incompatible protocol replacement) for this physical instance.
+    /// Persistent cordon state (replacement) for this physical instance.
     pub cordoned: bool,
     /// Latest authoritative ledger CPU capacity fact (in millicores) reported by this instance.
     pub cpu_capacity_millicores: Option<u64>,
@@ -735,7 +723,6 @@ impl WorkerRegistry {
         let mut hosts = std::mem::take(&mut self.dispatch_hosts);
         for &key in self.fleet_workers(fleet) {
             if let Some(worker) = self.get(key)
-                && worker.is_compatible()
                 && worker.drain().can_take_slot()
                 && !worker.drain().is_standby()
             {
@@ -763,8 +750,7 @@ impl WorkerRegistry {
         let Some(worker) = self.get(key) else {
             return;
         };
-        if worker.is_compatible()
-            && worker.drain().can_take_slot()
+        if worker.drain().can_take_slot()
             && worker.drain().is_standby()
             && (hosts.len() < limit || hosts.contains(&worker.instance))
         {
@@ -999,12 +985,10 @@ impl WorkerRegistry {
         let instance_entry = self.instances.entry(instance_key).or_default();
         let instance_generation_seq = instance_entry.next_generation_seq;
         instance_entry.next_generation_seq = instance_entry.next_generation_seq.saturating_add(1);
-        if registration.protocol.is_compatible() {
-            instance_entry.cpu_capacity_millicores = Some(registration.capacity.cpu_millicores);
-            instance_entry.memory_capacity = Some(registration.capacity.memory);
-            instance_entry.disk_capacity = Some(registration.capacity.disk);
-            instance_entry.capacity_fact_seq = instance_generation_seq;
-        }
+        instance_entry.cpu_capacity_millicores = Some(registration.capacity.cpu_millicores);
+        instance_entry.memory_capacity = Some(registration.capacity.memory);
+        instance_entry.disk_capacity = Some(registration.capacity.disk);
+        instance_entry.capacity_fact_seq = instance_generation_seq;
 
         let mut drain = DrainSources::default();
         drain.set(DrainSources::INSTANCE, instance_entry.draining);
@@ -1049,7 +1033,6 @@ impl WorkerRegistry {
             pending_cpu: std::collections::VecDeque::new(),
             last_load_sample_seq: 0,
             cpu_tuning: self.cpu_tuning,
-            protocol: registration.protocol,
             flags,
         };
 
@@ -1111,7 +1094,7 @@ impl WorkerRegistry {
         cache: Option<WorkerCacheStats>,
         memory_capacity: Option<Bytes>,
     ) -> Option<bool> {
-        let (fleet, instance, gen_seq, had_hold, compatible) = {
+        let (fleet, instance, gen_seq, had_hold) = {
             let worker = self.get_mut(key)?;
             worker.last_seen = now;
             let had_hold = worker.has_disk_hold();
@@ -1124,11 +1107,10 @@ impl WorkerRegistry {
                 Arc::clone(&worker.instance),
                 worker.instance_generation_seq,
                 had_hold,
-                worker.is_compatible(),
             )
         };
 
-        if let Some(memory) = memory_capacity.filter(|_| compatible) {
+        if let Some(memory) = memory_capacity {
             let instance_key = (fleet, instance);
             let generations_to_update = if let Some(state) = self.instances.get_mut(&instance_key) {
                 if gen_seq >= state.capacity_fact_seq {
@@ -1384,7 +1366,6 @@ mod tests {
     fn registration(instance: &str, seed: u8, mem_gib: u64) -> WorkerRegistration {
         WorkerRegistration {
             effective_max_inflight: None,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new("build-x86").expect("fleet"),
             gang_version: "0.3.9".to_owned(),

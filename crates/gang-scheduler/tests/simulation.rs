@@ -207,6 +207,7 @@ mod harness {
         worker_losses: usize,
         timer_sweeps: usize,
         cordons: usize,
+        replacements: usize,
         retain_drains: usize,
         backward_wall_jumps: usize,
     }
@@ -227,6 +228,7 @@ mod harness {
             self.worker_losses += other.worker_losses;
             self.timer_sweeps += other.timer_sweeps;
             self.cordons += other.cordons;
+            self.replacements += other.replacements;
             self.retain_drains += other.retain_drains;
             self.backward_wall_jumps += other.backward_wall_jumps;
         }
@@ -417,11 +419,6 @@ mod harness {
 
             WorkerRegistration {
                 effective_max_inflight: None,
-                protocol: if stale {
-                    gang_spi::WorkerProtocol::LegacyNativeLink
-                } else {
-                    gang_spi::WorkerProtocol::NativeV1
-                },
                 instance,
                 fleet: self.fleet_name(fleet_idx),
                 gang_version: if stale {
@@ -640,6 +637,20 @@ mod harness {
             }
         }
 
+        /// Whether `entry` took `worker` through the yield of a singleton hold: the worker was held
+        /// before the step for a higher tier, in a fleet with one drainable worker.
+        fn is_singleton_yield(&self, worker: WorkerKey, entry: QueueKey) -> bool {
+            let Some(before) = self.pre_workers.get(&worker) else {
+                return false;
+            };
+            let Some(head) = before.held_head else {
+                return false;
+            };
+            PriorityTier::from_priority(entry.priority.0)
+                < PriorityTier::from_priority(head.priority.0)
+                && self.scheduler.workers().drainable_workers(before.fleet) <= 1
+        }
+
         fn verify_operation_driven_placement(&self, op_key: OperationKey) {
             let Some(op) = self.scheduler.operations().get(op_key) else {
                 return;
@@ -689,6 +700,19 @@ mod harness {
                         .headrooms(fleet)
                         .any(|(head, held)| held == worker && head.key != op_key),
                     "speculation requires a held worker"
+                );
+                return;
+            }
+            if let Some((worker, _)) = assigned
+                && self.is_singleton_yield(worker, entry)
+            {
+                // Tier credit is not observable here, so `verify_held_assignment` judges the
+                // yield; it can never bypass a regular placement.
+                assert!(
+                    expected.is_none(),
+                    "seed={} step={}: a singleton yield cannot bypass a regular placement",
+                    self.seed,
+                    self.step
                 );
                 return;
             }
@@ -998,9 +1022,16 @@ mod harness {
                 let (fleet_idx, inst) = self.instances[idx].clone();
                 let fleet_name = self.fleet_name(fleet_idx);
                 let draining = self.rng.chance(1, 2);
-                self.scheduler
-                    .set_draining(now, &fleet_name, &inst, draining, &mut self.effects)
-                    .expect("known fleet");
+                if self.rng.chance(1, 8) {
+                    self.metrics.replacements += 1;
+                    self.scheduler
+                        .replace_instance(now, &fleet_name, &inst, &mut self.effects)
+                        .expect("known fleet");
+                } else {
+                    self.scheduler
+                        .set_draining(now, &fleet_name, &inst, draining, &mut self.effects)
+                        .expect("known fleet");
+                }
             } else {
                 self.metrics.retain_drains += 1;
                 let mut entries = Vec::new();
@@ -1275,7 +1306,6 @@ mod harness {
                 .expect("assigned worker connected");
             assert!(
                 !w.drain().blocks_assignment()
-                    && w.is_compatible()
                     && !w.has_disk_hold()
                     && op.candidates.contains(w.fleet),
                 "seed={} step={} ({context}): assigned to ineligible worker {worker:?}",
@@ -1349,6 +1379,7 @@ mod harness {
             self.check_attempt_indices(context);
             self.check_operations_and_queue(context);
             self.check_snapshot_parity(context);
+            self.check_replacement_cordons(context);
             self.check_listing_parity(context);
         }
 
@@ -1591,7 +1622,6 @@ mod harness {
                 assert_eq!(ws.reserved, Some(w.ledger.reserved()));
                 assert_eq!(ws.draining, w.drain().is_draining());
                 assert_eq!(ws.current_build, w.is_current_build());
-                assert_eq!(ws.protocol.is_compatible(), w.is_compatible());
             }
             assert_eq!(self.snap.queued.len(), self.scheduler.queue().len());
             for pair in self.snap.queued.windows(2) {
@@ -1603,6 +1633,42 @@ mod harness {
                 assert!(exec.worker < self.snap.workers.len());
             }
             assert_eq!(self.snap.cordons.len(), self.scheduler.cordons().len());
+            for cordon in &self.snap.cordons {
+                assert_eq!(
+                    cordon.replacing,
+                    self.scheduler
+                        .cordons()
+                        .is_replacing(cordon.fleet, &cordon.instance),
+                    "seed={} step={} ({context}): snapshot replacing flag drift",
+                    self.seed,
+                    self.step
+                );
+            }
+        }
+
+        /// A replacement cordon is permanent: every connection of the instance stays cordoned,
+        /// draining and out of dispatch, whatever uncordon or registration happened since.
+        fn check_replacement_cordons(&self, context: &str) {
+            let workers = self.scheduler.workers();
+            for (_, worker) in workers.workers_sorted() {
+                if !self
+                    .scheduler
+                    .cordons()
+                    .is_replacing(worker.fleet, &worker.instance)
+                {
+                    continue;
+                }
+                assert!(
+                    worker.drain().is_cordoned()
+                        && worker.drain().is_draining()
+                        && worker.drain().blocks_assignment()
+                        && !worker.is_available_for_dispatch(),
+                    "seed={} step={} ({context}): worker on replacing instance {:?} is dispatchable",
+                    self.seed,
+                    self.step,
+                    worker.instance
+                );
+            }
         }
 
         fn check_listing_parity(&mut self, _context: &str) {
@@ -3293,6 +3359,11 @@ mod harness {
         assert!(totals.cancels > 40);
         assert!(totals.worker_losses > 80);
         assert!(totals.cordons > 80);
+        assert!(
+            totals.replacements > 10,
+            "replacements={}",
+            totals.replacements
+        );
         assert!(totals.retain_drains > 40);
         assert!(totals.backward_wall_jumps > 150);
     }
@@ -3936,10 +4007,14 @@ mod harness {
         let gen2 = sim
             .register_new_worker(0, Arc::clone(&inst), false, false, None)
             .expect("gen2");
-        let gen3_stale = sim
-            .register_new_worker(0, Arc::clone(&inst), true, false, None)
-            .expect("gen3 stale");
-        for wk in [gen1, gen2, gen3_stale] {
+        sim.scheduler
+            .replace_instance(sim.now(), &fleet0, &inst, &mut sim.effects)
+            .expect("replace");
+        // A generation registering while the replacement cordon holds must join it.
+        let gen3 = sim
+            .register_new_worker(0, Arc::clone(&inst), false, false, None)
+            .expect("gen3");
+        for wk in [gen1, gen2, gen3] {
             let w = sim.scheduler.workers().get(wk).expect("worker");
             assert!(
                 w.drain().is_cordoned()
@@ -3954,7 +4029,7 @@ mod harness {
             .set_draining(sim.now(), &fleet0, &inst, false, &mut sim.effects)
             .expect("set_draining");
         assert!(sim.scheduler.cordons().is_replacing(0, &inst));
-        sim.check_invariants("stale_survives_uncordon");
+        sim.check_invariants("replacement_survives_uncordon");
 
         let empty_census = Census::new(Vec::new());
         let present_census = Census::new(vec![(fleet0, Arc::clone(&inst))]);

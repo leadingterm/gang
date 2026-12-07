@@ -2643,7 +2643,6 @@ mod tests {
     ) -> WorkerRegistration {
         WorkerRegistration {
             effective_max_inflight: None,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(instance),
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: actor.scheduler.policy().expected_gang_version.clone(),

@@ -17,10 +17,10 @@ budget=480
 bundle=$(realpath "$1")
 gang=$(realpath "$2")
 shift 2
-previous=previous
+previous=n1
 if [[ ${1:-} == --previous-pair ]]; then
   case ${2:-} in
-    v035|n1) previous=$2 ;;
+    n1) previous=$2 ;;
     *) printf 'tools/e2e-gate.sh: unknown previous pair: %s\n' "${2:-}" >&2; exit 2 ;;
   esac
   shift 2

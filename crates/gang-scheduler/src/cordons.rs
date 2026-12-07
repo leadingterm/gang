@@ -1,11 +1,11 @@
-//! Controller-owned physical instance cordons, census retention, and incompatible protocol replacement.
+//! Controller-owned physical instance cordons, census retention, and replacement.
 //!
 //! Physical drain and cordon intents are keyed by `(fleet, instance)` so they apply across all
 //! overlapping worker renewal generations and persist across worker disconnects until explicitly
 //! cleared or swept by [`CordonRegistry::retain_drains`] after `grace` absence from a complete
-//! provider [`Census`]. Incompatible protocol connections (`!worker.is_compatible()`) permanently upgrade
-//! the physical instance to `replacing = true`, cordoning all generations of that instance so
-//! clearing an ordinary drain cannot un-cordon an outdated host.
+//! provider [`Census`]. A replacement permanently upgrades the physical instance to
+//! `replacing = true`, cordoning all generations of that instance so clearing an ordinary drain
+//! cannot un-cordon an outdated host.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -128,7 +128,7 @@ struct CordonEntry {
     replacing: bool,
 }
 
-/// Controller-owned registry of physical instance drains and incompatible protocol replacement cordons.
+/// Controller-owned registry of physical instance drains and replacement cordons.
 #[derive(Debug, Clone, Default)]
 pub struct CordonRegistry {
     fleets: Vec<Vec<CordonEntry>>,
@@ -185,7 +185,7 @@ impl CordonRegistry {
         self.find_entry(fleet, instance).is_some()
     }
 
-    /// Returns `true` when `(fleet, instance)` is marked for permanent incompatible protocol replacement.
+    /// Returns `true` when `(fleet, instance)` is marked for permanent replacement.
     #[must_use]
     pub fn is_replacing(&self, fleet: usize, instance: &InstanceId) -> bool {
         self.find_entry(fleet, instance)
@@ -204,8 +204,6 @@ impl CordonRegistry {
     ///
     /// - When `draining == true`, the physical intent persists across worker disconnects and
     ///   reconnects. Reissuing `draining = true` preserves any existing `absent_since` timer.
-    /// - If any connected worker generation of `(fleet, instance)` is using an incompatible protocol
-    ///   (`!worker.is_compatible()`), the entry is upgraded to `replacing = true` and cordoned.
     /// - When `draining == false`, ordinary drain intent is removed, but a `replacing = true`
     ///   cordon cannot be cleared and keeps the instance cordoned and draining.
     ///
@@ -242,8 +240,6 @@ impl CordonRegistry {
         }
 
         let (instance_arc, effective_draining, effective_replacing) = if draining {
-            let has_incompatible =
-                Self::has_incompatible_generation(workers, fleet_index, instance);
             let Some(entries) = self.fleets.get_mut(fleet_index) else {
                 return Err(CordonError::UnknownFleet {
                     fleet: fleet.clone(),
@@ -264,10 +260,7 @@ impl CordonRegistry {
                     insert_at
                 }
             };
-            let entry = &mut entries[idx];
-            if has_incompatible {
-                entry.replacing = true;
-            }
+            let entry = &entries[idx];
             (Arc::clone(&entry.id), true, entry.replacing)
         } else {
             let Ok(idx) = position else {
@@ -297,11 +290,8 @@ impl CordonRegistry {
 
     /// Synchronizes physical cordon state when `worker_key` has just registered in `workers`.
     ///
-    /// - If the newly registered worker is using an incompatible protocol (`!worker.is_compatible()`),
-    ///   marks its physical `(fleet, instance)` with `replacing = true` and drains/cordons **all**
-    ///   connected generations of that `(fleet, instance)` (including compatible peers).
-    /// - Otherwise, if `(fleet, instance)` already has an active controller cordon/drain in this
-    ///   registry, ensures `workers` reflects it on all connected generations.
+    /// If `(fleet, instance)` has an active controller cordon/drain in this registry, ensures
+    /// `workers` reflects it on all connected generations.
     ///
     /// Returns all connected [`WorkerKey`]s on the physical instance whose drain/cordon flags were
     /// applied.
@@ -310,19 +300,12 @@ impl CordonRegistry {
         worker_key: WorkerKey,
         workers: &mut WorkerRegistry,
     ) -> Vec<WorkerKey> {
-        let Some((fleet, instance, compatible)) = workers.get(worker_key).map(|worker| {
-            (
-                worker.fleet,
-                Arc::clone(&worker.instance),
-                worker.is_compatible(),
-            )
-        }) else {
+        let Some((fleet, instance)) = workers
+            .get(worker_key)
+            .map(|worker| (worker.fleet, Arc::clone(&worker.instance)))
+        else {
             return Vec::new();
         };
-
-        if !compatible {
-            return self.mark_replacing(fleet, &instance, workers);
-        }
 
         let Some(entry) = self.find_entry(fleet, &instance) else {
             return Vec::new();
@@ -463,22 +446,6 @@ impl CordonRegistry {
         Ok(self.mark_replacing(index, &Arc::new(instance.clone()), workers))
     }
 
-    fn has_incompatible_generation(
-        workers: &WorkerRegistry,
-        fleet: usize,
-        instance: &InstanceId,
-    ) -> bool {
-        workers
-            .instance_state(fleet, instance)
-            .is_some_and(|state| {
-                state.generations.iter().any(|&key| {
-                    workers
-                        .get(key)
-                        .is_some_and(|worker| !worker.is_compatible())
-                })
-            })
-    }
-
     fn search(&self, fleet: usize, instance: &InstanceId) -> Result<usize, usize> {
         let Some(entries) = self.fleets.get(fleet) else {
             return Err(0);
@@ -498,7 +465,6 @@ mod tests {
 
     use gang_clock::Timestamp;
     use gang_spi::FleetInstance;
-    use gang_spi::WorkerProtocol;
     use gang_types::{
         ActionResources, Bytes, FleetActionPolicy, FleetProperties, InstanceLifecycle, Isa,
         Resources,
@@ -542,7 +508,6 @@ mod tests {
         fleet: &str,
         instance: &str,
         seed: u8,
-        protocol: WorkerProtocol,
     ) -> WorkerKey {
         workers
             .register(
@@ -551,7 +516,6 @@ mod tests {
                 false,
                 WorkerRegistration {
                     effective_max_inflight: None,
-                    protocol,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                     fleet: FleetName::try_new(fleet).expect("fleet"),
                     gang_version: CURRENT_VERSION.to_owned(),
@@ -606,17 +570,10 @@ mod tests {
         let alpha = FleetName::try_new("alpha").expect("alpha");
         let host = InstanceId::try_new("i-host").expect("host");
 
-        let gen1 = register_worker(&mut workers, "alpha", "i-host", 1, WorkerProtocol::NativeV1);
-        let gen2 = register_worker(&mut workers, "alpha", "i-host", 2, WorkerProtocol::NativeV1);
-        let peer_other_instance = register_worker(
-            &mut workers,
-            "alpha",
-            "i-other",
-            3,
-            WorkerProtocol::NativeV1,
-        );
-        let peer_other_fleet =
-            register_worker(&mut workers, "beta", "i-host", 4, WorkerProtocol::NativeV1);
+        let gen1 = register_worker(&mut workers, "alpha", "i-host", 1);
+        let gen2 = register_worker(&mut workers, "alpha", "i-host", 2);
+        let peer_other_instance = register_worker(&mut workers, "alpha", "i-other", 3);
+        let peer_other_fleet = register_worker(&mut workers, "beta", "i-host", 4);
 
         let affected = cordons
             .set_draining(&alpha, &host, true, &mut workers)
@@ -647,7 +604,7 @@ mod tests {
         assert_eq!(workers.worker_count(), 2);
         assert!(cordons.contains(0, &host));
 
-        let gen3 = register_worker(&mut workers, "alpha", "i-host", 5, WorkerProtocol::NativeV1);
+        let gen3 = register_worker(&mut workers, "alpha", "i-host", 5);
         assert!(
             cordons
                 .on_worker_registered(gen3, &mut workers)
@@ -681,7 +638,7 @@ mod tests {
         assert!(affected.is_empty());
         assert_eq!(cordons.len(), 1);
 
-        let w = register_worker(&mut workers, "alpha", "i-cold", 1, WorkerProtocol::NativeV1);
+        let w = register_worker(&mut workers, "alpha", "i-cold", 1);
         cordons.on_worker_registered(w, &mut workers);
         assert!(workers.get(w).expect("w").drain().is_draining());
         assert!(!workers.get(w).expect("w").is_available_for_dispatch());
@@ -708,7 +665,7 @@ mod tests {
         let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
         let fleet = FleetName::try_new("alpha").expect("fleet");
         let host = InstanceId::try_new("i-host").expect("host");
-        let worker = register_worker(&mut workers, "alpha", "i-host", 1, WorkerProtocol::NativeV1);
+        let worker = register_worker(&mut workers, "alpha", "i-host", 1);
         cordons
             .replace(&fleet, &host, &mut workers)
             .expect("replace");
@@ -718,7 +675,7 @@ mod tests {
             .expect("uncordon");
         assert!(workers.get(worker).expect("worker").drain().is_draining());
         workers.disconnect(worker);
-        let next = register_worker(&mut workers, "alpha", "i-host", 2, WorkerProtocol::NativeV1);
+        let next = register_worker(&mut workers, "alpha", "i-host", 2);
         cordons.on_worker_registered(next, &mut workers);
         assert!(
             workers
@@ -731,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_protocol_replaces_instance_and_survives_reconnect() {
+    fn replacement_cordon_survives_ordinary_uncordon_and_reconnect() {
         let cat = catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
         let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
@@ -739,27 +696,16 @@ mod tests {
         let alpha = FleetName::try_new("alpha").expect("alpha");
         let host = InstanceId::try_new("i-host").expect("host");
 
-        let cur1 = register_worker(&mut workers, "alpha", "i-host", 1, WorkerProtocol::NativeV1);
-        let cur2 = register_worker(&mut workers, "alpha", "i-host", 2, WorkerProtocol::NativeV1);
-        let other = register_worker(
-            &mut workers,
-            "alpha",
-            "i-other",
-            3,
-            WorkerProtocol::NativeV1,
-        );
+        let cur1 = register_worker(&mut workers, "alpha", "i-host", 1);
+        let cur2 = register_worker(&mut workers, "alpha", "i-host", 2);
+        let other = register_worker(&mut workers, "alpha", "i-other", 3);
 
-        let stale = register_worker(
-            &mut workers,
-            "alpha",
-            "i-host",
-            4,
-            WorkerProtocol::LegacyNativeLink,
-        );
-        let affected = cordons.on_worker_registered(stale, &mut workers);
-        assert_eq!(affected, vec![cur1, cur2, stale]);
+        let affected = cordons
+            .replace(&alpha, &host, &mut workers)
+            .expect("replace");
+        assert_eq!(affected, vec![cur1, cur2]);
 
-        for key in [cur1, cur2, stale] {
+        for key in [cur1, cur2] {
             let w = workers.get(key).expect("worker");
             assert!(w.drain().is_cordoned());
             assert!(w.drain().is_draining());
@@ -779,16 +725,15 @@ mod tests {
         let still_drained = cordons
             .set_draining(&alpha, &host, false, &mut workers)
             .expect("uncordon attempt");
-        assert_eq!(still_drained, vec![cur1, cur2, stale]);
+        assert_eq!(still_drained, vec![cur1, cur2]);
         assert!(cordons.is_replacing(0, &host));
         assert!(workers.get(cur1).expect("cur1").drain().is_cordoned());
         assert!(workers.get(cur1).expect("cur1").drain().is_draining());
 
-        // Even after disconnecting stale and reconnecting with current build, cordon stays.
-        workers.disconnect(stale);
+        // Even after disconnecting every generation and reconnecting, the cordon stays.
         workers.disconnect(cur1);
-        let reconnect =
-            register_worker(&mut workers, "alpha", "i-host", 5, WorkerProtocol::NativeV1);
+        workers.disconnect(cur2);
+        let reconnect = register_worker(&mut workers, "alpha", "i-host", 5);
         cordons.on_worker_registered(reconnect, &mut workers);
         assert!(
             workers
@@ -808,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_generation_upgrades_ordinary_drain() {
+    fn replacement_cordon_is_not_cleared_by_ordinary_drain_clear() {
         let cat = catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
         let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
@@ -816,25 +761,19 @@ mod tests {
         let alpha = FleetName::try_new("alpha").expect("alpha");
         let host = InstanceId::try_new("i-host").expect("host");
 
-        let cur = register_worker(&mut workers, "alpha", "i-host", 1, WorkerProtocol::NativeV1);
-        let stale = register_worker(
-            &mut workers,
-            "alpha",
-            "i-host",
-            2,
-            WorkerProtocol::LegacyNativeLink,
-        );
+        let cur = register_worker(&mut workers, "alpha", "i-host", 1);
 
-        // Ordinary drain upgrades to `replacing` when an incompatible generation is already connected.
         cordons
             .set_draining(&alpha, &host, true, &mut workers)
             .expect("set draining");
-        assert!(cordons.is_replacing(0, &host));
+        cordons
+            .replace(&alpha, &host, &mut workers)
+            .expect("replace");
         cordons
             .set_draining(&alpha, &host, false, &mut workers)
             .expect("cannot clear replacement");
+        assert!(cordons.is_replacing(0, &host));
         assert!(workers.get(cur).expect("cur").drain().is_cordoned());
-        assert!(workers.get(stale).expect("stale").drain().is_cordoned());
     }
 
     #[test]
@@ -849,7 +788,7 @@ mod tests {
         let grace = Duration::from_secs(10);
 
         // Active worker with self-drain (`GoingAway`) and paused state on alpha/i-host.
-        let active = register_worker(&mut workers, "alpha", "i-host", 1, WorkerProtocol::NativeV1);
+        let active = register_worker(&mut workers, "alpha", "i-host", 1);
         assert!(workers.set_going_away(active));
         assert!(workers.set_paused(active, true));
 

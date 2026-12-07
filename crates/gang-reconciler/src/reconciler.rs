@@ -109,7 +109,7 @@ impl Hosted {
 }
 
 fn rollout_ready(worker: &WorkerState) -> bool {
-    worker.protocol.is_compatible() && !worker.draining && !worker.paused
+    !worker.draining && !worker.paused
 }
 
 fn newest(a: usize, b: usize, workers: &[WorkerState]) -> usize {
@@ -466,7 +466,7 @@ impl Reconciler {
                 let replacing = worker
                     .id
                     .instance_name()
-                    .is_some_and(|id| hosted.is_replacing(index, &worker.fleet, id));
+                    .is_some_and(|id| hosted.is_replacing(index, id));
                 if replacing || (!worker.draining && !owned && !worker.placement.standby) {
                     fleet.outlook.demand.add_running(worker.running_actions);
                     let known = self.running_reservations[worker_index];
@@ -622,9 +622,7 @@ impl Reconciler {
         let (past_boot_grace, counts) = outlook;
         let hosted = self.hosted(pass, view, instance);
         let owned = pass.hosted.is_cordoned(view.index, instance.id.as_str());
-        let replacing =
-            pass.hosted
-                .is_replacing(view.index, &view.policy.name, instance.id.as_str());
+        let replacing = pass.hosted.is_replacing(view.index, instance.id.as_str());
         if owned {
             self.observations.observe_cordon(view.index, &instance.id);
         }
@@ -664,7 +662,7 @@ impl Reconciler {
             return Standing::Ordered;
         }
         if replacing {
-            Self::classify_replacement(pass, view, instance, hosted, census, plan);
+            census.replacing = census.replacing.saturating_add(1);
         }
         if !owned
             && !replacing
@@ -753,44 +751,6 @@ impl Reconciler {
                 release_first: instance.release_first,
                 stale: hosted.rootfs == Rootfs::Stale,
             });
-        }
-    }
-
-    fn classify_replacement(
-        pass: &Pass<'_>,
-        view: &FleetView<'_>,
-        instance: &FleetInstance,
-        hosted: Hosted,
-        census: &mut Census,
-        plan: &mut Plan,
-    ) {
-        census.replacing = census.replacing.saturating_add(1);
-        if hosted.serving {
-            return;
-        }
-        if let Some(worker) = hosted.worker {
-            let replacing_cordon = pass.hosted.snapshot().cordons.iter().any(|cordon| {
-                cordon.fleet == view.index
-                    && cordon.instance.as_str() == instance.id.as_str()
-                    && cordon.replacing
-            });
-            if !replacing_cordon {
-                let worker = pass
-                    .hosted
-                    .workers_on(&view.policy.name, &instance.id)
-                    .find(|&index| {
-                        !pass.hosted.snapshot().workers[index]
-                            .protocol
-                            .is_compatible()
-                    })
-                    .unwrap_or(worker);
-                plan.steps.push(PlanStep {
-                    fleet: view.index,
-                    action: Action::ReinforceDrain(
-                        pass.hosted.snapshot().workers[worker].id.clone(),
-                    ),
-                });
-            }
         }
     }
 
@@ -1022,9 +982,7 @@ impl Reconciler {
             .iter()
             .filter(|instance| {
                 instance.lifecycle == InstanceLifecycle::Terminating
-                    && pass
-                        .hosted
-                        .is_replacing(view.index, &view.policy.name, instance.id.as_str())
+                    && pass.hosted.is_replacing(view.index, instance.id.as_str())
             })
             .count()
             .saturating_into();
@@ -1273,8 +1231,7 @@ impl Reconciler {
             .iter()
             .filter(|step| match &step.action {
                 Action::Terminate { instance, .. } => {
-                    pass.hosted
-                        .is_replacing(view.index, &view.policy.name, instance.as_str())
+                    pass.hosted.is_replacing(view.index, instance.as_str())
                 }
                 _ => false,
             })
@@ -1382,10 +1339,7 @@ impl Reconciler {
                 .instances
                 .iter()
                 .any(|member| member.id == *instance && version_skew(view.supply, member));
-        let replacing = stale_drain
-            || pass
-                .hosted
-                .is_replacing(view.index, &view.policy.name, instance.as_str());
+        let replacing = stale_drain || pass.hosted.is_replacing(view.index, instance.as_str());
         let target = view
             .needed
             .max(view.ceiling)
@@ -1635,7 +1589,6 @@ mod tests {
                 paused: false,
                 draining,
                 current_build: true,
-                protocol: gang_spi::WorkerProtocol::NativeV1,
                 last_seen: Timestamp::default(),
             }],
             ..gang_spi::SchedulerSnapshot::default()
@@ -1992,7 +1945,6 @@ mod tests {
                 paused: false,
                 draining: false,
                 current_build: true,
-                protocol: gang_spi::WorkerProtocol::NativeV1,
                 last_seen: Timestamp::default(),
             },
             WorkerState {
@@ -2008,7 +1960,6 @@ mod tests {
                 paused: false,
                 draining: true,
                 current_build: true,
-                protocol: gang_spi::WorkerProtocol::NativeV1,
                 last_seen: Timestamp::default(),
             },
         ];

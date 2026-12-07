@@ -633,7 +633,7 @@ impl Scheduler {
         self.flush_released_backfills(now);
     }
 
-    /// Registers a newly connected worker generation, synchronizes physical cordons/protocol
+    /// Registers a newly connected worker generation, synchronizes physical cordons and
     /// drains, refreshes local capacity facts, and performs a worker-driven dispatch scan.
     ///
     /// # Errors
@@ -1126,7 +1126,7 @@ impl Scheduler {
     /// connected worker generations.
     ///
     /// Clearing drain intent (`draining == false`) is ignored once leadership handoff has started
-    /// (`!handoff.allows_uncordon()`), and never clears an incompatible protocol replacement cordon.
+    /// (`!handoff.allows_uncordon()`), and never clears a replacement cordon.
     ///
     /// # Errors
     ///
@@ -1232,7 +1232,6 @@ impl Scheduler {
                     .filter(|worker| {
                         worker.fleet_name == *fleet
                             && worker.instance.as_ref() != instance
-                            && worker.is_compatible()
                             && worker.drain().is_standby()
                             && worker.drain().can_take_slot()
                             && !worker.drain().is_paused()
@@ -2140,7 +2139,6 @@ mod tests {
     ) -> WorkerRegistration {
         WorkerRegistration {
             effective_max_inflight: None,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new(fleet).expect("fleet"),
             gang_version: "0.3.9".to_owned(),

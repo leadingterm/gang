@@ -296,12 +296,6 @@ variable "controller_instance_type" {
   default     = "t4g.large"
 }
 
-variable "ecs_migration_phase" {
-  description = "Only for the reviewed ASG-to-ECS migration: prepare_workers leaves the ECS service absent, handoff starts it without waiting for the legacy leader to stop, and null enforces normal controller-first rollout ordering."
-  type        = string
-  default     = null
-}
-
 variable "controller_image_digest" {
   type        = string
   description = "SHA-256 digest of the controller image in the deployment's private ECR repository, required for a shared database. Set release_tag to the release that supplied this digest."

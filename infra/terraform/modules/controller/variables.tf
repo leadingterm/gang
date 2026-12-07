@@ -94,17 +94,6 @@ variable "config_digest" {
   }
 }
 
-variable "ecs_migration_phase" {
-  description = "ASG-to-ECS migration phase (prepare_workers or handoff); null for normal operation."
-  type        = string
-  default     = null
-
-  validation {
-    condition     = var.ecs_migration_phase == null || (var.shape == "service" && contains(["prepare_workers", "handoff"], coalesce(var.ecs_migration_phase, "normal")))
-    error_message = "An ECS migration phase is only valid for the service shape and must be prepare_workers or handoff."
-  }
-}
-
 variable "controller_image_digest" {
   description = "SHA-256 digest of the controller image in the private repository."
   type        = string

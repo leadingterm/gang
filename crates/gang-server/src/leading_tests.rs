@@ -809,7 +809,6 @@ fn seed_owned_attempt(
             fleet,
             environment: Some("host:test".parse()?),
             current_build: true,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             running_actions: 1,
             max_inflight_actions: None,
             capacity: Some(gang_types::ActionResources {
