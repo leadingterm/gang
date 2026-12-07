@@ -92,8 +92,10 @@ jobs:
           cache-job: linux-x86_64
           restore-only: 'true'
       - name: Lint
-        # Portable lint includes the real Git/Bazel selector regression fixtures.
-        timeout-minutes: 5
+        # Portable lint includes the real Git/Bazel selector regression fixtures. It runs its checks one
+        # after another in 188-283 s when it passes and past 300 s when it does not, so the cap sits at
+        # twice that slow end, not above it by a tenth.
+        timeout-minutes: 10
         run: tools/lint.sh --portable
       - name: Export the Bazel working set
         uses: ./.github/actions/save-bazel-cache
