@@ -378,10 +378,26 @@ impl Scheduler {
         )
     }
 
-    /// The learned reservation and demand `operation`'s history asks for now, resolved over its
-    /// exact keys as admission resolves them and bounded by its largest admitted ceiling.
-    fn learned_for(&mut self, operation: OperationKey, now: Now) -> Option<LearnedReservation> {
+    /// The fleets `operation` is fitted to: those it is admitted to, or, while no fleet serves
+    /// its rootfs pin, those it could run on once one does. A pinned action waiting for its
+    /// rootfs so stays fitted to the capacity of the time, and `settle_pins` decides whether it
+    /// may keep waiting.
+    fn fitted_fleets(&self, operation: OperationKey) -> FleetSet {
         let admitted = self.admitted(operation);
+        if !admitted.is_empty() {
+            return admitted;
+        }
+        self.profiles
+            .get(&operation)
+            .map_or(FleetSet::EMPTY, |profile| {
+                profile.eligible(self.capacity.current())
+            })
+    }
+
+    /// The learned reservation and demand `operation`'s history asks for now, resolved over its
+    /// exact keys as admission resolves them and bounded by its largest fitted ceiling.
+    fn learned_for(&mut self, operation: OperationKey, now: Now) -> Option<LearnedReservation> {
+        let admitted = self.fitted_fleets(operation);
         let profile = self.profiles.get(&operation)?;
         let catalog = self.capacity.current();
         Some(crate::fitting::lookup_history_keys(
@@ -400,7 +416,7 @@ impl Scheduler {
         let Some(learned) = self.learned_for(operation, now) else {
             return;
         };
-        let admitted = self.admitted(operation);
+        let admitted = self.fitted_fleets(operation);
         let Some((profile, op)) = self
             .profiles
             .get_mut(&operation)
@@ -463,7 +479,7 @@ impl Scheduler {
         requested: ActionResources,
         demand: MemoryDemand,
     ) -> FleetSet {
-        let admitted = self.admitted(operation);
+        let admitted = self.fitted_fleets(operation);
         let Some((profile, op)) = self
             .profiles
             .get(&operation)
@@ -2656,26 +2672,27 @@ mod tests {
         let mut policy = default_policy();
         policy.worker_timeout = Duration::from_secs(10);
         let mut scheduler = make_scheduler(&two_fleet_catalog(), policy);
+        let (_, second) = seed_memory_history(&mut scheduler, 20);
         let mut out = Effects::new();
         scheduler
             .register(
-                now(1),
+                now(second),
                 x_worker("small", "i-small-x", 1, 8, false),
                 &mut out,
             )
             .expect("small");
         let large = scheduler
             .register(
-                now(1),
+                now(second),
                 x_worker("large", "i-large-x", 2, 32, false),
                 &mut out,
             )
             .expect("large");
-        let (_, second) = seed_memory_history(&mut scheduler, 20);
         let operation = pinned_20_gib(&mut scheduler, second);
         let mut out = Effects::new();
         retire(&mut scheduler, large, second, &mut out);
-        scheduler.on_timer(now(second + 10), &mut out);
+        // Within the small worker's keepalive timeout, so it still serves host:x.
+        scheduler.on_timer(now(second + 9), &mut out);
         assert!(
             rootfs_failure(&out, operation).is_none(),
             "the small fleet still serves host:x: {out:?}"
@@ -2721,6 +2738,50 @@ mod tests {
         assert!(op.candidates.contains(1), "{:?}", op.candidates);
         assert_eq!(op.stage, OperationStage::Running);
         assert_eq!(extract_assign(&out).map(|(worker, ..)| worker), Some(large));
+    }
+
+    #[test]
+    fn a_pinned_action_waiting_for_its_rootfs_is_refitted_to_a_shrinking_fleet() {
+        // The small fleet's only host:x worker drops (a blip, not a retirement), so no fleet
+        // serves the action's rootfs while it waits out the grace. A smaller host:test worker
+        // then shrinks the small fleet: the waiting action's plan must follow that capacity.
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut scheduler = make_scheduler(&two_fleet_catalog(), policy);
+        let mut out = Effects::new();
+        let x_worker = scheduler
+            .register(
+                now(1),
+                x_worker("small", "i-small-x", 1, 8, false),
+                &mut out,
+            )
+            .expect("small");
+        let (_, second) = seed_memory_history(&mut scheduler, 20);
+        let operation = pinned_20_gib(&mut scheduler, second);
+        scheduler.on_worker_lost(now(second), x_worker, &mut out);
+        let mut smaller = worker_reg("small", "i-small-test", 2, 8_000, 6, 20);
+        smaller.environment = Some("host:test".parse().expect("identity"));
+        let mut out = Effects::new();
+        scheduler
+            .register(now(second + 1), smaller, &mut out)
+            .expect("smaller");
+        assert!(
+            rootfs_failure(&out, operation).is_none(),
+            "still within the grace"
+        );
+        let op = scheduler.operations().get(operation).expect("op");
+        let catalog = scheduler.capacity().current();
+        let largest_kb = op
+            .candidates
+            .iter()
+            .filter_map(|fleet| catalog.fleets()[fleet].limit(property::MEMORY_KB))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            op.reservation.memory.get() / 1024 <= largest_kb,
+            "a queued action reserves {:?}, above every candidate's {largest_kb} KiB",
+            op.reservation.memory
+        );
     }
 
     #[test]

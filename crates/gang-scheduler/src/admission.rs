@@ -97,6 +97,14 @@ impl ActionProfile {
     ) -> FleetSet {
         admitted_fleets(catalog, self.matching, self.floors, pin, workers)
     }
+
+    /// Fleets that accept the client's declared properties and hold its floors at `catalog`'s
+    /// capacity, whichever rootfs identities they serve: where the action could run once its pin
+    /// is served again.
+    #[must_use]
+    pub fn eligible(&self, catalog: &FleetCatalog) -> FleetSet {
+        eligible_fleets(catalog, self.matching, self.floors)
+    }
 }
 
 fn admitted_fleets(
@@ -106,16 +114,20 @@ fn admitted_fleets(
     pin: Option<&ActionEnvironment>,
     workers: &WorkerRegistry,
 ) -> FleetSet {
-    let serving = pin.map_or(matching, |pin| {
-        Servable::new(workers).fleets_serving(pin, matching)
-    });
-    let mut admitted = FleetSet::EMPTY;
-    for fleet in serving {
+    let eligible = eligible_fleets(catalog, matching, floors);
+    pin.map_or(eligible, |pin| {
+        Servable::new(workers).fleets_serving(pin, eligible)
+    })
+}
+
+fn eligible_fleets(catalog: &FleetCatalog, matching: FleetSet, floors: ClientFloors) -> FleetSet {
+    let mut eligible = FleetSet::EMPTY;
+    for fleet in matching {
         if floors.fits_fleet(catalog, fleet) {
-            admitted.insert(fleet);
+            eligible.insert(fleet);
         }
     }
-    admitted
+    eligible
 }
 
 /// Successful outcome of [`admit_action`].
