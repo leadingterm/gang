@@ -31,7 +31,10 @@ exports_files([
     "MODULE.bazel",
     "clippy.toml",
     "flake.lock",
+    "patches/opentofu/regressions",
+    "patches/opentofu/series",
     "tools/e2e-gate.sh",
+    "tools/opentofu-regressions.sh",
 ])
 
 sh_test(
@@ -41,6 +44,27 @@ sh_test(
     srcs = ["tools/check-opentofu-tests_test.sh"],
     data = ["tools/check-opentofu-tests.sh"],
     env = {"GUARD_SCRIPT": "$(rootpath tools/check-opentofu-tests.sh)"},
+)
+
+sh_test(
+    name = "opentofu_patch_series_test",
+    size = "small",
+    timeout = "short",
+    srcs = ["tools/opentofu-patches_test.sh"],
+    data = glob(["patches/opentofu/*"]) + ["tools/opentofu-regressions.sh"],
+    env = {
+        "PATCH_DIR": "patches/opentofu",
+        "REGRESSIONS_LIB": "$(rootpath tools/opentofu-regressions.sh)",
+    },
+)
+
+sh_test(
+    name = "opentofu_regressions_test",
+    size = "small",
+    timeout = "short",
+    srcs = ["tools/opentofu-regressions_test.sh"],
+    data = ["tools/opentofu-regressions.sh"],
+    env = {"REGRESSIONS_LIB": "$(rootpath tools/opentofu-regressions.sh)"},
 )
 
 sh_test(

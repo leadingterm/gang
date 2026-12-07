@@ -28,8 +28,13 @@ def _source_impl(ctx):
         stripPrefix = "{}@{}".format(module, version),
         sha256 = ctx.attr.sha256,
     )
-    for patch in ctx.attr.patches:
-        ctx.patch(patch, strip = 1)
+
+    # The same grammar as the flake and tools/opentofu-patches_test.sh: one name per line, each line ending in a newline.
+    names = ctx.read(ctx.attr.series).split("\n")
+    if names.pop() != "" or not names or "" in names:
+        fail("patches/opentofu/series must end with a newline, hold no blank line and list a patch")
+    for name in names:
+        ctx.patch(Label("//:patches/opentofu/" + name), strip = 1)
     mod = ctx.read("go.mod")
     sums = ctx.read("go.sum")
     if ctx.os.name == "mac os x" and ctx.os.arch in ["aarch64", "arm64"]:
@@ -105,7 +110,11 @@ opentofu_source = repository_rule(
         "modules": attr.label(allow_single_file = True, mandatory = True),
         "version": attr.string(mandatory = True),
         "sha256": attr.string(mandatory = True),
-        "patches": attr.label_list(allow_files = True, mandatory = True),
+        "series": attr.label(
+            allow_single_file = True,
+            mandatory = True,
+            doc = "The patch file names under patches/opentofu, in application order, one per line.",
+        ),
     },
 )
 

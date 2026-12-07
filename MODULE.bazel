@@ -432,11 +432,7 @@ http_file(
 opentofu_source(
     name = "opentofu_source",
     modules = "//bazel/opentofu:modules.lock.json",
-    patches = [
-        "//:patches/opentofu-forget-references.patch",
-        "//:patches/opentofu-close-providers.patch",
-        "//:patches/opentofu-test-override-reset.patch",
-    ],
+    series = "//:patches/opentofu/series",
     sha256 = "57a1cb18f2a91f7a00be94648dbb77d1539e59e303433f2946afdd6707388637",
     version = OPENTOFU_VERSION,
 )
