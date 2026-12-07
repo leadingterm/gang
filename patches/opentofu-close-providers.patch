@@ -1,0 +1,109 @@
+diff --git a/internal/plugins/provider.go b/internal/plugins/provider.go
+index 9e7512f..4553593 100644
+--- a/internal/plugins/provider.go
++++ b/internal/plugins/provider.go
+@@ -226,6 +226,9 @@ func (p *providerManager) CloseAll(ctx context.Context) error {
+ 	for _, instance := range p.instances {
+ 		errs = append(errs, instance.Close(ctx))
+ 	}
++	// Closed providers are not tracked any more, so a long-lived manager does not grow
++	// by one entry per provider it ever started.
++	p.instances = nil
+ 
+ 	return errors.Join(errs...)
+ }
+diff --git a/internal/tofu/context_walk.go b/internal/tofu/context_walk.go
+index d983cad..dddc1d3 100644
+--- a/internal/tofu/context_walk.go
++++ b/internal/tofu/context_walk.go
+@@ -66,6 +66,15 @@ func (c *Context) walk(ctx context.Context, graph *Graph, operation walkOperatio
+ 	close(watchStop)
+ 	<-watchWait
+ 
++	// A node that fails keeps its dependents from running, and the close node of each
++	// provider it uses is one of them. A walk that reports errors, such as a test run that
++	// expects a failure, would otherwise leave those plugin processes running until
++	// OpenTofu exits: one per failed run, hundreds of megabytes each for large providers.
++	// Closing is idempotent, so providers the graph already closed are unaffected.
++	if err := c.plugins.providers.CloseAll(context.WithoutCancel(ctx)); err != nil {
++		log.Printf("[WARN] Context: closing the providers after the %s walk: %s", operation, err)
++	}
++
+ 	return walker, diags
+ }
+ 
+diff --git a/internal/tofu/context_walk_close_test.go b/internal/tofu/context_walk_close_test.go
+new file mode 100644
+index 0000000..10032c8
+--- /dev/null
++++ b/internal/tofu/context_walk_close_test.go
+@@ -0,0 +1,69 @@
++// Copyright (c) The OpenTofu Authors
++// SPDX-License-Identifier: MPL-2.0
++
++package tofu
++
++import (
++	"context"
++	"sync"
++	"testing"
++
++	"github.com/opentofu/opentofu/internal/addrs"
++	"github.com/opentofu/opentofu/internal/plugins"
++	"github.com/opentofu/opentofu/internal/providers"
++	"github.com/opentofu/opentofu/internal/states"
++)
++
++// TestContext2Plan_closesProvidersOfAFailedWalk checks that every provider process that a plan
++// starts is closed when the walk ends, even when the plan fails. The failing precondition stops the
++// nodes that depend on the resource, among them the close node of its provider.
++func TestContext2Plan_closesProvidersOfAFailedWalk(t *testing.T) {
++	m := testModuleInline(t, map[string]string{
++		"main.tf": `
++variable "name" {
++  default = "a"
++}
++
++resource "aws_instance" "web" {
++  lifecycle {
++    precondition {
++      condition     = var.name == "b"
++      error_message = "rejected"
++    }
++  }
++}
++`,
++	})
++
++	// Each factory call is a separate provider process, so each needs its own instance.
++	var lock sync.Mutex
++	var started []*MockProvider
++	factory := func() (providers.Interface, error) {
++		p := testProvider("aws")
++		lock.Lock()
++		defer lock.Unlock()
++		started = append(started, p)
++		return p, nil
++	}
++	ctx := testContext2(t, &ContextOpts{
++		Plugins: plugins.NewLibrary(map[addrs.Provider]providers.Factory{
++			addrs.NewDefaultProvider("aws"): factory,
++		}, nil),
++	})
++
++	_, diags := ctx.Plan(context.Background(), m, states.NewState(), DefaultPlanOpts)
++	if !diags.HasErrors() {
++		t.Fatal("expected the precondition to fail the plan")
++	}
++
++	lock.Lock()
++	defer lock.Unlock()
++	if len(started) < 2 {
++		t.Fatalf("expected the schema load and the plan to start a provider each, got %d", len(started))
++	}
++	for i, p := range started {
++		if !p.CloseCalled {
++			t.Errorf("provider %d of %d was left running after the failed plan", i+1, len(started))
++		}
++	}
++}

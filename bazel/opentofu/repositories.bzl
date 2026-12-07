@@ -28,7 +28,8 @@ def _source_impl(ctx):
         stripPrefix = "{}@{}".format(module, version),
         sha256 = ctx.attr.sha256,
     )
-    ctx.patch(ctx.attr.patch, strip = 1)
+    for patch in ctx.attr.patches:
+        ctx.patch(patch, strip = 1)
     mod = ctx.read("go.mod")
     sums = ctx.read("go.sum")
     if ctx.os.name == "mac os x" and ctx.os.arch in ["aarch64", "arm64"]:
@@ -104,7 +105,7 @@ opentofu_source = repository_rule(
         "modules": attr.label(allow_single_file = True, mandatory = True),
         "version": attr.string(mandatory = True),
         "sha256": attr.string(mandatory = True),
-        "patch": attr.label(allow_single_file = True, mandatory = True),
+        "patches": attr.label_list(allow_files = True, mandatory = True),
     },
 )
 
