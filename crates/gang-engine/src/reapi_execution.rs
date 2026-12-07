@@ -562,16 +562,29 @@ fn ok_rpc_status() -> RpcStatus {
     }
 }
 
+/// The status code of a terminal failure: what the client sees and the log line names.
+pub(crate) fn terminal_failure_code(failure: &TerminalFailure) -> RpcCode {
+    match failure {
+        TerminalFailure::Worker(failure) | TerminalFailure::MissingBlobs { failure, .. } => {
+            RpcCode::try_from(worker_failure_rpc_code(failure.code)).unwrap_or(RpcCode::Unknown)
+        }
+        TerminalFailure::DeadlineExceeded { .. } => RpcCode::DeadlineExceeded,
+        TerminalFailure::Escalation(_) | TerminalFailure::RootfsRetired { .. } => {
+            RpcCode::FailedPrecondition
+        }
+        TerminalFailure::WorkerLossExhausted { .. } => RpcCode::Unavailable,
+    }
+}
+
 fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&str>) -> RpcStatus {
-    let (code, message) = match failure {
+    let message = match failure {
         TerminalFailure::Worker(failure) | TerminalFailure::MissingBlobs { failure, .. } => {
             return worker_failure_status(failure, service_domain);
         }
-        TerminalFailure::DeadlineExceeded { operation } => (
-            RpcCode::DeadlineExceeded,
-            format!("action {operation} exceeded execution deadline"),
-        ),
-        TerminalFailure::Escalation(esc) => (RpcCode::FailedPrecondition, esc.to_string()),
+        TerminalFailure::DeadlineExceeded { operation } => {
+            format!("action {operation} exceeded execution deadline")
+        }
+        TerminalFailure::Escalation(esc) => esc.to_string(),
         TerminalFailure::RootfsRetired {
             operation,
             environment,
@@ -586,13 +599,12 @@ fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&st
                 service_domain,
             );
         }
-        TerminalFailure::WorkerLossExhausted { operation, losses } => (
-            RpcCode::Unavailable,
-            format!("action {operation} lost {losses} workers before completion"),
-        ),
+        TerminalFailure::WorkerLossExhausted { operation, losses } => {
+            format!("action {operation} lost {losses} workers before completion")
+        }
     };
     RpcStatus {
-        code: code as i32,
+        code: terminal_failure_code(failure) as i32,
         message,
         details: Vec::new(),
     }
@@ -675,7 +687,7 @@ fn build_operation(
     let exec_stage = match &state.update {
         OperationUpdate::Queued | OperationUpdate::Preempted => execution_stage::Value::Queued,
         OperationUpdate::Executing { .. } => execution_stage::Value::Executing,
-        OperationUpdate::Completed | OperationUpdate::Failed(_) | OperationUpdate::Cancelled => {
+        OperationUpdate::Completed | OperationUpdate::Failed(_) | OperationUpdate::Cancelled(_) => {
             execution_stage::Value::Completed
         }
     };
@@ -711,7 +723,7 @@ fn build_operation(
                 Some(operation::Result::Response(crate::any::pack(&response))),
             )
         }
-        OperationUpdate::Cancelled => (
+        OperationUpdate::Cancelled(_) => (
             true,
             Some(operation::Result::Error(RpcStatus {
                 code: RpcCode::Cancelled as i32,

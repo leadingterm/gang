@@ -52,7 +52,9 @@ pub use backfill::{BackfillKind, BackfillLease, BackfillStop};
 pub use capacity::{CapacityCatalog, FleetCapacity};
 pub use cordons::{Census, CordonError, CordonRegistry};
 pub use durations::ActionDurations;
-pub use effects::{CompletedObservation, Effect, Effects, OperationUpdate};
+pub use effects::{
+    CancelCause, CompletedObservation, Effect, Effects, OperationUpdate, RequeueCause,
+};
 pub use escalation::{
     EscalationDecision, EscalationFailure, EscalationFailureReason, EscalationInput, KillCause,
     KillResource, classify_kill, evaluate_escalation,
@@ -89,8 +91,8 @@ pub use qos::{
 pub use queue::{HeadroomEvents, OperationQueue, QueueKey};
 pub use rates::{RatesError, SourceRates, execution_timing};
 pub use scheduler::{
-    ExecuteError, PolicyError, RegisterError, Scheduler, SchedulerPolicy, WorkerCompleted,
-    WorkerEvent, WorkerExecuted,
+    Admission, ExecuteError, PolicyError, RegisterError, Scheduler, SchedulerPolicy,
+    WorkerCompleted, WorkerEvent, WorkerExecuted,
 };
 pub use servable::Servable;
 pub use sketch::{

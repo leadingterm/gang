@@ -51,7 +51,7 @@ use crate::sketch::{Inflight, MemoryDemand, SketchError};
 use crate::snapshot::fill_snapshot;
 use crate::timers::{TimerQueue, TimerSubject, on_timer as sweep_timers};
 use crate::workers::{RegistrationError, WorkerKey, WorkerRegistration, WorkerRegistry};
-use crate::{CompletedObservation, Effect, Effects, OperationUpdate};
+use crate::{CompletedObservation, Effect, Effects, OperationUpdate, RequeueCause};
 
 /// Pure scheduling policy parameters supplied when constructing [`Scheduler`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +206,30 @@ pub enum WorkerEvent {
     EffectiveSlots(u32),
     /// Worker announced graceful shutdown and must receive no new work.
     GoingAway,
+}
+
+/// How a client `Execute` was admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// It started a new operation.
+    Started(OperationKey),
+    /// It joined a live operation with the same action.
+    Joined {
+        /// The live operation.
+        key: OperationKey,
+        /// The name the joining request asked for.
+        joiner: OperationName,
+    },
+}
+
+impl Admission {
+    /// The operation the request now watches.
+    #[must_use]
+    pub const fn operation(&self) -> OperationKey {
+        match self {
+            Self::Started(key) | Self::Joined { key, .. } => *key,
+        }
+    }
 }
 
 /// Single-owner deterministic scheduler state machine (`§5.1`).
@@ -537,7 +561,7 @@ impl Scheduler {
     fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
         if let Some(op) = self.operations.get_mut(operation) {
             if op.reservation != fit.reservation {
-                self.queue.clear_block(op);
+                self.queue.void_block(operation, op);
                 self.queue
                     .reproject_backfill(QueueKey::new(op.priority, op.seq, operation));
             }
@@ -707,6 +731,22 @@ impl Scheduler {
         request: AdmissionRequest,
         out: &mut Effects,
     ) -> Result<OperationKey, ExecuteError> {
+        self.admit(now, request, out)
+            .map(|admission| admission.operation())
+    }
+
+    /// Like [`execute`](Self::execute), and says whether the request started an operation or
+    /// joined a live one, with the name it asked for.
+    ///
+    /// # Errors
+    ///
+    /// As [`execute`](Self::execute).
+    pub fn admit(
+        &mut self,
+        now: Now,
+        request: AdmissionRequest,
+        out: &mut Effects,
+    ) -> Result<Admission, ExecuteError> {
         if !self.handoff.allows_dispatch() {
             return Err(ExecuteError::HandingOff);
         }
@@ -740,16 +780,17 @@ impl Scheduler {
                     event: OperationUpdate::Queued,
                 });
                 if self.operations.get(key).is_some_and(|op| op.watchers == 0) {
-                    self.timers.arm(
-                        TimerSubject::ClientLess(key),
-                        now.tick + self.policy.client_action_timeout,
-                    );
+                    self.arm_client_less(now, key, out);
                 }
                 self.try_place_operation(key, now, out);
-                Ok(key)
+                Ok(Admission::Started(key))
             }
             AdmissionOutcome::Deduplicated {
-                key, gate_audit, ..
+                key,
+                joiner,
+                gate_audit,
+                promoted,
+                ..
             } => {
                 if let Some(audit) = gate_audit {
                     out.push(Effect::AuditGateTier(audit));
@@ -757,7 +798,11 @@ impl Scheduler {
                 if self.operations.get(key).is_some_and(|op| op.watchers > 0) {
                     self.timers.disarm(TimerSubject::ClientLess(key));
                 }
-                Ok(key)
+                // A promotion voids the reason the operation last waited, and may let it place.
+                if promoted {
+                    self.evaluate_unreasoned(now, out);
+                }
+                Ok(Admission::Joined { key, joiner })
             }
         }
     }
@@ -775,16 +820,24 @@ impl Scheduler {
     }
 
     /// Detaches a watcher from `key`, arming `client_action_timeout` if watchers drop to zero.
-    pub fn unwatch(&mut self, now: Now, key: OperationKey, _out: &mut Effects) {
+    pub fn unwatch(&mut self, now: Now, key: OperationKey, out: &mut Effects) {
         let Some(result) = self.operations.unwatch(key, now.tick) else {
             return;
         };
         if result.became_client_less {
-            self.timers.arm(
-                TimerSubject::ClientLess(key),
-                now.tick + self.policy.client_action_timeout,
-            );
+            self.arm_client_less(now, key, out);
         }
+    }
+
+    fn arm_client_less(&mut self, now: Now, key: OperationKey, out: &mut Effects) {
+        self.timers.arm(
+            TimerSubject::ClientLess(key),
+            now.tick + self.policy.client_action_timeout,
+        );
+        out.push(Effect::ClientLessArmed {
+            operation: key,
+            timeout: self.policy.client_action_timeout,
+        });
     }
 
     /// Cancels `key` immediately, dequeuing if queued or emitting `Kill(Cancelled)` if running.
@@ -1337,6 +1390,10 @@ impl Scheduler {
             out.push(Effect::BackfillWastedCpu(wasted));
         }
         for operation in requeued {
+            out.push(Effect::Requeued {
+                operation,
+                cause: RequeueCause::BackfillPreempted,
+            });
             out.push(Effect::NotifyWatchers {
                 operation,
                 event: OperationUpdate::Preempted,
@@ -1673,6 +1730,14 @@ impl Scheduler {
                 ..
             } => {
                 self.timers.disarm_attempt(attempt_key);
+                out.push(Effect::Requeued {
+                    operation,
+                    cause: if preempted {
+                        RequeueCause::BackfillPreempted
+                    } else {
+                        RequeueCause::Decline
+                    },
+                });
                 out.push(Effect::NotifyWatchers {
                     operation,
                     event: if preempted {
@@ -1737,6 +1802,10 @@ impl Scheduler {
                     gang_spi::AttemptOutcome::ResourceLimit,
                     out,
                 );
+                out.push(Effect::Requeued {
+                    operation,
+                    cause: RequeueCause::Escalation,
+                });
                 out.push(Effect::NotifyWatchers {
                     operation,
                     event: OperationUpdate::Queued,
@@ -1842,6 +1911,10 @@ impl Scheduler {
                 ..
             } => {
                 self.timers.disarm_attempt(attempt_key);
+                out.push(Effect::Requeued {
+                    operation,
+                    cause: RequeueCause::Retry,
+                });
                 out.push(Effect::NotifyWatchers {
                     operation,
                     event: OperationUpdate::Queued,
@@ -1853,6 +1926,10 @@ impl Scheduler {
             } => {
                 self.follow_escalation(operation, now);
                 self.timers.disarm_attempt(attempt_key);
+                out.push(Effect::Requeued {
+                    operation,
+                    cause: RequeueCause::Escalation,
+                });
                 out.push(Effect::NotifyWatchers {
                     operation,
                     event: OperationUpdate::Queued,
@@ -1972,6 +2049,10 @@ impl Scheduler {
 
     fn place_requeued(&mut self, requeued: Vec<OperationKey>, now: Now, out: &mut Effects) {
         for op_key in requeued {
+            out.push(Effect::Requeued {
+                operation: op_key,
+                cause: RequeueCause::WorkerLoss,
+            });
             out.push(Effect::NotifyWatchers {
                 operation: op_key,
                 event: OperationUpdate::Queued,
@@ -2007,6 +2088,24 @@ impl Scheduler {
         }
         self.flush_released_backfills(now);
         self.placement_scratch = batch;
+        self.flush_pending_transitions(out);
+        self.evaluate_unreasoned(now, out);
+    }
+
+    /// Evaluates against every candidate fleet each queued operation whose reason was voided,
+    /// which places it or records why it cannot be placed. Whatever voids a reason (a promotion,
+    /// a refit, a requeue) owes the operation this, whether the scan that follows reaches it or
+    /// not.
+    fn evaluate_unreasoned(&mut self, now: Now, out: &mut Effects) {
+        for key in self.queue.take_unreasoned() {
+            let owed = self.operations.get(key).is_some_and(|op| {
+                op.stage == crate::operations::OperationStage::Queued
+                    && self.queue.pending_block(op).is_none()
+            });
+            if owed {
+                self.try_place_operation(key, now, out);
+            }
+        }
     }
 
     fn try_place_operation(&mut self, op_key: OperationKey, now: Now, out: &mut Effects) -> bool {
@@ -2032,6 +2131,7 @@ impl Scheduler {
         let assigned = assignment
             .is_some_and(|assignment| self.commit_placed_assignment(assignment, now, out));
         self.flush_released_backfills(now);
+        self.flush_pending_transitions(out);
         assigned
     }
 
@@ -2047,6 +2147,8 @@ impl Scheduler {
         }
         self.flush_released_backfills(now);
         self.placement_scratch = batch;
+        self.flush_pending_transitions(out);
+        self.evaluate_unreasoned(now, out);
     }
 
     fn attempt_has_backfill(&self, key: AttemptKey) -> bool {
@@ -2181,6 +2283,10 @@ impl Scheduler {
             let _ = self
                 .operations
                 .requeue(assignment.operation, now, &mut self.queue);
+            out.push(Effect::Requeued {
+                operation: assignment.operation,
+                cause: RequeueCause::DispatchAborted,
+            });
             return false;
         };
 
@@ -2289,10 +2395,37 @@ impl Scheduler {
         });
     }
 
+    fn flush_pending_transitions(&mut self, out: &mut Effects) {
+        for (operation, block) in self.queue.take_pending_transitions() {
+            // An operation placed later in the same pass has left the queue: its reason is moot.
+            if self
+                .operations
+                .get(operation)
+                .is_none_or(|op| op.stage != crate::operations::OperationStage::Queued)
+            {
+                continue;
+            }
+            out.push(Effect::PendingReason {
+                operation,
+                reason: block.label(),
+                holder: match block {
+                    crate::pending::Block::HeldBy { head, .. } => Some(head.key),
+                    _ => None,
+                },
+            });
+        }
+    }
+
+    /// The client's original resource floors of a live operation.
+    #[must_use]
+    pub fn client_floors(&self, key: OperationKey) -> Option<ClientFloors> {
+        self.profiles.get(&key).map(|profile| profile.floors)
+    }
+
     fn cleanup_terminal_publish(&mut self, publish: &PublishEvent) {
         match publish {
             PublishEvent::Failed { operation, .. }
-            | PublishEvent::Cancelled { operation }
+            | PublishEvent::Cancelled { operation, .. }
             | PublishEvent::Completed { operation } => {
                 self.timers.disarm(TimerSubject::ClientLess(*operation));
                 self.remove_profile(*operation);
@@ -2343,6 +2476,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::Arc;
 
+    use crate::{CancelCause, RequeueCause};
     use gang_types::{
         BuildId, CpuWeight, Digest, FleetActionPolicy, FleetProperties, InstanceType, Isa,
         Mnemonic, NonZeroBytes, Refusal, Resources, SourceId, TargetLabel, property,
@@ -3418,7 +3552,7 @@ mod tests {
         attempt_id: AttemptId,
         t_start: u64,
         t_end: u64,
-    ) {
+    ) -> Effects {
         let mut out = Effects::new();
         sched.on_worker(
             now(t_start),
@@ -3450,6 +3584,7 @@ mod tests {
             }),
             &mut out,
         );
+        out
     }
 
     fn ok_usage() -> AttemptUsage {
@@ -4864,6 +4999,7 @@ mod tests {
             },
             &mut out,
         );
+        assert_eq!(requeue_causes(&out), [(queued, RequeueCause::Decline)]);
         let operation = sched.operations().get(queued).expect("queued");
         assert_eq!(operation.stage, OperationStage::Queued);
         assert_eq!(
@@ -5679,7 +5815,7 @@ mod tests {
         assert!(sched.operations().get(op).is_none());
         assert!(
             out.iter().any(|effect| matches!(effect,
-                Effect::NotifyWatchers { operation, event: OperationUpdate::Cancelled }
+                Effect::NotifyWatchers { operation, event: OperationUpdate::Cancelled(_) }
                     if *operation == op
             )),
             "queued expiration must trigger actor terminal cleanup"
@@ -6930,6 +7066,7 @@ mod tests {
         );
         let (w2, _, att2, _) = extract_assign(&out).expect("escalated onto large");
         assert_eq!(w2, w_large);
+        assert_eq!(requeue_causes(&out), [(op, RequeueCause::Escalation)]);
         assert!(sched.operations().get(op).expect("op").reservation.memory > Bytes::gib(12));
 
         // Second OOM with peak 40 GiB > 32 GiB fleet ceiling -> terminal EscalationFailure!
@@ -7613,5 +7750,576 @@ mod tests {
             "the wait counts although the operation is dropped from the registry"
         );
         assert!(sched.operations().get(op).is_none());
+    }
+
+    fn requeue_causes(out: &Effects) -> Vec<(OperationKey, RequeueCause)> {
+        out.iter()
+            .filter_map(|effect| match effect {
+                Effect::Requeued { operation, cause } => Some((*operation, *cause)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_retryable_worker_failure_requeues_with_its_cause_and_the_same_reservation() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let worker = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        let op = sched
+            .execute(
+                now(2),
+                exec_req("operations/retry", b"retry", 100),
+                &mut out,
+            )
+            .expect("execute");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let reservation = sched.operations().get(op).expect("op").reservation;
+
+        out.clear();
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Failed(WorkerFailure {
+                    code: WorkerFailureCode::Retryable(13),
+                    message: "execution failed".to_owned(),
+                    details: Vec::new(),
+                }),
+                execution_timestamps: None,
+            }),
+            &mut out,
+        );
+
+        assert_eq!(requeue_causes(&out)[0], (op, RequeueCause::Retry));
+        assert_eq!(
+            sched.operations().get(op).expect("op").reservation,
+            reservation
+        );
+    }
+
+    fn cancelled_causes(out: &Effects) -> Vec<(OperationKey, CancelCause)> {
+        out.iter()
+            .filter_map(|effect| match effect {
+                Effect::NotifyWatchers {
+                    operation,
+                    event: OperationUpdate::Cancelled(cause),
+                } => Some((*operation, *cause)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cancel_names_who_cancelled() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let op = sched
+            .execute(now(2), exec_req("operations/c", b"c", 100), &mut out)
+            .expect("execute");
+
+        out.clear();
+        sched.cancel(now(3), op, &mut out);
+        assert_eq!(cancelled_causes(&out), [(op, CancelCause::Client)]);
+
+        out.clear();
+        sched.cancel(now(4), op, &mut out);
+        assert!(
+            cancelled_causes(&out).is_empty(),
+            "an operation that already ended is not cancelled again"
+        );
+    }
+
+    #[test]
+    fn a_client_less_expiry_names_its_cause_for_a_queued_and_for_a_running_operation() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut policy = default_policy();
+        policy.client_action_timeout = Duration::from_secs(5);
+        let mut sched = make_scheduler(&cat, policy);
+        let mut out = Effects::new();
+        sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 4_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        let running = sched
+            .execute(now(2), exec_req("operations/r", b"r", 100), &mut out)
+            .expect("running");
+        let queued = sched
+            .execute(now(2), exec_req("operations/q", b"q", 100), &mut out)
+            .expect("queued");
+        assert!(extract_assign(&out).is_some());
+        out.clear();
+        sched.unwatch(now(3), running, &mut out);
+        sched.unwatch(now(3), queued, &mut out);
+        let armed: Vec<_> = out
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ClientLessArmed { operation, timeout } => Some((*operation, *timeout)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            armed,
+            [
+                (running, Duration::from_secs(5)),
+                (queued, Duration::from_secs(5))
+            ],
+            "the timer is armed once per operation that lost its last watcher"
+        );
+
+        out.clear();
+        sched.on_timer(now(9), &mut out);
+
+        let mut causes = cancelled_causes(&out);
+        causes.sort_by_key(|(operation, _)| *operation == queued);
+        assert_eq!(
+            causes,
+            [
+                (running, CancelCause::ClientLessExpiry),
+                (queued, CancelCause::ClientLessExpiry)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_requeue_says_why_the_operation_returned_to_the_queue_before_it_is_queued() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let worker = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        let op = sched
+            .execute(now(2), exec_req("operations/lost", b"lost", 100), &mut out)
+            .expect("execute");
+        assert!(
+            !out.iter()
+                .any(|effect| matches!(effect, Effect::Requeued { .. })),
+            "the first queue entry is an admission, not a requeue"
+        );
+
+        out.clear();
+        sched.on_worker_lost(now(3), worker, &mut out);
+
+        let events: Vec<_> = out
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Requeued { operation, cause } => {
+                    Some(format!("requeued {operation:?} {cause:?}"))
+                }
+                Effect::NotifyWatchers {
+                    operation,
+                    event: OperationUpdate::Queued,
+                } => Some(format!("queued {operation:?}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                format!("requeued {op:?} WorkerLoss"),
+                format!("queued {op:?}")
+            ]
+        );
+    }
+
+    /// An action that asks for the given memory and, when set, disk.
+    fn sized_request(name: &str, memory_gib: u64, disk_gib: Option<u64>) -> AdmissionRequest {
+        let mut request = exec_req(&format!("operations/{name}"), name.as_bytes(), 100);
+        request.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (memory_gib * 1024 * 1024).to_string(),
+        );
+        if let Some(disk) = disk_gib {
+            request.platform_properties.insert(
+                property::DISK_KB.to_owned(),
+                (disk * 1024 * 1024).to_string(),
+            );
+        }
+        request
+    }
+
+    /// A 2 GiB worker of the small fleet: no action of 6 GiB fits it.
+    fn register_spare(sched: &mut Scheduler, seed: u8, at: u64, out: &mut Effects) -> WorkerKey {
+        sched
+            .register(
+                now(at),
+                worker_reg("small", &format!("i-spare-{seed}"), seed, 4_000, 2, 100),
+                out,
+            )
+            .expect("spare worker")
+    }
+
+    fn pending_for(out: &Effects, operation: OperationKey) -> Vec<&'static str> {
+        out.iter()
+            .filter_map(|effect| match effect {
+                Effect::PendingReason {
+                    operation: pending,
+                    reason,
+                    ..
+                } if *pending == operation => Some(*reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Registers and loses a spare worker: a scan of that worker, then a pass over every fleet.
+    fn scan_and_pass(sched: &mut Scheduler, seed: u8, at: u64, out: &mut Effects) {
+        let spare = register_spare(sched, seed, at, out);
+        sched.on_worker_lost(now(at), spare, out);
+    }
+
+    struct BlockedInTwoFleets {
+        sched: Scheduler,
+        large: WorkerKey,
+        running_on_large: AttemptId,
+        blocked: OperationKey,
+        out: Effects,
+    }
+
+    /// A small fleet whose worker lacks memory for `blocked`, and a large fleet whose worker
+    /// lacks disk for it: the reasons differ by fleet, and a pass over both says `disk`.
+    fn blocked_in_two_fleets() -> BlockedInTwoFleets {
+        let cat = two_fleet_catalog();
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        sched
+            .register(
+                now(1),
+                worker_reg("small", "i-small", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("small worker");
+        let large = sched
+            .register(
+                now(1),
+                worker_reg("large", "i-large", 2, 16_000, 32, 100),
+                &mut out,
+            )
+            .expect("large worker");
+        sched
+            .execute(
+                now(2),
+                sized_request("fills-small-memory", 6, None),
+                &mut out,
+            )
+            .expect("small runner");
+        out.clear();
+        sched
+            .execute(
+                now(2),
+                sized_request("fills-large-disk", 20, Some(95)),
+                &mut out,
+            )
+            .expect("large runner");
+        let (worker, _, running_on_large, _) = extract_assign(&out).expect("assigned");
+        assert_eq!(worker, large, "only the large fleet has 20 GiB");
+        out.clear();
+        let blocked = sched
+            .execute(now(3), sized_request("blocked", 6, None), &mut out)
+            .expect("blocked");
+        BlockedInTwoFleets {
+            sched,
+            large,
+            running_on_large,
+            blocked,
+            out,
+        }
+    }
+
+    #[test]
+    fn an_operation_waiting_for_a_held_worker_names_the_holder() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        sched
+            .execute(now(2), sized_request("running", 6, None), &mut out)
+            .expect("running");
+        let mut gate = sized_request("gate", 8, None);
+        gate.priority = 250;
+        let holder = sched.execute(now(3), gate, &mut out).expect("gate");
+        out.clear();
+
+        let waiting = sched
+            .execute(now(4), sized_request("small-one", 1, None), &mut out)
+            .expect("waiting");
+
+        let reasons: Vec<_> = out
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::PendingReason {
+                    operation,
+                    reason,
+                    holder,
+                } if *operation == waiting => Some((*reason, *holder)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            [("held_by", Some(holder))],
+            "the gate action holds the only worker"
+        );
+    }
+
+    #[test]
+    fn an_operation_blocked_differently_in_two_fleets_reports_its_reason_once_across_passes() {
+        let BlockedInTwoFleets {
+            mut sched,
+            blocked,
+            mut out,
+            ..
+        } = blocked_in_two_fleets();
+        let mut reported = pending_for(&out, blocked);
+        assert_eq!(reported, ["disk"], "the whole evaluation says why");
+
+        for (index, seed) in (10_u8..14).enumerate() {
+            out.clear();
+            scan_and_pass(&mut sched, seed, 4 + index as u64, &mut out);
+            reported.extend(pending_for(&out, blocked));
+        }
+
+        assert_eq!(
+            reported,
+            ["disk"],
+            "a pass sees the small fleet alone first, and says nothing about it"
+        );
+        let op = sched.operations().get(blocked).expect("blocked");
+        assert_eq!(sched.queue().pending_reason(op), Some("disk"));
+    }
+
+    #[test]
+    fn worker_scans_alternating_with_fleet_passes_report_one_reason() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        for seed in 1..=2_u8 {
+            sched
+                .register(
+                    now(1),
+                    worker_reg("small", &format!("i-{seed}"), seed, 16_000, 8, 100),
+                    &mut out,
+                )
+                .expect("worker");
+        }
+        // One worker lacks memory for the blocked action, the other lacks disk.
+        sched
+            .execute(now(2), sized_request("fills-memory", 6, None), &mut out)
+            .expect("runner");
+        sched
+            .execute(now(2), sized_request("fills-disk", 1, Some(95)), &mut out)
+            .expect("runner");
+        out.clear();
+        let blocked = sched
+            .execute(now(3), sized_request("blocked", 6, None), &mut out)
+            .expect("blocked");
+        let mut reported = pending_for(&out, blocked);
+        assert_eq!(reported, ["disk"]);
+
+        for (index, seed) in (10_u8..14).enumerate() {
+            out.clear();
+            scan_and_pass(&mut sched, seed, 4 + index as u64, &mut out);
+            reported.extend(pending_for(&out, blocked));
+        }
+
+        assert_eq!(
+            reported,
+            ["disk"],
+            "the spare's scan says memory and the pass says disk, but only the pass counts"
+        );
+    }
+
+    /// How many queued operations the pending cells count, whatever their reason.
+    fn counted_pending(sched: &Scheduler) -> u64 {
+        sched
+            .queue()
+            .pending_cells()
+            .map(|(_, _, count, _)| count)
+            .sum()
+    }
+
+    #[test]
+    fn a_refit_that_clears_the_reason_evaluates_the_operation_again_beyond_the_scan_limit() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut policy = default_policy();
+        // The rescan of the fleet stops after one blocked entry in each of its two segments, so
+        // it never reaches the operations behind the first two.
+        policy.dispatch_scan_limit = 1;
+        let mut sched = make_scheduler(&catalog, policy);
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-live", 1, 8_000, 16, 100);
+        reg.ceilings.cpu_millicores = 8_000;
+        reg.max_inflight = NonZeroU32::new(1);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let queued: Vec<OperationKey> = (0..4)
+            .map(|index| {
+                sched
+                    .execute(
+                        now(3),
+                        exec_req(
+                            &format!("operations/queued-{index}"),
+                            format!("queued-{index}").as_bytes(),
+                            100,
+                        ),
+                        &mut out,
+                    )
+                    .expect("queued")
+            })
+            .collect();
+        let before: Vec<ActionResources> = queued
+            .iter()
+            .map(|&key| {
+                let waiting = sched.operations().get(key).expect("queued");
+                assert!(
+                    sched.queue().pending_reason(waiting).is_some(),
+                    "the admission evaluated it"
+                );
+                waiting.reservation
+            })
+            .collect();
+        out.clear();
+
+        sched.on_worker(
+            now(4),
+            worker,
+            WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                load: None,
+                inflight: vec![crate::attempts::AttemptUsageUpdate {
+                    attempt_id,
+                    cpu_millicores: 6_000,
+                    memory: Bytes::gib(6),
+                }],
+            },
+            &mut out,
+        );
+        for (&key, before) in queued.iter().zip(&before) {
+            let refitted = sched.operations().get(key).expect("queued");
+            assert_ne!(
+                refitted.reservation, *before,
+                "the observation refit {key:?}"
+            );
+            assert!(
+                sched.queue().pending_reason(refitted).is_some(),
+                "{key:?} was refitted and must be evaluated again, whatever the scan reached"
+            );
+        }
+
+        // Only worker scans follow: they record nothing, and the reason must stay.
+        scan_and_pass(&mut sched, 9, 5, &mut out);
+        for &key in &queued {
+            let waiting = sched.operations().get(key).expect("queued");
+            assert!(
+                sched.queue().pending_reason(waiting).is_some(),
+                "a worker registering does not take the reason away"
+            );
+        }
+        assert_eq!(
+            counted_pending(&sched),
+            4,
+            "the gauges still count every operation"
+        );
+    }
+
+    #[test]
+    fn a_promotion_evaluates_the_operation_again_and_records_why_it_waits() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        let mut out = Effects::new();
+        sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        sched
+            .execute(now(2), sized_request("running", 6, None), &mut out)
+            .expect("running");
+        let blocked = sched
+            .execute(now(3), sized_request("blocked", 6, None), &mut out)
+            .expect("blocked");
+        assert_eq!(
+            sched.operations().get(blocked).expect("blocked").stage,
+            OperationStage::Queued,
+            "the worker has no room for a second 6 GiB action"
+        );
+        out.clear();
+
+        let mut promotion = sized_request("blocked", 6, None);
+        promotion.name = OperationName::try_new("operations/promoted").expect("name");
+        promotion.priority = 200;
+        let joined = sched.execute(now(4), promotion, &mut out).expect("joined");
+        assert_eq!(
+            joined, blocked,
+            "the second Execute joins the queued action"
+        );
+
+        let op = sched.operations().get(blocked).expect("blocked");
+        assert_eq!(op.priority, 200, "the Execute promoted the action");
+        assert_eq!(op.stage, OperationStage::Queued);
+        assert!(
+            sched.queue().pending_reason(op).is_some(),
+            "the promotion evaluated the action again instead of clearing its reason"
+        );
+        assert_eq!(counted_pending(&sched), 1);
+    }
+
+    #[test]
+    fn a_reason_found_in_an_earlier_fleet_is_not_reported_after_a_later_fleet_places_the_operation()
+    {
+        let BlockedInTwoFleets {
+            mut sched,
+            large,
+            running_on_large,
+            blocked,
+            ..
+        } = blocked_in_two_fleets();
+
+        // The large fleet's runner finishes: the pass scans the small fleet first, where the
+        // operation is still blocked, then places it in the large fleet.
+        let out = finish_attempt_ok(&mut sched, large, running_on_large, 4, 5);
+
+        let placed = out.iter().any(|effect| {
+            matches!(effect, Effect::AssignWorker { operation, .. } if *operation == blocked)
+        });
+        assert!(placed, "the large fleet has room now");
+        assert!(
+            pending_for(&out, blocked).is_empty(),
+            "no reason may follow, or precede, a placement in the same pass: {:?}",
+            pending_for(&out, blocked)
+        );
     }
 }

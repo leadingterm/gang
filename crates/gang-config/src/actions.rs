@@ -127,6 +127,10 @@ impl Default for HeadroomTuning {
     }
 }
 
+/// The interval of the sweep that logs operations still queued: whole seconds, from ten seconds
+/// to one day.
+pub type QueuedLogInterval = BoundedDuration<NANOS_PER_SECOND, 10, 86_400>;
+
 /// Policy shared by action scheduling and worker enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
@@ -177,6 +181,14 @@ pub struct ActionsConfig {
         controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:823)"
     )]
     pub retain_completed_for: WholeSeconds,
+    /// How often the controller sweeps for operations that are still queued and have logged
+    /// nothing for a whole interval, in whole seconds from `10s` to one day. An operation's first
+    /// line comes one to two intervals after its last, because one sweep serves them all.
+    /// Default: `5m`.
+    #[worker_reads(
+        controller = "read only by the engine's still-queued log sweep (gang-engine/src/actor.rs:862)"
+    )]
+    pub queued_log_interval: QueuedLogInterval,
     /// Byte ceiling for terminal operation results and diagnostics. Default: `384MiB`.
     #[worker_reads(
         controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:822)"
@@ -236,6 +248,7 @@ impl Default for ActionsConfig {
             history_siblings: SiblingHistoryTuning::default(),
             history_flush_interval: NonZeroDuration::from_secs(30),
             retain_completed_for: WholeSeconds::from_units(3600),
+            queued_log_interval: QueuedLogInterval::from_units(300),
             retained_operations_memory_budget: NonZeroBytes::mib(384),
             max_job_retries: NonZeroU32::MIN.saturating_add(2),
             max_worker_loss_retries: NonZeroU32::MIN.saturating_add(9),

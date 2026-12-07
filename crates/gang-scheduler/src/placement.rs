@@ -19,7 +19,7 @@ use gang_types::ActionResources;
 use crate::backfill::{Backfill, BackfillKind, ProjectedFit};
 use crate::ledger::WorkerLedger;
 use crate::operations::{Now, Operation, OperationKey, OperationStage, Operations};
-use crate::pending::Block;
+use crate::pending::{Block, Coverage};
 use crate::qos;
 use crate::queue::{HeadroomRelease, NO_CURSOR, OperationQueue, QueueKey, ScanCursor};
 use crate::workers::{Worker, WorkerKey, WorkerRegistry};
@@ -957,7 +957,7 @@ pub(crate) fn place_with_backfill(
                 Block::HeldBy { worker, .. } => workers.get(worker).map(|worker| worker.fleet),
                 _ => None,
             };
-            queue.record_block(operations, entry, fleet, reason);
+            queue.record_block(operations, entry, fleet, reason, Coverage::All);
             return None;
         }
     };
@@ -1230,12 +1230,14 @@ pub(crate) fn scan_queue(
     let Some(fleet) = target.fleet(workers) else {
         return;
     };
-    queue.begin_scan(fleet);
+    let fleet_scan = matches!(target, ScanTarget::Fleet(_));
+    if fleet_scan {
+        queue.begin_scan(fleet);
+    }
     // Both marks are consumed: one re-plan answers every event since the last.
     if workers.take_released(fleet) | queue.take_replan(fleet) {
         replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
     }
-    let fleet_scan = matches!(target, ScanTarget::Fleet(_));
     let mut target = target;
     let mut after = None;
     while let Some((head, worker)) = queue.next_headroom(fleet, after) {
@@ -1248,12 +1250,10 @@ pub(crate) fn scan_queue(
             .zip(operations.get(head.key))
             .ok_or(Block::NoFittingWorker)
             .and_then(|(worker, op)| check_worker(worker, op));
-        if let Err(reason) = worker_check {
-            queue.record_block(operations, head, Some(fleet), reason);
+        if worker_check.is_err() {
             continue;
         }
         if !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
-            queue.record_block(operations, head, Some(fleet), Block::NoTierCredit);
             target = ScanTarget::Fleet(fleet);
             continue;
         }
@@ -1357,6 +1357,18 @@ struct Scan<'a, 'b> {
 }
 
 impl Scan<'_, '_> {
+    /// How much of an operation's candidate fleets this scan evaluated it against.
+    fn coverage(&self, candidates: gang_types::FleetSet) -> Coverage {
+        match self.target {
+            ScanTarget::Fleet(fleet)
+                if candidates.into_iter().all(|candidate| candidate <= fleet) =>
+            {
+                Coverage::All
+            }
+            ScanTarget::Fleet(_) | ScanTarget::Worker(_) => Coverage::Part,
+        }
+    }
+
     /// Places entries from after `previous` until the budget runs out, the target is full or the
     /// queue ends, leaving `previous` at the last entry inspected.
     fn segment(&mut self, segment: ScanSegment, previous: &mut ScanCursor) -> SegmentEnd {
@@ -1392,8 +1404,14 @@ impl Scan<'_, '_> {
                         self.backfill.as_deref_mut(),
                         &mut self.saw_feasible,
                     );
-                    self.queue
-                        .record_block(self.operations, entry, Some(self.fleet), reason);
+                    let coverage = self.coverage(op.candidates);
+                    self.queue.record_block(
+                        self.operations,
+                        entry,
+                        Some(self.fleet),
+                        reason,
+                        coverage,
+                    );
                     skipped = skipped.saturating_add(1);
                     if skipped >= self.limit {
                         self.queue.yield_scan(self.fleet, entry.priority.0);

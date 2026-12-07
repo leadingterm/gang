@@ -29,13 +29,14 @@ mod harness {
     use gang_clock::{Tick, Timestamp};
     use gang_config::{ActionsConfig, ScalingConfig, WholeKib};
     use gang_scheduler::{
-        AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
-        DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
-        OldestQueued, Operation, OperationKey, OperationStage, OperationUpdate, PriorityTier,
-        QueueKey, RegisterError, RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey,
-        Worker, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
-        WorkerKey, WorkerRegistration, candidate_fleets, cmp_reserved_cpu_fraction,
-        compare_workers, select_worker_for_operation, weight_for_reservation,
+        AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, CancelCause, Census,
+        CompletionStatus, DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause,
+        Learned, Now, OldestQueued, Operation, OperationKey, OperationStage, OperationUpdate,
+        PriorityTier, QueueKey, RegisterError, RehomeReason, RetryCounts, Scheduler,
+        SchedulerPolicy, SketchKey, Worker, WorkerCompleted, WorkerEvent, WorkerExecuted,
+        WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration, candidate_fleets,
+        cmp_reserved_cpu_fraction, compare_workers, select_worker_for_operation,
+        weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, ObservedCapacity,
@@ -1333,7 +1334,7 @@ mod harness {
                             event,
                             OperationUpdate::Completed
                                 | OperationUpdate::Failed(_)
-                                | OperationUpdate::Cancelled
+                                | OperationUpdate::Cancelled(_)
                         ) {
                             let prev = self.terminal_events.insert(operation, event.clone());
                             assert!(
@@ -1366,7 +1367,10 @@ mod harness {
                     | Effect::BackfillFenceRefused { .. }
                     | Effect::BackfillWastedCpu(_)
                     | Effect::BackfillHeadStarted { .. }
-                    | Effect::QueueWaitEnded { .. } => {}
+                    | Effect::QueueWaitEnded { .. }
+                    | Effect::Requeued { .. }
+                    | Effect::PendingReason { .. }
+                    | Effect::ClientLessArmed { .. } => {}
                 }
             }
             self.verify_hold_releases(context);
@@ -1507,17 +1511,19 @@ mod harness {
                 deadline,
                 context,
             );
-            assert_eq!(
-                cpu_weight,
-                weight_for_reservation(op.priority, op.reservation.cpu_millicores)
-            );
-            verify_exact_qos_weight(
-                op.priority,
-                op.reservation.cpu_millicores,
-                cpu_weight,
-                self.seed,
-                self.step,
-            );
+            // The weight belongs to the attempt, which holds its own copy of the reservation it
+            // was dispatched with. The operation's reservation is only the plan its next
+            // placement uses, and a refit later in the same call may change it, so the weight is
+            // checked against the attempt's reservation, not the operation's.
+            let reserved = self
+                .scheduler
+                .attempts()
+                .get(attempt)
+                .expect("assigned attempt")
+                .reservation
+                .cpu_millicores;
+            assert_eq!(cpu_weight, weight_for_reservation(op.priority, reserved));
+            verify_exact_qos_weight(op.priority, reserved, cpu_weight, self.seed, self.step);
             assert!(self.scheduler.attempts().get(attempt).is_some());
             assert_eq!(
                 self.scheduler.attempts().lookup_id(attempt_id),
@@ -5906,7 +5912,7 @@ mod harness {
         );
         assert_eq!(
             sim.terminal_events.get(&op),
-            Some(&OperationUpdate::Cancelled),
+            Some(&OperationUpdate::Cancelled(CancelCause::ClientLessExpiry)),
             "expired queued operation must release actor-owned state through a terminal event"
         );
     }

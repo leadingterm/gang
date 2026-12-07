@@ -15,6 +15,7 @@ use crate::attempts::{
     PublishEvent, WorkerLossOutcome,
 };
 use crate::backfill::BackfillStop;
+use crate::effects::CancelCause;
 use crate::operations::{ClientLessExpiry, DroppedOperation, Now, OperationKey, Operations};
 use crate::queue::OperationQueue;
 use crate::workers::{WorkerKey, WorkerRegistry};
@@ -249,8 +250,10 @@ impl TimerEffects {
                 *key
             }
         };
-        self.publish
-            .push(PublishEvent::Cancelled { operation: key });
+        self.publish.push(PublishEvent::Cancelled {
+            operation: key,
+            cause: CancelCause::ClientLessExpiry,
+        });
     }
 
     fn record_kill(

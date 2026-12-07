@@ -362,18 +362,6 @@ impl ControllerHandle {
         reply_rx.await.map_err(|_| ControllerClosed)
     }
 
-    /// Explicitly detaches one watcher from `operation`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ControllerClosed`] if the actor has stopped.
-    pub async fn unwatch(&self, operation: OperationKey) -> Result<(), ControllerClosed> {
-        self.client_tx
-            .send(ClientMsg::Unwatch { operation })
-            .await
-            .map_err(|_| ControllerClosed)
-    }
-
     /// Cancels `operation` immediately.
     ///
     /// # Errors
@@ -2502,6 +2490,669 @@ mod tests {
         );
 
         drop(third);
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    /// The lines logged for the client `invocation` with `event`, in order.
+    fn logged(invocation: &str, event: &str) -> Vec<BTreeMap<String, String>> {
+        LOGGED
+            .lock()
+            .iter()
+            .filter(|line| {
+                line.get("invocation").is_some_and(|id| id == invocation)
+                    && line.get("event").is_some_and(|name| name == event)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The only line logged for the client `invocation` with `event`.
+    fn only_line(invocation: &str, event: &str) -> BTreeMap<String, String> {
+        let mut lines = logged(invocation, event);
+        assert_eq!(lines.len(), 1, "{event} for {invocation}: {lines:?}");
+        lines.remove(0)
+    }
+
+    /// An `Execute` from the client `invocation` of an action of the given seed.
+    fn execute_from_client(
+        invocation: &str,
+        name: &str,
+        seed: &[u8],
+        priority: i32,
+    ) -> ExecuteSpec {
+        let caller = test_identity();
+        let mut origin = test_origin(Arc::clone(&caller));
+        origin.build.invocation = InvocationId::try_new(invocation).expect("invocation");
+        ExecuteSpec {
+            request: exec_req(name, seed, priority),
+            caller: Some(caller),
+            origin: Some(origin),
+            inline: None,
+            timeout: Some(Duration::from_secs(42)),
+        }
+    }
+
+    /// Returns once the client lane has handled everything sent before: the lane is ordered, and
+    /// a cancel replies when it has been applied.
+    async fn client_lane_barrier(handle: &ControllerHandle) {
+        static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let watch = handle
+            .execute(ExecuteSpec::new(exec_req(
+                &format!("operations/barrier-{number}"),
+                format!("barrier-{number}").as_bytes(),
+                10,
+            )))
+            .await
+            .expect("execute");
+        handle.cancel(watch.key()).await.expect("cancel");
+    }
+
+    type Started = (
+        ControllerHandle,
+        tokio::task::JoinHandle<()>,
+        Arc<TestClock>,
+    );
+
+    fn controller_with_clock() -> Started {
+        controller_with_policy(test_policy())
+    }
+
+    fn controller_with_policy(policy: SchedulerPolicy) -> Started {
+        controller_with(policy, crate::actor::test_runtime())
+    }
+
+    fn controller_with(policy: SchedulerPolicy, runtime: ControllerRuntime) -> Started {
+        capture_operation_logs();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (handle, task) = spawn_controller(
+            make_scheduler(policy),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            runtime,
+        );
+        (handle, task, clock)
+    }
+
+    /// A policy under which nothing times out for hours, except what a test sets.
+    fn patient_policy() -> SchedulerPolicy {
+        let hours = Duration::from_hours(3);
+        SchedulerPolicy {
+            worker_timeout: hours,
+            dispatch_ack_timeout: hours,
+            attempt_budget: hours,
+            client_action_timeout: hours,
+            ..test_policy()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn admission_is_logged_once_and_a_joining_execute_names_the_joined_operation() {
+        let (handle, task, _clock) = controller_with_clock();
+        let with_floors = |mut spec: ExecuteSpec| {
+            spec.request.platform_properties.extend([
+                (property::CPU_MILLICORES.to_owned(), "2500".to_owned()),
+                (
+                    property::MEMORY_KB.to_owned(),
+                    (3 * 1024 * 1024).to_string(),
+                ),
+            ]);
+            spec
+        };
+        let first = handle
+            .execute(with_floors(execute_from_client(
+                "adm",
+                "operations/adm-first",
+                b"adm",
+                250,
+            )))
+            .await
+            .expect("execute");
+        let second = handle
+            .execute(with_floors(execute_from_client(
+                "adm-joiner",
+                "operations/adm-second",
+                b"adm",
+                250,
+            )))
+            .await
+            .expect("a second Execute of the same action joins the first");
+        assert_eq!(first.key(), second.key());
+
+        let admitted = only_line("adm", "admitted");
+        assert_eq!(admitted["operation"], first.name().to_string());
+        assert_eq!(admitted["digest"], Digest::from_bytes(b"adm").to_string());
+        assert_eq!(admitted["target"], "//app:bin");
+        assert_eq!(admitted["mnemonic"], "Rustc");
+        assert_eq!(admitted["tier"], "gate");
+        assert_eq!(admitted["priority"], "250");
+        assert_eq!(admitted["candidates"], "small");
+        assert_eq!(admitted["timeout_ms"], "42000");
+        assert_eq!(admitted["floor_cpu_millicores"], "2500");
+        assert_eq!(admitted["floor_memory_kb"], (3 * 1024 * 1024).to_string());
+        assert!(!admitted.contains_key("floor_disk_kb"), "{admitted:?}");
+        assert_eq!(admitted["memory_bytes"], (3_u64 << 30).to_string());
+        for field in ["cpu_millicores", "disk_bytes"] {
+            assert!(
+                admitted[field].parse::<u64>().is_ok_and(|value| value > 0),
+                "{field}: {admitted:?}"
+            );
+        }
+        assert!(
+            !admitted.contains_key("learned_cpu_millicores"),
+            "nothing was learned for a new action: {admitted:?}"
+        );
+        assert!(logged("adm-joiner", "admitted").is_empty());
+
+        let joined = only_line("adm", "joined");
+        assert_eq!(
+            joined["joiner"],
+            crate::actor::test_operation_name("operations/adm-second").to_string()
+        );
+        assert_eq!(joined["joiner_invocation"], "adm-joiner");
+        assert_eq!(joined["watchers"], "2");
+        assert_eq!(joined["digest"], admitted["digest"]);
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_action_that_needed_more_than_it_fit_is_admitted_with_its_learned_reservation() {
+        let (handle, task, clock) = controller_with_clock();
+        let mut worker = handle
+            .register_worker(worker_reg("i-learned", 5))
+            .await
+            .expect("register");
+        let mut watch = handle
+            .execute(execute_from_client("lr", "operations/lr-first", b"lr", 100))
+            .await
+            .expect("execute");
+        let assign = next_assign(&mut worker).await;
+        let attempt: AttemptId = assign.attempt.parse().expect("attempt id");
+        assert!(
+            !only_line("lr", "admitted").contains_key("learned_cpu_millicores"),
+            "nothing was learned for a new action"
+        );
+
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        watch.changed().await.expect("executing update");
+        clock.advance(Duration::from_secs(3));
+        // 40 s of CPU in 3 s is far more than the 2 cores of the worker.
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Executed(WorkerExecuted {
+                    attempt_id: attempt.clone(),
+                    usage: AttemptUsage {
+                        window_quantile_cpu_millicores: None,
+                        peak_memory: Some(Bytes::mib(256)),
+                        peak_disk: Some(Bytes::mib(32)),
+                        cpu_time: Some(Duration::from_secs(40)),
+                        wall_time: Duration::from_secs(3),
+                        oom_kills: 0,
+                    },
+                    kill: None,
+                    side_channel_memory_failure: false,
+                    deadline_exceeded: false,
+                }),
+            )
+            .await
+            .expect("executed");
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id: attempt,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+            )
+            .await
+            .expect("completed");
+        watch.changed().await.expect("completed update");
+
+        let _second = handle
+            .execute(execute_from_client(
+                "lr-again",
+                "operations/lr-second",
+                b"lr",
+                100,
+            ))
+            .await
+            .expect("the same action runs again once the first completed");
+
+        let admitted = only_line("lr-again", "admitted");
+        let number = |field: &str| -> u64 {
+            admitted
+                .get(field)
+                .unwrap_or_else(|| panic!("{field} missing: {admitted:?}"))
+                .parse()
+                .unwrap_or_else(|_| panic!("{field} is not a number: {admitted:?}"))
+        };
+        assert!(
+            number("learned_cpu_millicores") > number("cpu_millicores"),
+            "the learned demand exceeds what could be reserved: {admitted:?}"
+        );
+        assert!(number("learned_memory_bytes") > 0, "{admitted:?}");
+        assert!(admitted.contains_key("learned_disk_bytes"), "{admitted:?}");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_watcher_that_leaves_is_named_and_the_last_arms_the_client_less_timer() {
+        let (handle, task, _clock) = controller_with_clock();
+        let first = handle
+            .execute(execute_from_client("wl", "operations/wl-first", b"wl", 100))
+            .await
+            .expect("execute");
+        let second = handle
+            .execute(execute_from_client(
+                "wl-joiner",
+                "operations/wl-second",
+                b"wl",
+                100,
+            ))
+            .await
+            .expect("execute");
+        let key = first.key();
+
+        drop(second);
+        client_lane_barrier(&handle).await;
+        let left = only_line("wl", "watcher_left");
+        assert_eq!(left["waiter"], "wl-joiner");
+        assert_eq!(left["watchers"], "1");
+        assert_eq!(left["release"], "client");
+        assert!(logged("wl", "client_less_armed").is_empty());
+
+        drop(first);
+        client_lane_barrier(&handle).await;
+        let lines = logged("wl", "watcher_left");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1]["waiter"], "wl");
+        assert_eq!(lines[1]["watchers"], "0");
+        assert_eq!(only_line("wl", "client_less_armed")["timeout_ms"], "15000");
+
+        handle.cancel(key).await.expect("cancel");
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_watcher_that_leaves_during_a_handoff_says_so() {
+        let handoff = crate::handoff::HandOff::new();
+        let (handle, task, _clock) = controller_with(
+            test_policy(),
+            crate::actor::test_runtime().with_handoff(handoff.clone()),
+        );
+        let watch = handle
+            .execute(execute_from_client("ho", "operations/ho", b"ho", 100))
+            .await
+            .expect("execute");
+        handoff.begin();
+
+        drop(watch);
+        client_lane_barrier(&handle).await;
+
+        assert_eq!(only_line("ho", "watcher_left")["release"], "handoff");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_operation_logs_who_cancelled_and_one_terminal_line() {
+        let (handle, task, _clock) = controller_with_clock();
+        let watch = handle
+            .execute(execute_from_client(
+                "cc",
+                "operations/cc-client",
+                b"cc",
+                100,
+            ))
+            .await
+            .expect("execute");
+
+        handle.cancel(watch.key()).await.expect("cancel");
+
+        let finished = only_line("cc", "finished");
+        assert_eq!(finished["outcome"], "cancelled");
+        assert_eq!(finished["status"], "CANCELLED");
+        assert_eq!(finished["cause"], "client_cancel");
+        assert_eq!(finished["digest"], Digest::from_bytes(b"cc").to_string());
+        assert!(!finished.contains_key("exit_code"));
+        assert!(!finished.contains_key("kind"), "{finished:?}");
+        assert_eq!(only_line("cc", "left_queue")["end"], "cancelled");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_operation_nobody_watches_expires_with_its_cause() {
+        let (handle, task, clock) = controller_with_clock();
+        let watch = handle
+            .execute(execute_from_client(
+                "cl",
+                "operations/cl-expiry",
+                b"cl",
+                100,
+            ))
+            .await
+            .expect("execute");
+        drop(watch);
+        client_lane_barrier(&handle).await;
+
+        clock.advance(Duration::from_secs(15));
+        sync(&handle).await;
+
+        let finished = only_line("cl", "finished");
+        assert_eq!(finished["outcome"], "cancelled");
+        assert_eq!(finished["cause"], "client_less_expiry");
+        assert_eq!(only_line("cl", "left_queue")["end"], "dropped");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dispatch_a_loss_and_a_completion_are_each_logged_once_with_their_fields() {
+        let (handle, task, clock) = controller_with_clock();
+        let mut worker = handle
+            .register_worker(worker_reg("i-lifecycle", 3))
+            .await
+            .expect("register");
+        let mut watch = handle
+            .execute(execute_from_client("lc", "operations/lc-run", b"lc", 100))
+            .await
+            .expect("execute");
+        let first = next_assign(&mut worker).await;
+
+        let dispatched = only_line("lc", "dispatched");
+        assert_eq!(dispatched["attempt"], first.attempt);
+        assert!(
+            dispatched["worker"].starts_with("i-lifecycle"),
+            "{dispatched:?}"
+        );
+        assert_eq!(dispatched["segment"], "head");
+        assert_eq!(dispatched["guaranteed"], "false");
+        assert_eq!(dispatched["attempt_deadline_ms"], "30000");
+        for field in ["cpu_millicores", "memory_bytes", "disk_bytes"] {
+            assert!(
+                dispatched[field]
+                    .parse::<u64>()
+                    .is_ok_and(|value| value > 0),
+                "{field}: {dispatched:?}"
+            );
+        }
+        assert_eq!(only_line("lc", "left_queue")["end"], "dispatched");
+
+        handle.worker_lost(worker.key).await.expect("lost");
+        sync(&handle).await;
+        let requeued = only_line("lc", "requeued");
+        assert_eq!(requeued["cause"], "worker_loss");
+        assert_eq!(requeued["digest"], Digest::from_bytes(b"lc").to_string());
+        for field in ["cpu_millicores", "memory_bytes", "disk_bytes"] {
+            assert_eq!(
+                requeued[field], dispatched[field],
+                "the reservation is unchanged"
+            );
+        }
+
+        let mut worker = handle
+            .register_worker(worker_reg("i-lifecycle-2", 4))
+            .await
+            .expect("register");
+        let second = next_assign(&mut worker).await;
+        assert_ne!(second.attempt, first.attempt);
+        let attempt: AttemptId = second.attempt.parse().expect("id");
+        complete_attempt_ok(
+            &handle,
+            &clock,
+            worker.key,
+            attempt,
+            &mut watch,
+            1,
+            Some(CompletionPayload {
+                exit_code: 3,
+                ..CompletionPayload::default()
+            }),
+        )
+        .await;
+
+        let finished = only_line("lc", "finished");
+        assert_eq!(finished["outcome"], "completed");
+        assert_eq!(finished["status"], "OK");
+        assert_eq!(finished["exit_code"], "3");
+        assert_eq!(finished["attempts"], "2");
+        assert!(!finished.contains_key("kind"), "{finished:?}");
+        assert!(!finished.contains_key("cause"), "{finished:?}");
+        assert_eq!(logged("lc", "dispatched").len(), 2);
+        assert_eq!(logged("lc", "attempt_ended").len(), 2);
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gate_dispatch_is_guaranteed_and_two_requeues_in_one_batch_log_two_causes() {
+        let (handle, task, _clock) = controller_with_clock();
+        let mut worker = handle
+            .register_worker(worker_reg("i-two", 7))
+            .await
+            .expect("register");
+        let with_floor = |mut spec: ExecuteSpec| {
+            spec.request
+                .platform_properties
+                .insert(property::CPU_MILLICORES.to_owned(), "2000".to_owned());
+            spec
+        };
+        let _first = handle
+            .execute(with_floor(execute_from_client(
+                "rq",
+                "operations/rq-first",
+                b"rq-1",
+                250,
+            )))
+            .await
+            .expect("execute");
+        let _second = handle
+            .execute(with_floor(execute_from_client(
+                "rq",
+                "operations/rq-second",
+                b"rq-2",
+                250,
+            )))
+            .await
+            .expect("execute");
+        next_assign(&mut worker).await;
+        next_assign(&mut worker).await;
+        let dispatched = logged("rq", "dispatched");
+        assert_eq!(dispatched.len(), 2);
+        assert!(
+            dispatched.iter().all(|line| line["guaranteed"] == "true"),
+            "gate actions are guaranteed their CPU: {dispatched:?}"
+        );
+
+        // One worker loss requeues both in one batch, before anything is drained.
+        handle.worker_lost(worker.key).await.expect("lost");
+        sync(&handle).await;
+
+        let requeued = logged("rq", "requeued");
+        assert_eq!(requeued.len(), 2, "{requeued:?}");
+        assert!(requeued.iter().all(|line| line["cause"] == "worker_loss"));
+        let operations: std::collections::BTreeSet<_> = requeued
+            .iter()
+            .map(|line| line["operation"].clone())
+            .collect();
+        assert_eq!(operations.len(), 2, "one line per operation");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_attempt_past_its_deadline_logs_its_status_and_failure_kind() {
+        let (handle, task, clock) = controller_with_policy(SchedulerPolicy {
+            worker_timeout: Duration::from_hours(3),
+            ..test_policy()
+        });
+        let mut worker = handle
+            .register_worker(worker_reg("i-deadline", 5))
+            .await
+            .expect("register");
+        let mut watch = handle
+            .execute(execute_from_client("dl", "operations/dl-run", b"dl", 100))
+            .await
+            .expect("execute");
+        let assign = next_assign(&mut worker).await;
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: assign.attempt.parse().expect("id"),
+                },
+            )
+            .await
+            .expect("accept");
+        watch.changed().await.expect("executing");
+
+        // The attempt budget is 30 s from the dispatch.
+        clock.advance(Duration::from_secs(30));
+        let failed = watch.changed().await.expect("failed");
+        assert!(
+            matches!(failed.update, OperationUpdate::Failed(_)),
+            "{:?}",
+            failed.update
+        );
+
+        let finished = only_line("dl", "finished");
+        assert_eq!(finished["outcome"], "failed");
+        assert_eq!(finished["status"], "DEADLINE_EXCEEDED");
+        assert_eq!(finished["kind"], "deadline_exceeded");
+        assert!(!finished.contains_key("cause"), "{finished:?}");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    /// A worker running a 6 GiB action, and a second 6 GiB action waiting for it.
+    async fn blocked_operation(
+        invocation: &str,
+        policy: SchedulerPolicy,
+    ) -> (
+        Started,
+        crate::actor::RegisteredWorker,
+        AttemptId,
+        OperationWatch,
+    ) {
+        let (handle, task, clock) = controller_with_policy(policy);
+        let mut worker = handle
+            .register_worker(worker_reg("i-blocked", 6))
+            .await
+            .expect("register");
+        let running = ExecuteSpec {
+            request: sized_request(&format!("operations/{invocation}-run"), 6),
+            ..execute_from_client(
+                invocation,
+                &format!("operations/{invocation}-run"),
+                b"run",
+                100,
+            )
+        };
+        let _running = handle.execute(running).await.expect("execute");
+        let attempt = next_assign(&mut worker).await.attempt.parse().expect("id");
+        let waiting = ExecuteSpec {
+            request: sized_request(&format!("operations/{invocation}-wait"), 6),
+            ..execute_from_client(
+                invocation,
+                &format!("operations/{invocation}-wait"),
+                b"wait",
+                100,
+            )
+        };
+        let waiting = handle.execute(waiting).await.expect("execute");
+        ((handle, task, clock), worker, attempt, waiting)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_operation_logs_its_reason_once_and_still_queued_only_at_the_interval() {
+        let ((handle, task, clock), _worker, _attempt, waiting) =
+            blocked_operation("bq", patient_policy()).await;
+        let operation = waiting.name().to_string();
+        let pending = only_line("bq", "pending");
+        assert_eq!(pending["operation"], operation);
+        assert_eq!(pending["reason"], "no_fitting_worker");
+        assert_eq!(pending["queued_age_ms"], "0");
+        assert_eq!(pending["tier"], "interactive");
+        assert!(!pending.contains_key("holder"), "{pending:?}");
+
+        let still_queued = || logged("bq", "still_queued").len();
+        let minutes = Duration::from_mins;
+        clock.advance(minutes(4));
+        sync(&handle).await;
+        assert_eq!(still_queued(), 0, "not before the interval");
+        clock.advance(minutes(1));
+        sync(&handle).await;
+        assert_eq!(still_queued(), 1, "once the interval has passed");
+        let line = only_line("bq", "still_queued");
+        assert_eq!(line["operation"], operation);
+        assert_eq!(line["reason"], "no_fitting_worker");
+        assert_eq!(line["queued_age_ms"], "300000");
+        clock.advance(minutes(4));
+        sync(&handle).await;
+        assert_eq!(still_queued(), 1, "not faster than the interval");
+        clock.advance(minutes(1));
+        sync(&handle).await;
+        assert_eq!(still_queued(), 2);
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn operations_requeued_after_an_empty_sweep_are_still_logged_at_the_interval() {
+        let (handle, task, clock) = controller_with_policy(patient_policy());
+        let mut worker = handle
+            .register_worker(worker_reg("i-empty", 8))
+            .await
+            .expect("register");
+        let _running = handle
+            .execute(execute_from_client("es", "operations/es-run", b"es", 100))
+            .await
+            .expect("execute");
+        next_assign(&mut worker).await;
+
+        // The sweep finds nothing queued; the worker is lost at the same instant, and the
+        // operation is queued again.
+        clock.advance(Duration::from_mins(5));
+        sync(&handle).await;
+        handle.worker_lost(worker.key).await.expect("lost");
+        sync(&handle).await;
+        assert_eq!(logged("es", "requeued").len(), 1);
+        assert!(logged("es", "still_queued").is_empty());
+
+        clock.advance(Duration::from_mins(5));
+        sync(&handle).await;
+
+        assert_eq!(
+            logged("es", "still_queued").len(),
+            1,
+            "a requeue after an empty sweep must not go silent"
+        );
+
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
     }

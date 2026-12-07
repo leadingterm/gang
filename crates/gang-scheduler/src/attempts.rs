@@ -24,6 +24,7 @@ use crate::admission::ActionProfile;
 use crate::backfill::{BackfillKind, BackfillLease, BackfillStop};
 use crate::capacity::CapacityCatalog;
 use crate::durations::ActionDurations;
+use crate::effects::CancelCause;
 use crate::escalation::{
     EscalationDecision, EscalationFailure, EscalationInput, KillCause, KillResource, classify_kill,
     evaluate_escalation,
@@ -146,6 +147,26 @@ pub enum TerminalFailure {
     },
 }
 
+impl TerminalFailure {
+    /// The failure as a log label.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingBlobs { .. } => "missing_blobs",
+            Self::DeadlineExceeded { .. } => "deadline_exceeded",
+            Self::Escalation(_) => "escalation_exhausted",
+            Self::Worker(failure) => match failure.code {
+                WorkerFailureCode::Retryable(_) | WorkerFailureCode::DiskShortage => {
+                    "retries_exhausted"
+                }
+                WorkerFailureCode::Permanent(_) => "worker_failure",
+            },
+            Self::WorkerLossExhausted { .. } => "worker_loss_exhausted",
+            Self::RootfsRetired { .. } => "rootfs_retired",
+        }
+    }
+}
+
 /// State publication event emitted when an operation transitions stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishEvent {
@@ -174,6 +195,8 @@ pub enum PublishEvent {
     Cancelled {
         /// Cancelled operation key.
         operation: OperationKey,
+        /// Who cancelled it.
+        cause: CancelCause,
     },
 }
 
@@ -1446,7 +1469,10 @@ impl Attempts {
         CancelOutcome {
             previous_stage: Some(prev),
             kill,
-            publish: Some(PublishEvent::Cancelled { operation: op_key }),
+            publish: Some(PublishEvent::Cancelled {
+                operation: op_key,
+                cause: CancelCause::Client,
+            }),
         }
     }
 

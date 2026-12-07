@@ -152,8 +152,8 @@ pub use action_resources::{
     EscalationPercent, MemoryEnforcement, MemoryTuning, MinReservation, WholeKib,
 };
 pub use actions::{
-    ActionsConfig, HeadroomTuning, HistoryMemoryBudget, HistoryWindow, SiblingHistoryTuning,
-    WholeSeconds,
+    ActionsConfig, HeadroomTuning, HistoryMemoryBudget, HistoryWindow, QueuedLogInterval,
+    SiblingHistoryTuning, WholeSeconds,
 };
 pub use authentication_config::AuthenticationConfig;
 pub use builds_config::BuildsConfig;
