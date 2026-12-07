@@ -4803,7 +4803,7 @@ mod harness {
             verify_speculation_under_cleanup_races(seed);
             totals.accumulate(&soak_seed(seed, Topology::Pairs));
         }
-        for seed in 21_u64..=40 {
+        for seed in 21_u64..=200 {
             totals.accumulate(&soak_seed(seed, Topology::Singletons));
         }
 

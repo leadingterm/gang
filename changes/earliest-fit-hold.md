@@ -11,10 +11,11 @@
   share are never preempted; the slots it borrows beyond its share can be reclaimed.
   Gate actions may take the earliest-draining worker from a lower-tier hold beyond that tier's
   share, which moves aside.
-- Holds are re-planned every scheduling step, oldest first: any hold moves to a worker where its
-  action starts strictly sooner on firm ground, never onto a guess about a late attempt. Capacity
-  that frees early goes to the older of two same-tier holds, and the younger takes the older's
-  worker when it fits there.
+- Holds are re-planned, oldest first, whenever capacity, workers or holds change: any hold moves to
+  a worker where its action starts strictly sooner on firm ground, never onto a guess about a
+  late attempt. Capacity that frees early goes to the older of two same-tier holds, and the
+  younger takes the older's worker when it fits there. When the older action then starts, the
+  younger takes its worker back before lower tiers can fill it.
 - An attempt that runs past its learned duration no longer makes its worker look like it never
   drains, and a hung attempt no longer keeps looking a minute from done. Within
   `[actions.headroom] overdue_horizon` past its mean it counts as due now, and a hold whose worker

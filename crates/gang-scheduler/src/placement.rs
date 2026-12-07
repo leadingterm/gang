@@ -1180,6 +1180,11 @@ pub(crate) fn scan_queue(
             out.push(assignment);
         }
     }
+    // A head that just dispatched left its hold: the holds it displaced in re-planning take their
+    // best workers again before the tier scan offers what that dispatch left to anyone else.
+    if queue.take_replan(fleet) {
+        replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
+    }
     let mut skipped = 0_usize;
     let mut saw_feasible = [false; 2];
     let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
@@ -2185,6 +2190,60 @@ mod tests {
             fleet.queue.held_by(0, test),
             Some(keys[2]),
             "the aged test behind it fits no worker and holds the earliest free drain"
+        );
+    }
+
+    /// Re-planning gives the older Interactive head the worker that freed under the younger's
+    /// hold, and the older dispatches there. The younger's hold returns to that worker before the
+    /// tier scan goes on, so a Background action with tier credit cannot take the room the younger
+    /// head needs there: the younger head starts in it.
+    #[test]
+    fn a_displaced_hold_returns_before_lower_tiers_scan() {
+        let (mut fleet, keys) = PinFleet::new(4);
+        fleet.run(keys[0], resources(8_000, 1, 1), 100);
+        let freed = fleet.run(keys[1], resources(8_000, 1, 1), 200);
+        fleet.run(keys[2], resources(8_000, 1, 1), 900);
+        fleet.run(keys[3], resources(8_000, 1, 1), 950);
+        let older = fleet.admit(100, resources(4_000, 1, 1));
+        let younger = fleet.admit(100, resources(4_000, 1, 1));
+        let background = fleet.admit(10, resources(4_000, 1, 1));
+        fleet.at = now(31);
+        assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
+        assert_eq!(
+            [older, younger].map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1])]
+        );
+        // The younger head's worker frees early, and Interactive has one dispatch credit left.
+        let attempt = fleet.attempts.lookup_id(&freed).unwrap();
+        let reservation = fleet.attempts.get(attempt).unwrap().reservation;
+        fleet
+            .workers
+            .on_attempt_aborted(
+                keys[1],
+                reservation,
+                qos::PriorityTier::Background,
+                false,
+                0,
+            )
+            .unwrap();
+        for _ in 1..qos::PriorityTier::Interactive.dispatch_weight() {
+            fleet.queue.record_dispatch(0, 100);
+        }
+        fleet.at = now(40);
+        let placed = fleet.scan(ScanTarget::Fleet(0));
+        let started: Vec<_> = placed
+            .iter()
+            .map(|assignment| (assignment.operation, assignment.worker))
+            .collect();
+        assert_eq!(
+            started,
+            [(older.key, keys[1]), (younger.key, keys[1])],
+            "the older head starts on the freed worker and the younger takes the room left there, \
+             not the Background action"
+        );
+        assert!(
+            fleet.queue.held_by(0, background).is_some(),
+            "Background keeps waiting"
         );
     }
 
