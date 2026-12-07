@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Select every visible lint test and every visible test affected by the diff for PR preflight.
 
-A changed file that no rule in the Bazel graph lists, or that the graph cannot place, selects every test."""
+A changed file that no rule in the Bazel graph lists, or that the graph cannot place, selects every test.
+The manifest also says whether the e2e scenarios run: they do when a changed file reaches the e2e harness
+bundle, which the merge queue runs, and the manifest states why they do or do not."""
 
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ VISIBLE_TESTS = (
     'let roots = //... except attr("tags", "(^|, |\\[)manual(, |\\]$)", //...) '
     'in tests($roots)'
 )
+# The e2e scenarios run on this target's output, so a change that reaches it can fail them.
+E2E_BUNDLE = "//crates/gang-e2e:bundle"
 # OpenTofu contracts need only the OpenTofu toolchain, which has its own seed, not the gang binary.
 OPENTOFU_TESTS = 'attr("tags", "(^|, |\\[)opentofu(, |\\]$)", //...)'
 
@@ -56,7 +60,7 @@ def graph_input(path: str) -> bool:
     )
 
 
-def select(base: str, head: str) -> dict[str, list[str] | bool]:
+def select(base: str, head: str) -> dict[str, list[str] | bool | str]:
     if base.startswith("-") or head.startswith("-"):
         raise ValueError("Git refs must not start with '-'")
     diff = subprocess.run(
@@ -69,11 +73,11 @@ def select(base: str, head: str) -> dict[str, list[str] | bool]:
     tests = {label for label in visible if not LINT.search(label)}
     opentofu = query(OPENTOFU_TESTS)
 
-    def manifest(selected: set[str], build_binary: bool) -> dict[str, list[str] | bool]:
-        return {"lint": lint, "tests": sorted(selected), "build_binary": build_binary}
+    def manifest(selected: set[str], build_binary: bool, e2e: bool, reason: str) -> dict[str, list[str] | bool | str]:
+        return {"lint": lint, "tests": sorted(selected), "build_binary": build_binary, "e2e": e2e, "e2e_reason": reason}
 
-    def all_tests() -> dict[str, list[str] | bool]:
-        return manifest(tests, True)
+    def all_tests() -> dict[str, list[str] | bool | str]:
+        return manifest(tests, True, True, "the change cannot be attributed to a part of the graph")
 
     seeds: list[str] = []
     sources: dict[str, str] | None = None
@@ -94,7 +98,7 @@ def select(base: str, head: str) -> dict[str, list[str] | bool]:
             return all_tests()
         seeds.append(label)
     if not seeds:
-        return manifest(set(), False)
+        return manifest(set(), False, False, "documentation only: no changed file reaches the e2e harness")
     seed_set = " ".join(sorted(set(seeds)))
     # A seed that no rule in the graph lists is consumed outside it: by a repository rule or a module
     # extension, like modules.lock.json or a patch series. Its tests are unknowable here, so run them all.
@@ -103,7 +107,9 @@ def select(base: str, head: str) -> dict[str, list[str] | bool]:
         return all_tests()
     affected = query(f"rdeps(//..., set({seed_set}))")
     selected = tests & affected
-    return manifest(selected, bool(selected - opentofu) or "//:gang" in affected)
+    reaches = E2E_BUNDLE in affected
+    reason = f"a changed file reaches {E2E_BUNDLE}" if reaches else f"no changed file reaches {E2E_BUNDLE}"
+    return manifest(selected, bool(selected - opentofu) or "//:gang" in affected, reaches, reason)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -2,19 +2,21 @@
 # Guard the PR preflight and the merge-queue validation graph.
 set -euo pipefail
 
-if (( $# > 2 )); then
-  echo "usage: $0 [ci.yml [pr.yml]]" >&2
+if (( $# > 3 )); then
+  echo "usage: $0 [ci.yml [pr.yml [e2e.yml]]]" >&2
   exit 2
 fi
 script_dir=$(cd "$(dirname "$0")" && pwd)
 ci=${1-"$script_dir/../.github/workflows/ci.yml"}
 pr=${2-"$script_dir/../.github/workflows/pr.yml"}
+e2e=${3-"$script_dir/../.github/workflows/e2e.yml"}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 yq -o=json '.' "$ci" >"$scratch/ci.json"
 yq -o=json '.' "$pr" >"$scratch/pr.json"
+yq -o=json '.' "$e2e" >"$scratch/e2e.json"
 
-jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
+jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slurpfile e2e "$scratch/e2e.json" '
   def require($ok; $message): if $ok then . else error($message) end;
   def deps: (.needs // [] | if type == "string" then [.] else . end | sort);
   def scope: (.if // "" | gsub("^\\$\\{\\{\\s*|\\s*\\}\\}$"; "") | gsub("^\\s+|\\s+$"; ""));
@@ -34,11 +36,13 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   def no_continue:
     require((."continue-on-error" == null or ."continue-on-error" == false) and .permissions == null
       and all(.steps[]?; ."continue-on-error" == null or ."continue-on-error" == false); "critical work must not continue on error or override permissions");
-  def pr_job($dependencies):
-    no_continue | require(deps == $dependencies and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "PR job must require its producers and be bounded")
+  def pr_job($dependencies; $event; $bazel; $minutes):
+    no_continue | require(deps == $dependencies and ."timeout-minutes" == $minutes and scope == $event; "PR job must require its producers and be bounded")
     | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "PR job must check out the test merge with full history")
     | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == null)] | length == 1; "PR job must set up Nix without saving its cache")
-    | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel") | .with] == [{"cache-job":"linux-x86_64","restore-only":"true"}]; "PR job must use the trusted fastbuild x86 baseline read-only");
+    | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel") | .with] == [$bazel]; "PR job must use its trusted x86 baseline read-only");
+  def pr_job($dependencies; $event): pr_job($dependencies; $event; {"cache-job":"linux-x86_64","restore-only":"true"}; 30);
+  def pr_job($dependencies): pr_job($dependencies; "github.event_name == '\''pull_request'\''");
   def pr_phase($phase; $command):
     require([.steps[]? | select(.name == $phase and (.run // "" | contains($command)) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "PR phase must run bounded validation: " + $phase);
   def artifact_downloads:
@@ -56,17 +60,24 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
     | require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.if == "env.BAZEL_BASELINE_KEY == '\'''\''" and .with.name == "preflight-dependencies-${{ matrix.seed }}-${{ github.run_attempt }}" and .with."if-no-files-found" == "error")] | length == 1; "cold seeds must publish only for this attempt");
   "e2e-published-upgrades" as $upgrades
   | ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "darwin-check", "macos", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
-  | $ci[0] as $c | $pr[0] as $p
-  | $c | require((.on | keys) == ["merge_group"] and .on.merge_group.types == ["checks_requested"]; "CI must trigger only for requested merge groups")
+  | $ci[0] as $c | $pr[0] as $p | $e2e[0] as $e
+  | {"e2e-gate-1-shards":"gate-1","e2e-gate-2-shards":"gate-2",($upgrades):"published-upgrades"} as $callers
+  # A caller of the shared e2e workflow runs exactly one gate of it, needs the bundle that produced the harness, and nothing else.
+  | def e2e_caller($gate; $event; $needs_):
+      require(.uses == "./.github/workflows/e2e.yml" and .with == {"gate":$gate} and (.steps == null) and (.["runs-on"] == null) and (.strategy == null) and (.secrets == null) and .permissions == null; "an e2e caller must call the shared workflow with its gate and nothing else")
+      | require(deps == $needs_ and scope == $event; "an e2e caller must wait for the bundle that built the harness and run only in its own event")
+      | no_continue;
+  $c | require((.on | keys) == ["merge_group"] and .on.merge_group.types == ["checks_requested"]; "CI must trigger only for requested merge groups")
   | require(.permissions == {"contents":"read","actions":"read"}; "CI permissions must be read-only")
   | require((.jobs | keys | sort) == (($critical + ["linux-workspace-seeds", "macos-release", "readiness", "release-validation"]) | sort); "unexpected or missing full CI job")
   | .jobs as $jobs
   | reduce $critical[] as $id (.;
       $jobs[$id] | require(type == "object"; "missing critical job " + $id)
-      | require(scope == (if $id == "macos" then "github.event_name == '\''merge_group'\'' && !github.event.repository.private" else "github.event_name == '\''merge_group'\''" end); "unsafe event scope for " + $id)
+      | if $callers[$id] != null then e2e_caller($callers[$id]; "github.event_name == '\''merge_group'\''"; ["linux-x86_64-bundle"]) else
+      require(scope == (if $id == "macos" then "github.event_name == '\''merge_group'\'' && !github.event.repository.private" else "github.event_name == '\''merge_group'\''" end); "unsafe event scope for " + $id)
       | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "critical job must check out the queue SHA")
       | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (((.uses // "") | startswith("actions/download-artifact@")) or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
-      | no_continue)
+      | no_continue end)
   | reduce ($critical - ["linux-x86_64-shards", "linux-arm64-checks", "nix-vm", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades])[] as $id (.; $jobs[$id] | require(deps == []; "unexpected dependency for " + $id))
   | $jobs["linux-workspace-seeds"] | no_continue
   | require(deps == [] and scope == "github.event_name == '\''merge_group'\''" and ."timeout-minutes" == 55; "queue workspace producers must be bounded and queue-only")
@@ -90,7 +101,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel")] | length == 0; "Nix VM checks must reuse binaries")
   | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm") | .env] == [{"GANG_X86_64_BINARY":"${{ runner.temp }}/gang-x86_64/gang-x86_64-unknown-linux-musl", "GANG_ACTION_NETWORK_BINARY":"${{ runner.temp }}/action-network/action_network", "GANG_CONTROLLER_BINARY":"${{ runner.temp }}/controller-arm64/gang-aarch64-unknown-linux-musl", "NIX_VM_SHARD":"${{ matrix.shard }}/${{ strategy.job-total }}", "NIX_CHECK_RESULTS":"${{ runner.temp }}/nix-check-results"}]; "Nix VM inputs must use same-run artifacts and all shards")
   | require([.steps[]? | select(.uses == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
-  | reduce ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades][] as $id (.;
+  | reduce ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle"][] as $id (.;
       $jobs[$id] | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners"))
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")
   | $jobs["cross-build"] | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("--platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl") and contains("//:gang"))] | length == 1; "ARM-to-x86 cross-build must run")
@@ -113,13 +124,25 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require(deps == []; "macos-release must not wait for another job") | no_continue
   | [$jobs[].steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | . as $checkouts
   | require(($checkouts | length) >= 10; "full jobs require checkouts")
-  | reduce ["e2e-gate-1-shards", "e2e-gate-2-shards"][] as $id (.;
-      $jobs[$id] | require(deps == ["linux-x86_64-bundle"]; "E2E must depend on the x86 bundle")
-      | require(.strategy.matrix == {"shard":[1,2,3,4,5,6,7,8]}; "E2E must run all eight shards")
-      | (if $id == "e2e-gate-1-shards" then "--gate 1" else "--gate 2 --additions" end) as $selection
-      | require([.steps[]? | select(.uses == "./.github/actions/run-e2e") | .with.args] == [$selection + " --shard ${{ matrix.shard }}/${{ strategy.job-total }}"]; "incorrect E2E selection"))
-  | $jobs[$upgrades]
-  | require(deps == ["linux-x86_64-bundle"] and .strategy == {"fail-fast":false,"matrix":{"previous":["n1"]}}; "published upgrades must run the N-1 release from the x86 bundle")
+  | $e
+  | require((.on | keys) == ["workflow_call"] and .on.workflow_call.inputs.gate.required == true and .on.workflow_call.inputs.gate.type == "string" and (.on.workflow_call.inputs | keys) == ["gate"]; "the e2e workflow must be callable with only a gate")
+  | require(.permissions == {"contents":"read","actions":"read"}; "e2e permissions must be read-only")
+  | require((.jobs | keys | sort) == ["gate-1", "gate-2", "published-upgrades"]; "the e2e workflow must define exactly the three gates")
+  | .jobs as $ej
+  | reduce [{id:"gate-1",selection:"--gate 1"},{id:"gate-2",selection:"--gate 2 --additions"}][] as $g (.;
+      $ej[$g.id] | no_continue
+      | require(scope == "inputs.gate == '\''" + $g.id + "'\''" and ."timeout-minutes" == 15; "an e2e gate must run only when called for and be bounded")
+      | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners")
+      | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "an e2e gate must check out the SHA of its caller")
+      | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with == null and .if == null)] | length == 1; "an e2e gate must set up Nix itself, not inside the nested run-e2e action")
+      | require(.strategy == {"fail-fast":false,"matrix":{"shard":[1,2,3,4,5,6,7,8]}}; "E2E must run all eight shards")
+      | require([.steps[]? | select(.uses == "./.github/actions/run-e2e") | .with.args] == [$g.selection + " --shard ${{ matrix.shard }}/${{ strategy.job-total }}"]; "incorrect E2E selection"))
+  | $ej["published-upgrades"] | no_continue
+  | require(scope == "inputs.gate == '\''published-upgrades'\''" and ."timeout-minutes" == 15; "published upgrades must run only when called for and be bounded")
+  | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners")
+  | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "published upgrades must check out the SHA of their caller")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with == null and .if == null)] | length == 1; "published upgrades must set up Nix themselves, not inside the nested run-e2e action")
+  | require(.strategy == {"fail-fast":false,"matrix":{"previous":["n1"]}}; "published upgrades must run the N-1 release from the x86 bundle")
   | require([.steps[]? | select(.uses == "./.github/actions/run-e2e") | .with.args] == ["--previous-pair ${{ matrix.previous }} --gate 2 --scenario n1-retirement"]; "published upgrades must run only the N-1 retirement scenario with each selected pair")
   | $jobs["linux-x86_64-shards"]
   | require(.strategy.matrix == {"shard":[1,2,3,4]}; "x86 must run four shards")
@@ -140,7 +163,8 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
       | require([.steps[]? | select(.run == "tools/check-action-shell.sh")] | length == 0; "release bundles must not run the fastbuild action audit")
       | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("//:gang") and contains("//crates/gang-e2e:bundle"))] | length == 1; "bundle must build gang and harness")
       | require([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length == 1; "bundle must upload gang")
-      | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == ("e2e-harness-" + $arch) and .with."if-no-files-found" == "error")] | length == 1; "bundle must export its harness"))
+      | require(if $arch == "x86_64" then [.steps[]? | select(.uses == "./.github/actions/e2e-harness")] | length == 1
+                else [.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == ("e2e-harness-" + $arch) and .with."if-no-files-found" == "error")] | length == 1 end; "bundle must export its harness"))
   | $jobs["linux-x86_64-bundle"]
   | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == "gang-upgrade-fixture" and .with.path == "${{ runner.temp }}/gang-upgrade-fixture.json" and .with."if-no-files-found" == "error")] | length == 1; "bundle must export the required release fixture")
   | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .with.mode == "export" and .with.shard == "x86-bundle" and .with.prune == "true")] | length == 1; "x86 bundle must export its own working set")
@@ -152,7 +176,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
   | $p | require((.on | keys) == ["pull_request"]; "PR workflow must trigger only on pull_request")
   | require(.permissions == {"contents":"read","actions":"read"}; "PR permissions must be read-only")
-  | require((.jobs | keys | sort) == ["binary", "darwin", "dependencies", "foundations", "preflight", "readiness"]; "unexpected or missing PR job")
+  | require((.jobs | keys | sort) == ["binary", "darwin", "dependencies", "e2e-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-published-upgrades", "foundations", "preflight", "readiness"]; "unexpected or missing PR job")
   | require(all(.jobs[].steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish persistent cache state")
   | $p.jobs.foundations | seed_job([]; ["aws-common","tofu"])
   | require(artifact_downloads == []; "foundation seeds must not restore run artifacts")
@@ -161,6 +185,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "AWS seed builds must restore shared dependencies")
   | $p.jobs.binary | pr_job(["dependencies"])
   | pr_phase("Run binary preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" binary\n")
+  | require(.outputs == {"e2e":"${{ steps.binary-preflight.outputs.e2e }}"} and ([.steps[] | select(.name == "Run binary preflight" and .id == "binary-preflight")] | length) == 1; "the binary job must publish whether the e2e scenarios run")
   | require([.steps[] | select(.name == "Run binary preflight" and (.run | contains("tools/ci-seeds.sh verify \"$GANG_CI_EXECUTION_LOG\"")))] | length == 1; "cold binary must prove SDK cache hits")
   | require(artifact_downloads == [[null,"preflight-dependencies-aws-*-${{ github.run_attempt }}",null,null,null]]; "binary may consume only AWS seeds from the current attempt")
   | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common aws-ec2 aws-storage" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "binary must restore all AWS seeds")
@@ -179,14 +204,52 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "the Darwin check must check out the synthetic merge")
   | require(([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == null)] | length) == 1 and ([.steps[]? | select((.uses // "") | test("setup-bazel|download-artifact|upload-artifact"))] | length) == 0; "the Darwin check needs no Bazel setup and restores no seed")
   | pr_phase("Run Darwin preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" darwin")
+  | $p.jobs["e2e-bundle"] | pr_job(["binary"]; "github.event_name == '\''pull_request'\'' && needs.binary.outputs.e2e == '\''true'\''"; {"cache-job":"linux-x86_64","compilation-mode":"opt","restore-only":"true"}; 45)
+  | require([.steps[]? | select(.name == "Build the e2e harness bundle" and (.run // "" | contains("timeout --signal=INT --kill-after=30s 39m tools/ci-pr.sh \"$BASE\" \"$HEAD\" e2e-bundle")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" == 40)] | length == 1; "the e2e bundle must be built, bounded, from the optimized baseline")
+  | require(artifact_downloads == []; "the e2e bundle is optimized and needs no fastbuild workspace seed")
+  | require([.steps[]? | select(.uses == "./.github/actions/e2e-harness")] | length == 1; "the e2e bundle must publish the harness the e2e jobs download")
+  | $p.jobs["e2e-gate-1-shards"] | e2e_caller("gate-1"; "github.event_name == '\''pull_request'\''"; ["e2e-bundle"])
+  | $p.jobs["e2e-gate-2-shards"] | e2e_caller("gate-2"; "github.event_name == '\''pull_request'\''"; ["e2e-bundle"])
+  | $p.jobs["e2e-published-upgrades"] | e2e_caller("published-upgrades"; "github.event_name == '\''pull_request'\''"; ["e2e-bundle"])
   | $p.jobs.readiness
-  | require(deps == ["darwin", "preflight"]; "readiness must wait for the Darwin check and the preflight")
+  | require(deps == ["binary", "darwin", "e2e-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-published-upgrades", "preflight"]; "readiness must wait for every PR gate, including the e2e jobs")
   | require(scope == "always() && github.event_name == '\''pull_request'\''"; "readiness condition is unsafe")
   | require(.name == "${{ matrix.check }}" and .strategy.matrix == {"check": ["lint", "cross", "linux-x86_64", "linux-arm64", "e2e-gate-1", "e2e-gate-2"]}; "readiness must expose exactly the six required checks")
-  | require((.steps | length) == 1 and .steps[0].uses == null and .steps[0].if == null and .steps[0].shell == "bash" and .steps[0].env.RESULTS == "${{ join(needs.*.result, '\'' '\'') }}" and (.steps[0].run | gsub("\\s+$"; "")) == "test \"$RESULTS\" = \"success success\""; "readiness must require both the Darwin check and the preflight to succeed")
+  | require((.steps | length) == 1 and .steps[0].uses == null and .steps[0].if == null and .steps[0].shell == "bash" and .steps[0].env == {"CHECK":"${{ matrix.check }}","PREFLIGHT":"${{ needs.preflight.result }}","DARWIN":"${{ needs.darwin.result }}","E2E_SELECTED":"${{ needs.binary.outputs.e2e }}","BUNDLE":"${{ needs.e2e-bundle.result }}","GATE_1":"${{ needs.e2e-gate-1-shards.result }}","GATE_2":"${{ needs.e2e-gate-2-shards.result }}","UPGRADES":"${{ needs.e2e-published-upgrades.result }}"}; "readiness must read the real result of every PR gate")
   | no_continue
   | true
 ' >/dev/null
+# Exercise the PR readiness body: a PR passes a check only with the results of the gates it was selected to run.
+jq -r '.jobs.readiness.steps[0].run' "$scratch/pr.json" >"$scratch/pr-readiness.sh"
+pr_ready() {
+  # CHECK E2E_SELECTED PREFLIGHT DARWIN BUNDLE GATE_1 GATE_2 UPGRADES
+  CHECK=$1 E2E_SELECTED=$2 PREFLIGHT=$3 DARWIN=$4 BUNDLE=$5 GATE_1=$6 GATE_2=$7 UPGRADES=$8 \
+    bash --noprofile --norc -e -u -o pipefail "$scratch/pr-readiness.sh"
+}
+for check in lint cross linux-x86_64 linux-arm64; do
+  pr_ready "$check" true success success success success success success || { echo "PR readiness rejects $check with every gate green" >&2; exit 1; }
+  pr_ready "$check" false success success skipped skipped skipped skipped || { echo "PR readiness rejects $check of a PR that skips the e2e scenarios" >&2; exit 1; }
+  if pr_ready "$check" true failure success success success success success; then echo "PR readiness accepted a failed preflight for $check" >&2; exit 1; fi
+  if pr_ready "$check" true success skipped success success success success; then echo "PR readiness accepted a skipped Darwin check for $check" >&2; exit 1; fi
+done
+for gate in e2e-gate-1 e2e-gate-2; do
+  pr_ready "$gate" true success success success success success success || { echo "PR readiness rejects $gate with every gate green" >&2; exit 1; }
+  pr_ready "$gate" false success success skipped skipped skipped skipped || { echo "PR readiness rejects $gate of a PR that skips the e2e scenarios" >&2; exit 1; }
+  # A shard that failed, was cancelled or never ran fails the check, whether or not the preflight passed.
+  for bad in failure cancelled skipped ""; do
+    if pr_ready "$gate" true success success success "$bad" "$bad" "$bad"; then echo "PR readiness accepted a $bad e2e shard result for $gate" >&2; exit 1; fi
+    if pr_ready "$gate" true success success "$bad" success success success; then echo "PR readiness accepted a $bad e2e bundle for $gate" >&2; exit 1; fi
+  done
+  # Skipping is legitimate only when the selector said to skip: a selected run that was skipped, or a run when none was selected, fails.
+  if pr_ready "$gate" false success success success success success success; then echo "PR readiness accepted e2e results nobody selected for $gate" >&2; exit 1; fi
+  if pr_ready "$gate" "" success success skipped skipped skipped skipped; then echo "PR readiness accepted a missing selection for $gate" >&2; exit 1; fi
+done
+if pr_ready e2e-gate-2 true success success success success success failure; then echo "PR readiness accepted failed published upgrades" >&2; exit 1; fi
+# e2e-gate-1 does not depend on the upgrades, and e2e-gate-2 does not depend on gate 1.
+pr_ready e2e-gate-1 true success success success success success failure || { echo "e2e-gate-1 must not depend on the published upgrades" >&2; exit 1; }
+if pr_ready e2e-gate-1 true success success success failure success success; then echo "e2e-gate-1 accepted a failed gate 1" >&2; exit 1; fi
+if pr_ready e2e-gate-2 true success success success success failure success; then echo "e2e-gate-2 accepted a failed gate 2" >&2; exit 1; fi
+if pr_ready e2e-gate-2 true success success success success success cancelled; then echo "e2e-gate-2 accepted cancelled upgrades" >&2; exit 1; fi
 # Exercise the workflow's actual release result check, not a copy of its logic.
 jq -r '.jobs["release-validation"].steps[0].run' "$scratch/ci.json" >"$scratch/release.sh"
 release() { MACOS_RESULT=$1 PRIVATE=$2 NEEDS_RESULTS=$3 bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; }

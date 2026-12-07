@@ -15,7 +15,7 @@ if (($# > 1)) || { (($# == 1)) && [[ $1 != --list-e2e ]]; }; then
   exit 2
 fi
 
-selections=$(yq -o=json '.jobs' .github/workflows/ci.yml | jq -er '
+selections=$(yq -o=json '.jobs' .github/workflows/e2e.yml | jq -er '
   def shards($job):
     .[$job].strategy.matrix.shard as $shards
     | if ($shards | type) != "array" then error("invalid shard matrix: " + $job)
@@ -25,9 +25,9 @@ selections=$(yq -o=json '.jobs' .github/workflows/ci.yml | jq -er '
         else $shards[] | "\(.)/\($n)" end
       end;
   . as $jobs
-  | .["e2e-published-upgrades"].strategy.matrix.previous as $previous
-  | [($jobs | shards("e2e-gate-1-shards") | "--gate 1 --shard \(.)"),
-     ($jobs | shards("e2e-gate-2-shards") | "--gate 2 --additions --shard \(.)"),
+  | .["published-upgrades"].strategy.matrix.previous as $previous
+  | [($jobs | shards("gate-1") | "--gate 1 --shard \(.)"),
+     ($jobs | shards("gate-2") | "--gate 2 --additions --shard \(.)"),
      ($previous[] | "--previous-pair \(.) --gate 2 --scenario n1-retirement")]
   | .[]
 ')
