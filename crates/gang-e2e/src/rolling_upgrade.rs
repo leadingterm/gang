@@ -47,6 +47,32 @@ const PROBES: [Probe; 8] = [
     Probe::ControllerLoss7,
 ];
 
+/// The last published release whose public gate refuses token issuance while it does not hold
+/// leadership, as every route is (before ADR-72). A predecessor newer than this issues tokens
+/// while it yields. Delete this constant, the refusal branch of [`HeldDrainWitness`] and its
+/// tests once no supported predecessor is this old or older.
+const LAST_RELEASE_REFUSING_ISSUANCE: (u64, u64, u64) = (0, 4, 10);
+
+/// Whether the build that `gang --version` describes (`gang 0.4.10`) serves token issuance on a
+/// controller that does not hold leadership. A version that cannot be read is an error, never a
+/// guess.
+fn serves_issuance_without_leadership(version: &str) -> Result<bool> {
+    let number = version
+        .split_whitespace()
+        .last()
+        .and_then(|text| text.split(['-', '+']).next())
+        .ok_or_else(|| E2eError::system("the build reports no version"))?;
+    let mut parts = number.split('.').map(str::parse::<u64>);
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(E2eError::system(format!(
+            "the build reports a version that is not major.minor.patch: {version}"
+        )));
+    };
+    Ok((major, minor, patch) > LAST_RELEASE_REFUSING_ISSUANCE)
+}
+
 pub(crate) fn version(binary: &Path, timeout: Duration) -> Result<String> {
     let mut command = Command::new(binary);
     command.arg("--version");
@@ -293,8 +319,8 @@ struct Handoff<'a> {
     before_transition: Option<HeldState>,
     applied: Instant,
     continuity_observed: bool,
-    /// Whether the original controller's build serves token issuance without leadership: true
-    /// unless the original is a published release from before it did.
+    /// Whether the original controller's build serves token issuance without leadership, read
+    /// from its own reported version (ADR-72), not from the kind of upgrade.
     authentication_served: bool,
 }
 
@@ -1231,7 +1257,7 @@ impl Upgrade<'_> {
         // Raw token requests that got no HTTP answer at all; reported, never a verdict, because
         // the endpoint's connection handling is not what this witness is about.
         let mut unreached = 0;
-        let mut mint = || {
+        let mut mint = || -> Result<bool> {
             self.client.assert_original_rc()?;
             if ColdHelpers::session_bytes(stack.gang_cli(), &self.client.endpoint)?
                 != self.client.original_session
@@ -1262,30 +1288,44 @@ impl Upgrade<'_> {
             ) {
                 Ok(issuance)
                     if (issuance.status, issuance.marker, issuance.issued)
-                        == (200, false, true) => {}
-                Ok(issuance) => {
-                    return Err(E2eError::system(format!(
-                        "a raw token request was not served during the handover: status={} not-started={} token={}",
-                        issuance.status, issuance.marker, issuance.issued
-                    )));
+                        == (200, false, true) =>
+                {
+                    Ok(true)
                 }
-                Err(_) => unreached += 1,
+                Ok(issuance) => Err(E2eError::system(format!(
+                    "a raw token request was not served during the handover: status={} not-started={} token={}",
+                    issuance.status, issuance.marker, issuance.issued
+                ))),
+                Err(_) => {
+                    unreached += 1;
+                    Ok(false)
+                }
             }
-            Ok(())
         };
         let mut commands = 0;
         let mut ready = Some(ready);
+        // A raw token request that was served, in each phase: before the refresh, across it, and
+        // after it. A phase in which none was served would pass without witnessing anything.
+        let (mut before, mut across) = (false, false);
         loop {
-            mint()?;
+            let served = mint()?;
             commands += 2;
             if let Some(ready) = ready.take() {
+                before = served;
                 let _ = ready.send(());
+            } else {
+                across |= served;
             }
             match stopped.recv_timeout(interval) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // A final fresh pair is launched after all old-exit and post-build observations.
-                    mint()?;
+                    let after = mint()?;
+                    if !(before && across && after) {
+                        return Err(E2eError::system(format!(
+                            "the continuity witness served no raw token request in every phase: before={before} across={across} after={after}"
+                        )));
+                    }
                     return Ok((commands + 2, unreached));
                 }
             }
@@ -1357,7 +1397,7 @@ impl Upgrade<'_> {
             before_transition: None,
             applied: Instant::now(),
             continuity_observed: false,
-            authentication_served: self.releases.mode != Refresh::ReleaseUpgrade,
+            authentication_served: serves_issuance_without_leadership(&self.releases.old_version)?,
         };
         if context.old_identity.is_some() {
             let (_, before) = context.observe_held(&self.cluster)?;
@@ -2180,6 +2220,31 @@ mod tests {
                 drain_credentials_ok(&drain, Duration::from_secs(4)),
                 accepted,
                 "served={served} authentication={authentication:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issuance_without_leadership_is_expected_from_builds_after_the_last_refusing_release() {
+        for (version, served) in [
+            ("gang 0.4.10", false),
+            ("gang 0.4.9", false),
+            ("gang 0.3.2", false),
+            ("gang 0.4.11", true),
+            ("gang 0.4.11-rc.1", true),
+            ("gang 0.5.0", true),
+            ("gang 1.0.0", true),
+        ] {
+            assert_eq!(
+                serves_issuance_without_leadership(version).expect("a readable version"),
+                served,
+                "{version}"
+            );
+        }
+        for unreadable in ["", "gang", "gang 0.4", "gang 0.4.x", "gang 0.4.10.1"] {
+            assert!(
+                serves_issuance_without_leadership(unreadable).is_err(),
+                "{unreadable:?}"
             );
         }
     }

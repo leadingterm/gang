@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, amended: restart-stable incarnation priority and cooperative yield remain; ECS rolling services replace controller ASG lifecycle hooks and nonrouting observation. Routability warmup, healthy contenders, standby shared services and same-process return to standby are superseded. Builds on ADR-44 and ADR-52.
+Accepted, amended: fresh-service admission is narrowed by [ADR-72](adr-72-token-issuance-without-leadership.md), which lets any controller issue tokens; restart-stable incarnation priority and cooperative yield remain; ECS rolling services replace controller ASG lifecycle hooks and nonrouting observation. Routability warmup, healthy contenders, standby shared services and same-process return to standby are superseded. Builds on ADR-44 and ADR-52.
 
 ## Context
 

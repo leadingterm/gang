@@ -16,7 +16,7 @@ A planned handover refuses every fresh public request on the yielding controller
 
 ## Consequences
 
-A handover from this release on never refuses token issuance, so a cold `gang get` is served by the yielding controller until routing moves. Upgrading from a release without this change still sees the old gap, since the yielding controller then runs the old gate. The per-controller rate limiter lets a client spend up to twice its burst across a handover.
+A handover from this release on never refuses token issuance, so a cold `gang get` is served by the yielding controller until it exits, which is the drain, at most `stop_timeout`. Upgrading from a release without this change still sees the old gap, since the yielding controller then runs the old gate. The per-process rate limiter, the global bucket included, allows one burst per reachable controller. A draining or passive controller on an older configuration also keeps issuing for a provider that a rollout removed (#239).
 
 ## Rejected alternatives
 
