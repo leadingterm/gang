@@ -104,6 +104,15 @@ pub struct HeadroomTuning {
     pub min_backfill_samples: NonZeroU32,
     /// Cleanup time after `actions.kill_grace`. Default: `15s`.
     pub backfill_cleanup_grace: NonZeroDuration,
+    /// When ranking which worker a hold pins: how long past its learned mean a running attempt
+    /// is still due now, and how much longer, at least, it is expected to run once it has outlived
+    /// every learned tail bound. A hold that stays is re-planned at the latest this long past its
+    /// worker's projected drain. Default: `60s`.
+    ///
+    /// Such a guess never fixes a backfill shadow. One minute absorbs completions that land a
+    /// little after their mean, and keeps a worker whose overdue attempt may end any moment ahead
+    /// of workers learned to drain minutes later.
+    pub overdue_horizon: NonZeroDuration,
 }
 
 impl Default for HeadroomTuning {
@@ -113,6 +122,7 @@ impl Default for HeadroomTuning {
             max_backfill_preemptions: NonZeroU32::MIN,
             min_backfill_samples: NonZeroU32::MIN.saturating_add(4),
             backfill_cleanup_grace: NonZeroDuration::from_secs(15),
+            overdue_horizon: NonZeroDuration::from_secs(60),
         }
     }
 }

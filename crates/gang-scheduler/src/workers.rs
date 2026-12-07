@@ -659,6 +659,9 @@ pub struct WorkerRegistry {
     lost: BTreeSet<ActionEnvironment>,
     /// Identities whose serving count in some fleet rose from zero since [`Self::take_crossed`].
     regained: BTreeSet<ActionEnvironment>,
+    /// Fleets where capacity was released or a worker came, left or changed eligibility since
+    /// [`Self::take_released`], so a held action may now start sooner than projected.
+    released: FleetSet,
     next_assign_seq: u64,
     cpu_tuning: gang_config::CpuTuning,
     dispatch_limits: Vec<u32>,
@@ -677,6 +680,7 @@ impl Default for WorkerRegistry {
             serving: Vec::new(),
             lost: BTreeSet::new(),
             regained: BTreeSet::new(),
+            released: FleetSet::EMPTY,
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
             dispatch_limits: Vec::new(),
@@ -794,6 +798,7 @@ impl WorkerRegistry {
             serving: vec![BTreeMap::new(); count],
             lost: BTreeSet::new(),
             regained: BTreeSet::new(),
+            released: FleetSet::EMPTY,
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
             dispatch_limits: Vec::new(),
@@ -870,12 +875,26 @@ impl WorkerRegistry {
         let before = worker.serves_work();
         change(&mut worker.drain);
         let after = worker.serves_work();
+        let fleet = worker.fleet;
         if before != after
-            && let (fleet, Some(identity)) = (worker.fleet, worker.environment.clone())
+            && let Some(identity) = worker.environment.clone()
         {
             self.count_serving(fleet, &identity, after);
         }
+        self.released.insert(fleet);
         true
+    }
+
+    /// Whether capacity was released or a worker came, left or changed eligibility in `fleet`
+    /// since the last call, which clears the mark.
+    pub(crate) fn take_released(&mut self, fleet: usize) -> bool {
+        self.released.remove(fleet)
+    }
+
+    fn mark_released(&mut self, key: WorkerKey) {
+        if let Some(worker) = self.get(key) {
+            self.released.insert(worker.fleet);
+        }
     }
 
     /// Returns the number of connected worker generations.
@@ -1051,6 +1070,7 @@ impl WorkerRegistry {
         if let Some(fleet_list) = self.by_fleet.get_mut(fleet) {
             fleet_list.push(key);
         }
+        self.released.insert(fleet);
         if let Some(worker) = self.slab.get(index, generation)
             && worker.serves_work()
             && let Some(identity) = worker.environment.clone()
@@ -1064,6 +1084,7 @@ impl WorkerRegistry {
     /// intents.
     pub fn disconnect(&mut self, key: WorkerKey) -> Option<Worker> {
         let worker = self.slab.remove(key.index, key.generation)?;
+        self.released.insert(worker.fleet);
         if worker.serves_work()
             && let Some(identity) = &worker.environment
         {
@@ -1135,7 +1156,11 @@ impl WorkerRegistry {
                         worker.ledger.update_memory_capacity(memory);
                     }
                 }
+                self.released.insert(fleet);
             }
+        }
+        if had_hold {
+            self.released.insert(fleet);
         }
         Some(had_hold)
     }
@@ -1295,6 +1320,7 @@ impl WorkerRegistry {
         if worker.is_single_use() {
             worker.flags.set(WorkerFlags::SINGLE_USE_EXHAUSTED, true);
         }
+        self.mark_released(key);
         Ok(())
     }
 
@@ -1307,7 +1333,9 @@ impl WorkerRegistry {
         let Some(worker) = self.get_mut(key) else {
             return Err(LedgerError::Underflow { resource: "worker" });
         };
-        worker.ledger.release_disk(disk)
+        worker.ledger.release_disk(disk)?;
+        self.mark_released(key);
+        Ok(())
     }
 
     /// Releases all reservations and inflight counters for an attempt terminated prior to
@@ -1329,6 +1357,7 @@ impl WorkerRegistry {
         };
         worker.ledger.release_all(reservation)?;
         worker.release_cpu(reservation.cpu_millicores, tier, guaranteed, assign_seq);
+        self.mark_released(key);
         Ok(())
     }
 }

@@ -194,7 +194,7 @@ fn worker_placement(
                     PriorityTier::Interactive => HeadroomTier::Interactive,
                     PriorityTier::Background => HeadroomTier::Background,
                 },
-                age: queue.headroom_age(worker.fleet, tier, now)?,
+                age: queue.headroom_age(worker.fleet, entry, now)?,
             })
         });
     let cpu_admission = worker.live_load.map(|load| {
