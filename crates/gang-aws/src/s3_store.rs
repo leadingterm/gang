@@ -6009,58 +6009,48 @@ mod tests {
         Ok(())
     }
 
-    /// The bytes of a blob of `zeros` zero bytes and then `noise_len` bytes of noise, in chunks of
-    /// 1 MiB made as they are read, so that a blob of hundreds of MiB is never in memory.
+    /// A blob of `zeros` zero bytes and then `noise_len` bytes of noise, streamed in chunks of
+    /// 1 MiB. It is made once; each call of the returned function streams it again.
     fn generated(zeros: usize, noise_len: usize) -> (Digest, impl Fn() -> BlobStream) {
         const CHUNK: usize = 1024 * 1024;
-        let chunk_at = move |offset: usize| -> Bytes {
-            let len = CHUNK.min(zeros + noise_len - offset);
-            if offset + len <= zeros {
-                return Bytes::from(vec![0_u8; len]);
-            }
-            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (offset as u64);
-            Bytes::from(
-                (0..len)
-                    .map(|index| {
-                        if offset + index < zeros {
-                            return 0;
-                        }
-                        state ^= state << 13;
-                        state ^= state >> 7;
-                        state ^= state << 17;
-                        state.to_le_bytes()[0]
-                    })
-                    .collect::<Vec<u8>>(),
-            )
-        };
-        let total = zeros + noise_len;
-        let mut hasher = Sha256::new();
-        for offset in (0..total).step_by(CHUNK) {
-            hasher.update(chunk_at(offset));
-        }
-        let hash: [u8; 32] = hasher.finalize().into();
+        let mut bytes = vec![0_u8; zeros];
+        bytes.extend_from_slice(&noise(noise_len));
+        let blob = Bytes::from(bytes);
+        let total = blob.len();
+        let hash: [u8; 32] = Sha256::new().chain_update(&blob).finalize().into();
         let digest = Digest::new(hash, total as u64);
-        let make = move || BlobStream {
-            size: total as u64,
-            chunks: Box::pin(stream::iter(
-                (0..total)
-                    .step_by(CHUNK)
-                    .map(move |offset| Ok(chunk_at(offset))),
-            )),
+        let make = move || {
+            let blob = blob.clone();
+            BlobStream {
+                size: total as u64,
+                chunks: Box::pin(stream::iter(
+                    (0..total)
+                        .step_by(CHUNK)
+                        .map(move |offset| Ok(blob.slice(offset..total.min(offset + CHUNK)))),
+                )),
+            }
         };
         (digest, make)
     }
 
     /// Two compressed uploads whose budgets cannot be held together both finish: the second waits
-    /// for its reservation, holding nothing, while the first runs to the end. `single_put_max` of
-    /// 64 MiB under a 256 MiB budget: each takes 196 MiB at the start, 132 MiB once its sample is
-    /// compressed. Uploads that took their parts' budget one at a time would each hold part of
-    /// what they need while waiting for the rest, and every write would hang behind them.
+    /// for its reservation, holding nothing, while the first runs to the end. With a
+    /// `single_put_max` of 12 MiB under a 60 MiB budget (a little above the least the tuning
+    /// accepts) each takes 40 MiB and its list at the start (the sample, the compressor, two parts)
+    /// and 28 MiB once its sample is compressed, so the second fits neither beside the first's
+    /// start nor beside its remainder. Uploads that
+    /// took their parts' budget one at a time would each hold part of what they need while
+    /// waiting for the rest, and every write would hang behind them.
     ///
     /// The deadline only ends a hang; nothing here waits for time to pass.
     #[tokio::test]
     async fn two_compressed_uploads_that_do_not_fit_together_both_finish() -> TestResult {
         const MIB: usize = 1024 * 1024;
+        const PART: usize = 12 * MIB;
+        const BUDGET: usize = 60 * MIB;
+        // The compressor's context and two parts, which the first upload keeps once its sample is
+        // compressed.
+        const HELD: usize = 4 * MIB + 2 * PART;
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
         fake.state.lock().part_retention = PartRetention::Discard;
@@ -6068,24 +6058,21 @@ mod tests {
             &fake,
             clock,
             json!({"compression": "zstd", "tuning": {
-                "single_put_max": "64MiB", "upload_buffer_bytes": "256MiB",
+                "single_put_max": "12MiB", "upload_buffer_bytes": "60MiB",
                 "multipart_max_concurrent_uploads": 1,
             }}),
         )
         .await?;
         let content = cache.s3_content_store();
-        // A sample that compresses, then 66 MiB that do not: more compressed bytes than one request
-        // carries, so the upload is a multipart upload.
-        let (first_digest, first) = generated(64 * MIB, 66 * MIB);
-        let (second_digest, second) = {
-            let (digest, make) = generated(64 * MIB, 67 * MIB);
-            (digest, make)
-        };
+        // A sample that compresses, then more bytes that do not than one request carries, so the
+        // upload is a multipart upload.
+        let (first_digest, first) = generated(PART, PART + MIB);
+        let (second_digest, second) = generated(PART, PART + 2 * MIB);
         let mut write_first = Box::pin(content.write(first_digest, first()));
         let release = park_at_first_put(&fake, &mut write_first).await?;
         assert_eq!(
             content.backend.uploads.available(),
-            (256 - 132) * 1024 * 1024 - list_of(3),
+            (BUDGET - HELD) as u64 - list_of(3),
             "the first upload keeps its compressor, two parts and the list of its three"
         );
 
@@ -6104,7 +6091,7 @@ mod tests {
         first?;
         second?;
         assert_eq!(fake.state.lock().complete_multipart_requests, 2);
-        assert_eq!(content.backend.uploads.available(), 256 * 1024 * 1024);
+        assert_eq!(content.backend.uploads.available(), BUDGET as u64);
         Ok(())
     }
 
