@@ -14,6 +14,25 @@ where
     run(&mut Builder::new_multi_thread(), future)
 }
 
+/// Runs `future` to completion on a current-thread runtime, which costs no worker threads, and
+/// leaves without waiting for blocking tasks still running. For the credential helper: its wait
+/// for a detached refresh is a blocking task, and giving up on it must not hold up the helper's
+/// exit.
+pub(crate) fn block_on_helper<T, E>(
+    future: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    MainError: From<E>,
+{
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(MainError::Runtime)?;
+    let outcome = runtime.block_on(future);
+    runtime.shutdown_background();
+    Ok(outcome?)
+}
+
 pub(crate) fn block_on_worker<T, E>(
     config: WorkerRuntimeConfig,
     future: impl Future<Output = std::result::Result<T, E>>,

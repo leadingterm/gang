@@ -57,6 +57,8 @@ pub(crate) fn diagnose(
     owned_rc: PathBuf,
 ) -> Result<Option<Report>> {
     let probe = ClientProbe::try_new(server, ca_pin, options, clock.clone())?;
+    let refresh_failure =
+        ClientHome::resolve(|key| std::env::var_os(key)).and_then(|home| home.refresh_failure());
     let mut stream = Stream::new(out);
     let report = runtime::block_on(async {
         let shutdown = gang_os::shutdown_signal().map_err(MainError::Signals)?;
@@ -68,7 +70,8 @@ pub(crate) fn diagnose(
             ServerTrust::from(ca_pin),
             options,
             owned_rc,
-        );
+        )
+        .with_refresh_failure(refresh_failure);
         let mut observe = |event: Event<'_>| stream.observe(event);
         let diagnosis = doctor.diagnose_with(&mut observe);
         Ok::<_, MainError>(diagnose_until(diagnosis, shutdown).await)
@@ -155,6 +158,7 @@ const fn activity(check: Check) -> Option<&'static str> {
         Check::Bazel => Some("asking Bazel for its effective flags"),
         Check::Credentials => Some("running the credential helper"),
         Check::Tls
+        | Check::TokenRefresh
         | Check::RemoteExecutor
         | Check::RemoteCache
         | Check::TlsCertificate

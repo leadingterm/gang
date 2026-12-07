@@ -3,12 +3,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
-use gang_client::{BazelrcRequest, CA_FILE_NAME};
+use gang_client::{BazelrcRequest, CA_FILE_NAME, RefreshStarter};
 
-use crate::cli::BazelrcArgs;
+use crate::cli::{BazelrcArgs, REFRESH_COMMAND};
 use crate::client_command::client;
 use crate::errors::{MainError, Result};
 use crate::output::{Line, Output, Record};
@@ -19,12 +20,51 @@ use crate::runtime;
 const REQUEST_WAIT_LABEL: &str = "reading a credential request on stdin";
 
 /// Answers the credential request read from standard input and prints the reply on standard output.
+///
+/// A token that is stale or about to expire is replaced by a detached process, never by this one
+/// (see [`DetachedRefresh`]).
 pub(crate) fn get(out: &Output) -> Result<ExitCode> {
     let request = read_request(out)?;
     let client = client(out)?;
-    let reply = runtime::block_on(client.get(&request))?;
+    let reply = runtime::block_on_helper(client.get(&request, &DetachedRefresh { out }))?;
     present_reply(out, reply)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Replaces the stored token in `gang __refresh`, run detached: in its own process group with no
+/// standard streams, so that Bazel, which waits for the helper's pipes, never waits for it, and
+/// so that nothing this process does, including giving up on it, stops it.
+struct DetachedRefresh<'o> {
+    out: &'o Output,
+}
+
+impl RefreshStarter for DetachedRefresh<'_> {
+    fn start(&self) -> impl Future<Output = ()> {
+        let started = std::env::current_exe().and_then(|program| {
+            Command::new(program)
+                .arg(REFRESH_COMMAND)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        });
+        let child = started
+            .inspect_err(|error| {
+                self.out.notice(format!(
+                    "cannot start the background token refresh: {error}"
+                ));
+            })
+            .ok();
+        async move {
+            let Some(mut child) = child else {
+                return;
+            };
+            // How the refresh ended is read from the client directory, where it stored its token
+            // or its failure, not from its exit status.
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+        }
+    }
 }
 
 /// Prints the credential reply as data: Bazel reads it from stdout, so it is never styled.

@@ -80,6 +80,14 @@ pub(crate) fn login(args: LoginArgs, out: &Output) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Replaces the stored bearer token unless it is fresh, waiting for a replacement that is under
+/// way. A failure is kept in the client directory, where `gang doctor` reports it.
+pub(crate) fn refresh(out: &Output) -> Result<ExitCode> {
+    let client = client(out)?;
+    let _outcome = runtime::block_on(client.refresh())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Revokes one certificate, or every certificate of a principal and the principal itself.
 pub(crate) fn revoke(args: RevokeArgs, out: &Output) -> Result<ExitCode> {
     let target = args.target()?;

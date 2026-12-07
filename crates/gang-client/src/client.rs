@@ -27,10 +27,12 @@ use crate::console::Console;
 use crate::credential_helper::{CredentialRequest, credential_reply};
 use crate::errors::ClientError;
 use crate::home::ClientHome;
+use crate::lock::ClientLock;
 use crate::loopback::LoopbackListener;
 use crate::options::ClientOptions;
 use crate::proof_source::ProofSource;
 use crate::providers::LoginProviders;
+use crate::refresh::{Freshness, RecordedFailure, Refresh, RefreshFailure, RefreshStarter, Zone};
 use crate::session::{LoginGeneration, Session, SessionKind};
 use crate::stored::{StoredToken, jwt_expiry};
 
@@ -49,7 +51,12 @@ enum LoginOutcome {
     /// A browser returned an identity-provider grant.
     Interactive(LoginGrant),
     /// The server redeemed a device authorization.
-    Device(AuthenticateResponse),
+    Device {
+        /// The server's answer.
+        response: AuthenticateResponse,
+        /// When the successful redemption was sent.
+        requested_at: Timestamp,
+    },
 }
 
 /// An interactive login through a browser, in the server's identity-provider list.
@@ -189,15 +196,15 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 tokio::select! {
                     result = &mut browser => match result {
                         Ok(grant) => LoginOutcome::Interactive(grant),
-                        Err(_) => LoginOutcome::Device(poll.await?),
+                        Err(_) => poll.await?,
                     },
                     result = &mut poll => match result {
-                        Ok(response) => LoginOutcome::Device(response),
+                        Ok(outcome) => outcome,
                         Err(_) => LoginOutcome::Interactive(browser.await?),
                     },
                 }
             } else {
-                LoginOutcome::Device(poll.await?)
+                poll.await?
             }
         } else {
             LoginOutcome::Interactive(Box::pin(self.loopback_login(&name, &logins, true)).await?)
@@ -214,16 +221,20 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                         login: section_of(&logins, &name)?.clone(),
                     },
                 };
+                let requested_at = self.clock.wall();
                 let response = api
                     .authenticate(&AuthenticateRequest {
                         provider: name.clone(),
                         credential: Credential::Proof(grant.proof.clone()),
                     })
                     .await?;
-                let stored = self.response_token(&session, response);
+                let stored = response_token(&session, response, requested_at);
                 (session, stored, Some(grant.proof), grant.refresh_token)
             }
-            LoginOutcome::Device(mut response) => {
+            LoginOutcome::Device {
+                mut response,
+                requested_at,
+            } => {
                 let refresh = response
                     .refresh_token
                     .take()
@@ -235,7 +246,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                     provider: name.clone(),
                     kind: SessionKind::Device,
                 };
-                let stored = self.response_token(&session, response);
+                let stored = response_token(&session, response, requested_at);
                 (session, stored, None, Some(refresh))
             }
         };
@@ -287,7 +298,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     }
 
     /// Creates and polls a device authorization until approval or expiry.
-    async fn device_login(&self, api: &ServerApi) -> Result<AuthenticateResponse, ClientError> {
+    async fn device_login(&self, api: &ServerApi) -> Result<LoginOutcome, ClientError> {
         let started = self.clock.monotonic();
         let operation = async {
             let authorization = api.create_device_authorization().await?;
@@ -309,6 +320,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 let mut delay = authorization.poll_interval;
                 loop {
                     self.clock.sleep(delay).await;
+                    let requested_at = self.clock.wall();
                     match api.redeem_device_authorization(code, secret).await {
                         Err(ClientError::AuthorizationPending) => {
                             delay = authorization.poll_interval;
@@ -316,7 +328,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                         Err(ClientError::RateLimited { retry_after }) => {
                             delay = retry_after.unwrap_or(authorization.poll_interval);
                         }
-                        result => return result,
+                        result => {
+                            return result.map(|response| LoginOutcome::Device {
+                                response,
+                                requested_at,
+                            });
+                        }
                     }
                 }
             };
@@ -366,6 +383,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         )?;
         token_logins(api.server(None).await?)?;
         let proof = source.read(&self.clock, &self.options).await?;
+        let requested_at = self.clock.wall();
         let response = api
             .authenticate(&AuthenticateRequest {
                 provider: provider.clone(),
@@ -379,7 +397,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             provider: provider.clone(),
             kind: SessionKind::Workload { source },
         };
-        let stored = self.response_token(&session, response);
+        let stored = response_token(&session, response, requested_at);
 
         let _lock = self.home.lock().await?;
         session.replace(&self.home, &stored, None, None)?;
@@ -393,7 +411,8 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// refresh margin, otherwise a freshly minted one.
     ///
     /// Concurrent refreshes are serialized; callers may use the still-valid cached bearer
-    /// while another process refreshes it.
+    /// while another process refreshes it. [`Client::get`] is the one caller that answers from a
+    /// token inside the refresh margin without waiting.
     ///
     /// # Errors
     ///
@@ -403,7 +422,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// [`ClientError::Server`], and [`ClientError::Body`] when the server refuses or cannot be
     /// reached; and the storage errors of [`ClientError::Io`] and [`ClientError::Session`].
     pub async fn token(&self) -> Result<BearerToken, ClientError> {
-        self.session_token(|_| Ok(())).await.map(|(_, token)| token)
+        self.session_token().await.map(|lease| lease.token)
     }
 
     /// Returns the stored session's provider, if a login exists.
@@ -489,10 +508,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             .map(|stored| (session, stored)))
     }
 
-    async fn session_token(
-        &self,
-        check: impl FnOnce(&Session) -> Result<(), ClientError>,
-    ) -> Result<(Session, BearerToken), ClientError> {
+    /// The stored session's bearer token: the cached one while it is fresh, otherwise a freshly
+    /// minted one under the client lock.
+    ///
+    /// A caller that finds the lock taken uses a cached token that has not expired, since the
+    /// holder is replacing it.
+    async fn session_token(&self) -> Result<Lease, ClientError> {
         let mut refresh_lock = None;
         let cached = match self.cached_session_token() {
             Ok(cached) => cached,
@@ -501,24 +522,28 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         };
         if let Some((session, stored)) = cached {
             let now = self.clock.wall();
-            if reusable(&stored, now, &self.options) {
-                check(&session)?;
-                return Ok((session, bearer(stored)));
+            let lease = Lease::new(session, &stored, now, &self.options);
+            if lease.freshness.zone == Zone::Fresh {
+                return Ok(lease);
             }
             if stored.expires_at > now {
                 refresh_lock = self.home.try_lock()?;
                 if refresh_lock.is_none() && stored.expires_at > self.clock.wall() {
-                    check(&session)?;
-                    return Ok((session, bearer(stored)));
+                    return Ok(lease);
                 }
             }
         }
-        let _lock = match refresh_lock {
+        let lock = match refresh_lock {
             Some(lock) => lock,
             None => self.home.lock().await?,
         };
+        Ok(self.token_under_lock(&lock).await?.0)
+    }
+
+    /// The stored session's token as the holder of the client lock sees it: the stored one when
+    /// it is fresh, otherwise a freshly minted one. Also says whether a token was minted.
+    async fn token_under_lock(&self, _lock: &ClientLock) -> Result<(Lease, bool), ClientError> {
         let mut session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
-        check(&session)?;
         let mut stored = self
             .stored_token()?
             .filter(|stored| stored.generation == session.generation);
@@ -530,10 +555,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             }
             session.store(&self.home)?;
         }
-        if let Some(stored) = stored
-            && reusable(&stored, self.clock.wall(), &self.options)
-        {
-            return Ok((session, bearer(stored)));
+        if let Some(stored) = stored {
+            let lease = Lease::new(session, &stored, self.clock.wall(), &self.options);
+            if lease.freshness.zone == Zone::Fresh {
+                return Ok((lease, false));
+            }
+            session = lease.session;
         }
         let api = ServerApi::try_new(
             &session.server,
@@ -541,26 +568,143 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             &self.options,
             self.clock.clone(),
         )?;
-        let token = self.mint(&api, &session).await?;
-        Ok((session, token))
+        let minted = self.mint(&api, &session).await?;
+        let lease = Lease::new(session, &minted, self.clock.wall(), &self.options);
+        Ok((lease, true))
+    }
+
+    /// Replaces the stored bearer token when it is outside its fresh zone. This is the one place
+    /// the helper's token exchange runs: `gang get` starts it detached ([`RefreshStarter`]) and
+    /// never cancels it, so a deadline cannot lose a rotated refresh token. It waits for the
+    /// client lock, and finds the token replaced when another refresh held it: one exchange
+    /// per replacement, however many refreshes start.
+    ///
+    /// A failure is kept in the client directory, stamped with the login it belongs to, until a
+    /// token is minted again ([`ClientHome::refresh_failure`], `gang doctor`). The stored session
+    /// and token are untouched by a failed refresh, except that a login the server refuses
+    /// outright is forgotten, as when any other caller finds it out.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Client::token`].
+    pub async fn refresh(&self) -> Result<Refresh, ClientError> {
+        let lock = self.home.lock().await?;
+        let before = Session::load(&self.home)?.and_then(|session| session.generation);
+        match self.token_under_lock(&lock).await {
+            Ok((_, minted)) => Ok(if minted {
+                Refresh::Minted
+            } else {
+                Refresh::Current
+            }),
+            Err(error) => {
+                // Best effort, under the lock so that no later mint or login is overwritten: a
+                // directory that cannot be written for this record is the same one the failed
+                // refresh could not use, and the error returned is the better report.
+                let _ = self.record_refresh_failure(&error, before);
+                Err(error)
+            }
+        }
+    }
+
+    /// Keeps `error` as the failure of the login that is stored now, or else of the one that was
+    /// stored when the refresh began and has been forgotten since. The caller holds the lock.
+    fn record_refresh_failure(
+        &self,
+        error: &ClientError,
+        before: Option<LoginGeneration>,
+    ) -> Result<(), ClientError> {
+        let stored = Session::load(&self.home)?.and_then(|session| session.generation);
+        let Some(generation) = stored.or(before) else {
+            return Ok(());
+        };
+        self.home.write_refresh_failure(&RefreshFailure {
+            generation,
+            at: self.clock.wall(),
+            failure: RecordedFailure::capture(error),
+        })
     }
 
     /// Answers one Bazel credential helper request: the JSON request on standard input, the
     /// JSON reply on standard output.
     ///
+    /// A stored token that has more than the expiry margin left is answered at once, with no
+    /// network and without the client lock; a stale one also has `starter` begin its
+    /// replacement. The reply's `expires` is when Bazel must ask again.
+    ///
+    /// A token inside the expiry margin, or none, has `starter` begin the replacement first,
+    /// then waits, within [`ClientOptions::token_refresh_deadline`], for the stored token to be
+    /// replaced (or for the replacement to fail). The exchange runs only in the process
+    /// `starter` starts; the deadline stops this wait and never that exchange.
+    ///
     /// # Errors
     ///
     /// [`ClientError::CredentialRequest`] when the request is not valid JSON of the expected
     /// shape; [`ClientError::NotLoggedIn`] when no session is stored; [`ClientError::HostMismatch`]
-    /// when the request is for another host than the session's server; and the errors of
-    /// [`Client::token`].
-    pub async fn get(&self, request_json: &str) -> Result<String, ClientError> {
+    /// when the request is for another host than the session's server;
+    /// [`ClientError::TokenRefreshFailed`] when the replacement fails;
+    /// [`ClientError::TokenRefreshTimedOut`] when it takes longer than the deadline; and the
+    /// storage errors of [`ClientError::Io`] and [`ClientError::Session`].
+    pub async fn get(
+        &self,
+        request_json: &str,
+        starter: &impl RefreshStarter,
+    ) -> Result<String, ClientError> {
         let request: CredentialRequest =
             serde_json::from_str(request_json).map_err(ClientError::CredentialRequest)?;
-        let (_, token) = self
-            .session_token(|session| check_host(&request.uri, &session.server))
-            .await?;
-        Ok(credential_reply(&token))
+        let lease = if let Some(lease) = self.usable_lease(&request)? {
+            lease
+        } else {
+            let session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
+            check_host(&request.uri, &session.server)?;
+            self.await_renewal(starter, &request).await?
+        };
+        if lease.freshness.zone == Zone::Stale {
+            // The renewal outlives this process: its end is not awaited.
+            drop(starter.start());
+        }
+        Ok(credential_reply(&lease.token, lease.freshness.reuse_until))
+    }
+
+    /// The stored token and session as a credential for `request`, when the token has more than
+    /// the expiry margin left.
+    fn usable_lease(&self, request: &CredentialRequest) -> Result<Option<Lease>, ClientError> {
+        let cached = match self.cached_session_token() {
+            Ok(cached) => cached,
+            Err(ClientError::Session { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let Some((session, stored)) = cached else {
+            return Ok(None);
+        };
+        check_host(&request.uri, &session.server)?;
+        let lease = Lease::new(session, &stored, self.clock.wall(), &self.options);
+        Ok((lease.freshness.zone != Zone::Expiring).then_some(lease))
+    }
+
+    /// Has `starter` begin the replacement of the stored token and waits, within the deadline,
+    /// for it to end. Waiting on the client lock instead would race the replacement for it: a
+    /// waiter that wins takes the lock the replacement needs.
+    async fn await_renewal(
+        &self,
+        starter: &impl RefreshStarter,
+        request: &CredentialRequest,
+    ) -> Result<Lease, ClientError> {
+        let deadline = self.options.token_refresh_deadline.get();
+        let started_at = self.clock.wall();
+        Clock::timeout(&self.clock, deadline, starter.start())
+            .await
+            .map_err(|_| ClientError::TokenRefreshTimedOut { deadline })?;
+        if let Some(lease) = self.usable_lease(request)? {
+            return Ok(lease);
+        }
+        let failure = match self.home.read_refresh_failure()? {
+            Some(record) if record.at >= started_at => record.failure,
+            _ => RecordedFailure::new(
+                "the bearer token refresh ended without storing a token",
+                "run gang doctor; run gang login again if it keeps failing",
+            ),
+        };
+        Err(ClientError::TokenRefreshFailed(failure))
     }
 
     /// Renders the Bazel settings of a server, without touching the client's state.
@@ -639,25 +783,26 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// A server API and a fresh bearer token from the stored session. The bearer is presented
     /// per request, not stored in the API.
     async fn authorized(&self) -> Result<(ServerApi, BearerToken), ClientError> {
-        let (session, bearer) = self.session_token(|_| Ok(())).await?;
+        let lease = self.session_token().await?;
         let api = ServerApi::try_new(
-            &session.server,
-            ServerTrust::from(session.ca_pin.as_ref()),
+            &lease.session.server,
+            ServerTrust::from(lease.session.ca_pin.as_ref()),
             &self.options,
             self.clock.clone(),
         )?;
-        Ok((api, bearer))
+        Ok((api, lease.token))
     }
 
     /// Mints a bearer token from the session's proof, stores it, and returns it. An interactive
     /// session presents its stored identity-provider proof while it is fresh; the server's
     /// refusal of a stored proof renews it once. The caller holds the client lock.
-    async fn mint(&self, api: &ServerApi, session: &Session) -> Result<BearerToken, ClientError> {
+    async fn mint(&self, api: &ServerApi, session: &Session) -> Result<StoredToken, ClientError> {
         if matches!(&session.kind, SessionKind::Device) {
             let request = AuthenticateRequest {
                 provider: session.provider.clone(),
                 credential: Credential::RefreshToken(self.stored_refresh_token()?),
             };
+            let requested_at = self.clock.wall();
             let response = match api.authenticate(&request).await {
                 Err(ClientError::LoginRejected) => {
                     self.home.remove(&self.home.session_file())?;
@@ -670,7 +815,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             if let Some(refresh) = &response.refresh_token {
                 self.write_refresh_token(refresh)?;
             }
-            return self.store_response(session, response);
+            return self.store_response(session, response, requested_at);
         }
         let stored = match &session.kind {
             SessionKind::Interactive { .. } => self.stored_id_token()?,
@@ -681,11 +826,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             Some(proof) => proof,
             None => self.renew_proof(session).await?,
         };
+        let mut requested_at;
         let response = loop {
             let request = AuthenticateRequest {
                 provider: session.provider.clone(),
                 credential: Credential::Proof(proof.clone()),
             };
+            requested_at = self.clock.wall();
             match api.authenticate(&request).await {
                 Err(
                     ClientError::LoginRejected
@@ -699,18 +846,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 result => break result?,
             }
         };
-        self.store_response(session, response)
-    }
-
-    /// Prepares the stored bearer token from a server response.
-    fn response_token(&self, session: &Session, response: AuthenticateResponse) -> StoredToken {
-        let issued_at = self.clock.wall();
-        StoredToken {
-            generation: session.generation,
-            token: response.token,
-            issued_at,
-            expires_at: issued_at + response.lifetime,
-        }
+        self.store_response(session, response, requested_at)
     }
 
     /// Stores a server-issued bearer token.
@@ -718,10 +854,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         &self,
         session: &Session,
         response: AuthenticateResponse,
-    ) -> Result<BearerToken, ClientError> {
-        let stored = self.response_token(session, response);
+        requested_at: Timestamp,
+    ) -> Result<StoredToken, ClientError> {
+        let stored = response_token(session, response, requested_at);
         self.write_bearer(&stored)?;
-        Ok(bearer(stored))
+        self.home.remove(&self.home.refresh_failure_file())?;
+        Ok(stored)
     }
 
     fn write_bearer(&self, stored: &StoredToken) -> Result<(), ClientError> {
@@ -892,23 +1030,45 @@ fn id_token_fresh(token: &str, now: Timestamp, margin: Duration) -> bool {
     jwt_expiry(token).is_some_and(|expiry| expiry.saturating_duration_since(now) > margin)
 }
 
-/// Whether a stored token is still good to present: it has not expired, and at least the
-/// refresh margin remains, capped by the configured percentage of its lifetime.
-fn reusable(stored: &StoredToken, now: Timestamp, options: &ClientOptions) -> bool {
-    let lifetime = stored
-        .expires_at
-        .saturating_duration_since(stored.issued_at);
-    let threshold = options
-        .token_refresh_margin
-        .min(options.token_refresh_cap.of_duration(lifetime));
-    let remaining = stored.expires_at.saturating_duration_since(now);
-    !remaining.is_zero() && remaining >= threshold
+/// A session's bearer token as handed to a caller, with how fresh it was then.
+struct Lease {
+    session: Session,
+    token: BearerToken,
+    freshness: Freshness,
 }
 
-fn bearer(stored: StoredToken) -> BearerToken {
-    BearerToken {
-        value: stored.token,
-        expires_at: stored.expires_at,
+impl Lease {
+    fn new(
+        session: Session,
+        stored: &StoredToken,
+        now: Timestamp,
+        options: &ClientOptions,
+    ) -> Self {
+        Self {
+            session,
+            token: BearerToken {
+                value: stored.token.clone(),
+                expires_at: stored.expires_at,
+            },
+            freshness: Freshness::of(stored, now, options),
+        }
+    }
+}
+
+/// Prepares the stored bearer token from a server response to a request sent at `requested_at`.
+/// The token counts as issued when the request was sent, so the time the exchange took, and the
+/// clock skew it hides, only shorten the stored life: the server's expiry is never earlier than
+/// the client's.
+fn response_token(
+    session: &Session,
+    response: AuthenticateResponse,
+    requested_at: Timestamp,
+) -> StoredToken {
+    StoredToken {
+        generation: session.generation,
+        token: response.token,
+        issued_at: requested_at,
+        expires_at: requested_at + response.lifetime,
     }
 }
 
@@ -1085,15 +1245,6 @@ mod tests {
         ));
     }
 
-    fn stored_token(issued_at: Timestamp, lifetime: Duration) -> StoredToken {
-        StoredToken {
-            generation: None,
-            token: AccessToken::new("bearer"),
-            issued_at,
-            expires_at: issued_at + lifetime,
-        }
-    }
-
     #[test]
     fn id_token_at_the_margin_is_not_fresh() {
         let token = "e30.eyJleHAiOjE4OTM0NTYwMDB9.c2ln";
@@ -1107,64 +1258,5 @@ mod tests {
             margin
         ));
         assert!(!id_token_fresh(token, expiry, Duration::ZERO));
-    }
-
-    #[test]
-    fn token_with_exactly_the_threshold_left_is_reusable() {
-        let issued = Timestamp::from_unix_millis(1_000_000);
-        let stored = stored_token(issued, Duration::from_mins(10));
-        let options = ClientOptions::default();
-        let margin = options.token_refresh_margin;
-        assert!(reusable(&stored, stored.expires_at - margin, &options));
-    }
-
-    #[test]
-    fn token_one_millisecond_short_of_the_threshold_is_not_reusable() {
-        let issued = Timestamp::from_unix_millis(1_000_000);
-        let stored = stored_token(issued, Duration::from_mins(10));
-        let options = ClientOptions::default();
-        let now = stored.expires_at - options.token_refresh_margin + Duration::from_millis(1);
-        assert!(!reusable(&stored, now, &options));
-    }
-
-    #[test]
-    fn short_lived_token_uses_the_configured_refresh_cap() {
-        let issued = Timestamp::from_unix_millis(1_000_000);
-        let stored = stored_token(issued, Duration::from_secs(20));
-        let options = ClientOptions {
-            token_refresh_cap: gang_types::Percent::from_percent(50),
-            ..ClientOptions::default()
-        };
-        let threshold = Duration::from_secs(10);
-        assert!(reusable(&stored, stored.expires_at - threshold, &options));
-        assert!(!reusable(
-            &stored,
-            stored.expires_at - threshold + Duration::from_millis(1),
-            &options
-        ));
-    }
-
-    #[test]
-    fn token_expiring_exactly_now_is_not_reusable() {
-        let issued = Timestamp::from_unix_millis(1_000_000);
-        let stored = stored_token(issued, Duration::from_mins(10));
-        let options = ClientOptions {
-            token_refresh_margin: Duration::ZERO,
-            ..ClientOptions::default()
-        };
-        assert!(!reusable(&stored, stored.expires_at, &options));
-    }
-
-    #[test]
-    fn token_with_zero_lifetime_is_not_reusable() {
-        let issued = Timestamp::from_unix_millis(1_000_000);
-        let stored = stored_token(issued, Duration::ZERO);
-        let options = ClientOptions::default();
-        assert!(!reusable(&stored, issued, &options));
-        let zero_margin = ClientOptions {
-            token_refresh_margin: Duration::ZERO,
-            ..options
-        };
-        assert!(!reusable(&stored, issued, &zero_margin));
     }
 }

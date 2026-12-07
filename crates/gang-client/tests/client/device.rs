@@ -3,10 +3,13 @@
 use std::time::Duration;
 
 use gang_client::{ClientError, InteractiveLogin, LocalBrowser};
-use gang_clock::Timestamp;
+use gang_clock::{Clock, Timestamp};
 use gang_wire::{Authentication, DeviceLogin};
 
-use super::support::{ConsoleMode, Harness, START, base64url, google, provider};
+use super::support::{
+    ConsoleMode, Harness, InProcessRefresh, START, base64url, credential_request, google, provider,
+    report_of,
+};
 
 /// The first proof minted by the fake provider.
 fn proof() -> String {
@@ -76,6 +79,37 @@ async fn device_login_without_a_browser_polls_until_approved() {
         "device-refresh"
     );
     assert!(h.home.token_file().exists());
+}
+
+#[tokio::test]
+async fn device_token_counts_as_issued_when_its_redemption_was_sent() {
+    let h = Harness::start_plain(ConsoleMode::Silent, device_info()).await;
+    h.server.device_answers(&[(200, None)]);
+    let (entered, release) = h.server.hold_next_mint();
+    let (result, sent_at) = tokio::join!(login(&h, LocalBrowser::Unavailable), async {
+        h.server.wait_device_calls(1).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        h.clock.advance(Duration::from_secs(5));
+        entered.notified().await;
+        let sent_at = h.clock.wall();
+        h.clock.advance(Duration::from_secs(3));
+        release.notify_one();
+        sent_at
+    });
+
+    let _logged = result.expect("device login succeeds");
+
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.home.token_file()).expect("read stored token"))
+            .expect("the stored token is JSON");
+    assert_eq!(stored["issued_at"], sent_at.as_unix_millis());
+    assert_eq!(
+        stored["expires_at"],
+        sent_at.as_unix_millis() + 600_000,
+        "the three seconds the server took are not part of the token's life"
+    );
 }
 
 #[tokio::test]
@@ -238,4 +272,63 @@ async fn a_rejected_device_refresh_token_forgets_the_login() {
     assert!(!h.home.session_file().exists());
     assert!(!h.home.token_file().exists());
     assert!(!h.home.refresh_token_file().exists());
+}
+
+#[tokio::test]
+async fn get_reports_a_rejected_device_login_as_the_exchange_does() {
+    let exchange = Harness::start_plain(ConsoleMode::Silent, device_info()).await;
+    expired_session(&exchange).await;
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("the refresh token is rejected");
+    let helper = Harness::start_plain(ConsoleMode::Silent, device_info()).await;
+    expired_session(&helper).await;
+    let client = helper.client();
+
+    let error = client
+        .get(
+            &credential_request(&helper),
+            &InProcessRefresh::through(&client),
+        )
+        .await
+        .expect_err("the refresh token is rejected");
+
+    assert!(
+        matches!(error, ClientError::TokenRefreshFailed(_)),
+        "{error:?}"
+    );
+    let report = report_of(&error);
+    assert_eq!(report, report_of(&expected));
+    assert_eq!(report.0, "the stored login was rejected");
+    assert_eq!(report.2.as_deref(), Some("run gang login again"));
+}
+
+#[tokio::test]
+async fn get_reports_a_device_login_without_a_refresh_token_as_the_exchange_does() {
+    let exchange = Harness::start_plain(ConsoleMode::Silent, device_info()).await;
+    expired_session(&exchange).await;
+    std::fs::remove_file(exchange.home.refresh_token_file()).expect("remove the refresh token");
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("there is no refresh token");
+    let helper = Harness::start_plain(ConsoleMode::Silent, device_info()).await;
+    expired_session(&helper).await;
+    std::fs::remove_file(helper.home.refresh_token_file()).expect("remove the refresh token");
+    let client = helper.client();
+
+    let error = client
+        .get(
+            &credential_request(&helper),
+            &InProcessRefresh::through(&client),
+        )
+        .await
+        .expect_err("there is no refresh token");
+
+    assert_eq!(report_of(&error), report_of(&expected));
+    assert_eq!(report_of(&error).0, "the stored login has no refresh token");
+    assert_eq!(report_of(&error).2.as_deref(), Some("run gang login again"));
 }

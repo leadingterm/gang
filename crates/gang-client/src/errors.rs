@@ -12,6 +12,7 @@ use gang_types::{Fix, NonZeroBytes, ProviderName};
 use url::Url;
 
 use crate::bazelrc::display_url;
+use crate::refresh::RecordedFailure;
 
 /// The fix of a server that cannot be reached.
 pub(crate) const REACH_FIX: &str = "check --server; for a farm on this machine, run gang local up";
@@ -234,6 +235,25 @@ pub enum ClientError {
         #[source]
         source: gang_os::RunError,
     },
+    /// Replacing a bearer token that is about to expire took longer than the helper may wait.
+    /// The replacement goes on in the background.
+    #[error("the bearer token was not renewed within {}", gang_types::duration::display(*deadline))]
+    TokenRefreshTimedOut {
+        /// The time allowed.
+        deadline: Duration,
+    },
+    /// The replacement of a bearer token that is about to expire failed. This is the failure
+    /// of the refresh process, reported as it reported it: the same message, causes and fix.
+    #[error(transparent)]
+    TokenRefreshFailed(RecordedFailure),
+    /// The client options file holds values that cannot work together.
+    #[error("client options file {} is invalid: {reason}", path.display())]
+    OptionsInvalid {
+        /// The client options file.
+        path: PathBuf,
+        /// What is wrong with the values.
+        reason: &'static str,
+    },
     /// The credential helper request from Bazel is not the expected JSON.
     #[error("the credential request is not valid")]
     CredentialRequest(#[source] serde_json::Error),
@@ -257,7 +277,9 @@ impl Fix for ClientError {
                 Some(Cow::Borrowed("run gang setup again to refresh the preview"))
             }
             Self::HomeUnknown => Some(Cow::Borrowed("set HOME or RUNNER_TEMP")),
-            Self::Options { .. } => Some(Cow::Borrowed("fix or delete the client options file")),
+            Self::Options { .. } | Self::OptionsInvalid { .. } => {
+                Some(Cow::Borrowed("fix or delete the client options file"))
+            }
             Self::NotLoggedIn => Some(Cow::Borrowed("gang login --server <URL>")),
             Self::UnsupportedServerUrl { .. } => {
                 Some(Cow::Borrowed("use an http or https URL for --server"))
@@ -293,6 +315,12 @@ impl Fix for ClientError {
             Self::DeviceApprovalTimedOut => Some(Cow::Borrowed(
                 "run gang login again and approve its code in a browser before it expires",
             )),
+            Self::TokenRefreshTimedOut { .. } => Some(Cow::Borrowed(
+                "run the build again: the renewal continues in the background; gang doctor shows how it ends",
+            )),
+            Self::TokenRefreshFailed(failure) => {
+                failure.fix().map(|fix| Cow::Owned(fix.to_owned()))
+            }
             Self::TokenCommand { .. } => Some(Cow::Borrowed(
                 "check that the proof command exists and is executable",
             )),
@@ -493,6 +521,19 @@ mod tests {
                     limit: NonZeroBytes::kib(1),
                 },
             },
+            ClientError::TokenRefreshTimedOut {
+                deadline: Duration::from_secs(5),
+            },
+            ClientError::TokenRefreshFailed(RecordedFailure::capture(
+                &ClientError::TokenCommandFailed {
+                    command: "./ci/job-token".to_owned(),
+                    status: "exit status: 1".to_owned(),
+                },
+            )),
+            ClientError::OptionsInvalid {
+                path: PathBuf::from("/home/ci/client.toml"),
+                reason: "token_refresh_margin must exceed token_expiry_margin",
+            },
             ClientError::CredentialRequest(json_error()),
         ]
     }
@@ -659,6 +700,22 @@ mod tests {
                 assert!(!fix.is_empty(), "{error}");
                 assert!(!fix.contains('\n'), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn refresh_deadline_is_worded_in_the_unit_it_was_configured_in() {
+        for (deadline, text) in [
+            (Duration::from_millis(500), "500ms"),
+            (Duration::from_secs(5), "5s"),
+            (Duration::from_millis(1500), "1500ms"),
+        ] {
+            let error = ClientError::TokenRefreshTimedOut { deadline };
+
+            assert_eq!(
+                error.to_string(),
+                format!("the bearer token was not renewed within {text}")
+            );
         }
     }
 

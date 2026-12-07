@@ -57,6 +57,9 @@ const LOGIN_EXAMPLES: &str = examples! {
         "  --provider github-actions --token-command ./ci/job-token",
     ];
 };
+/// The hidden command `gang get` starts, detached, to replace a stale bearer token.
+pub(crate) const REFRESH_COMMAND: &str = "__refresh";
+
 /// The `after_help` of `gang get`.
 const GET_EXAMPLES: &str = examples! {
     "a laptop: ask by hand what Bazel would ask" => [
@@ -352,6 +355,9 @@ pub enum Command {
     /// Answer one Bazel credential request read from standard input, printing the reply.
     #[command(hide = true, after_help = GET_EXAMPLES)]
     Get,
+    /// Replace the stored bearer token, as `gang get` starts it in the background.
+    #[command(name = REFRESH_COMMAND, hide = true)]
+    Refresh,
     /// Print the Bazel settings of a Gang server.
     #[command(after_help = BAZELRC_EXAMPLES)]
     Bazelrc(BazelrcArgs),
@@ -410,6 +416,7 @@ impl Command {
             Self::Setup(_) => "gang setup",
             Self::Login(_) => "gang login",
             Self::Get => "gang get",
+            Self::Refresh => "gang refresh",
             Self::Bazelrc(_) => "gang bazelrc",
             Self::Revoke(_) => "gang revoke",
             Self::Restore(_) => "gang restore",

@@ -15,7 +15,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use gang_client::{Client, ClientHome, ClientOptions, Console, LoginProviders};
+use gang_client::{Client, ClientHome, ClientOptions, Console, LoginProviders, RefreshStarter};
 use gang_clock::{Clock, TestClock, Timestamp};
 use gang_mtls::{CertificateAuthority, KeyPair, ServerCertificateRequest, SubjectName};
 use gang_spi::{
@@ -43,6 +43,138 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+
+/// A [`RefreshStarter`] that counts its starts, and whose replacement has already ended.
+#[derive(Default)]
+pub struct Starts {
+    count: AtomicUsize,
+}
+
+impl Starts {
+    /// How many replacements were started.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl RefreshStarter for Starts {
+    fn start(&self) -> impl Future<Output = ()> {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(())
+    }
+}
+
+/// A [`RefreshStarter`] whose replacement never ends.
+#[derive(Default)]
+pub struct HungRefresh {
+    count: AtomicUsize,
+}
+
+impl HungRefresh {
+    /// How many replacements were started.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl RefreshStarter for HungRefresh {
+    fn start(&self) -> impl Future<Output = ()> {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        std::future::pending()
+    }
+}
+
+/// A [`RefreshStarter`] whose replacement is [`Client::refresh`] run in this process, in the
+/// place of the detached `gang __refresh`, once the replacement future is polled.
+pub struct InProcessRefresh<'a, K> {
+    client: &'a Client<FakeProviders, FakeConsole, K>,
+    count: AtomicUsize,
+}
+
+impl<'a, K> InProcessRefresh<'a, K> {
+    /// A starter that refreshes through `client`.
+    #[must_use]
+    pub fn through(client: &'a Client<FakeProviders, FakeConsole, K>) -> Self {
+        Self {
+            client,
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many replacements were started.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+impl<K: Clock + 'static> RefreshStarter for InProcessRefresh<'_, K> {
+    fn start(&self) -> impl Future<Output = ()> {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        async {
+            // How it ended is read from the client directory, as `gang get` reads it.
+            let _ended = self.client.refresh().await;
+        }
+    }
+}
+
+/// What `error` reports to a person: its message, the causes beneath it and the remedy it names.
+#[must_use]
+pub fn report_of(error: &gang_client::ClientError) -> (String, Vec<String>, Option<String>) {
+    let chain = gang_types::error_chain(error);
+    (
+        chain.summary().to_owned(),
+        chain.causes().to_vec(),
+        gang_types::Fix::fix(error).map(std::borrow::Cow::into_owned),
+    )
+}
+
+/// The Bazel credential request for the server of `harness`.
+#[must_use]
+pub fn credential_request(harness: &Harness) -> String {
+    let uri = harness
+        .server
+        .url()
+        .join("/cache/blob")
+        .expect("the path joins onto the server url");
+    serde_json::json!({ "uri": uri }).to_string()
+}
+
+/// A future being polled by [`join_all`], and its output once it has one.
+type Slot<F> = (std::pin::Pin<Box<F>>, Option<<F as Future>::Output>);
+
+/// Polls every future in turn until all are done and returns their outputs in order. Futures that
+/// wait for the client lock must be polled together: the one that wins the lock holds it until
+/// it is polled again.
+pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut slots: Vec<Slot<F>> = futures
+        .into_iter()
+        .map(|future| (Box::pin(future), None))
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, output) in &mut slots {
+            if output.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => *output = Some(value),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    slots
+        .into_iter()
+        .map(|(_, output)| output.expect("every future is done"))
+        .collect()
+}
 
 /// The certificates the fake server serves, issued once per process at runtime.
 struct Fixture {
@@ -557,7 +689,8 @@ async fn dispatch(
         return route_not_found();
     };
     let id = id.as_deref();
-    if *route == routes::AUTHENTICATE_SESSION {
+    if *route == routes::AUTHENTICATE_SESSION || route.id == routes::REDEEM_DEVICE_AUTHORIZATION.id
+    {
         let gate = shared.lock().mint_gate.take();
         if let Some((entered, release)) = gate {
             entered.notify_one();

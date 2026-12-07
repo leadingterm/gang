@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use gang_client::{ClientError, ProofSource, WorkloadLogin};
+use gang_client::{ClientError, ProofSource, Refresh, WorkloadLogin};
 use gang_clock::{Clock, Sleep, TestClock, Tick, Timestamp};
 use gang_os::FileLock;
 use tempfile::TempDir;
@@ -37,8 +37,8 @@ async fn logged_in_harness() -> Harness {
     let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
     harness.server.set_token_ttl(Duration::from_mins(10));
     harness.server.accept_proof("google", "workload-proof");
-    let dir = TempDir::new().expect("creating a temporary proof directory");
-    let source = dir.path().join("proof");
+    // Beside the client home, in the harness's own directory, so that later mints can read it.
+    let source = harness.home.dir().with_file_name("proof");
     std::fs::write(&source, "workload-proof").expect("writing the proof file");
     login_workload(&harness, &source).await;
     harness
@@ -58,14 +58,37 @@ fn parsed(reply: &str) -> serde_json::Value {
     serde_json::from_str(reply).expect("the reply is JSON")
 }
 
+/// The instant a reply tells Bazel to ask again.
+fn expires(reply: &str) -> Timestamp {
+    let text = parsed(reply)["expires"]
+        .as_str()
+        .expect("the reply has an expiry")
+        .to_owned();
+    Timestamp::from_rfc3339(&text).expect("the expiry is a timestamp")
+}
+
+/// Logs in and moves the clock to `remaining` before the token's expiry. Tokens last ten
+/// minutes; the refresh margin is two minutes and the expiry margin thirty seconds.
+async fn logged_in_with(remaining: Duration) -> Harness {
+    let harness = logged_in_harness().await;
+    harness
+        .clock
+        .advance(Duration::from_mins(10).saturating_sub(remaining));
+    harness
+}
+
+const STALE: Duration = Duration::from_mins(1);
+const EXPIRING: Duration = Duration::from_secs(10);
+
 #[tokio::test]
-async fn reply_carries_the_bearer_token_and_its_expiry() {
+async fn reply_carries_the_bearer_token_and_when_to_ask_again() {
     let harness = logged_in_harness().await;
     let request = request_for(&harness, "/cache/blob");
+    let starts = Starts::default();
 
     let reply = harness
         .client()
-        .get(&request)
+        .get(&request, &starts)
         .await
         .expect("the credential reply");
 
@@ -73,29 +96,32 @@ async fn reply_carries_the_bearer_token_and_its_expiry() {
         parsed(&reply),
         serde_json::json!({
             "headers": {"authorization": ["Bearer gang-token-1"]},
-            "expires": "2024-01-01T00:10:00Z",
-        })
+            "expires": "2024-01-01T00:08:00Z",
+        }),
+        "a fresh token is cached until it turns stale, two minutes before its expiry"
     );
+    assert_eq!(starts.count(), 0, "a fresh token needs no replacement");
 }
 
 #[tokio::test]
 async fn unchanged_token_gives_the_same_reply_without_a_new_mint() {
     let harness = logged_in_harness().await;
     let request = request_for(&harness, "/cache/blob");
+    let starts = Starts::default();
 
     let first = harness
         .client()
-        .get(&request)
+        .get(&request, &starts)
         .await
         .expect("first credential reply");
     let requests_after_first = harness.server.requests().len();
     let second = harness
         .client()
-        .get(&request)
+        .get(&request, &starts)
         .await
         .expect("second credential reply");
 
-    assert_eq!(parsed(&first), parsed(&second));
+    assert_eq!(first, second);
     assert_eq!(harness.server.token_requests().len(), 1);
     assert_eq!(harness.server.requests().len(), requests_after_first);
 }
@@ -105,8 +131,9 @@ async fn fresh_bearer_does_not_take_the_client_lock() {
     let harness = logged_in_harness().await;
     let client = harness.client();
     let request = request_for(&harness, "/cache/blob");
+    let starts = Starts::default();
     let lock = FileLock::exclusive_blocking(&harness.home.lock_file()).expect("lock is taken");
-    let mut get = pin!(client.get(&request));
+    let mut get = pin!(client.get(&request, &starts));
     let observed = poll_fn(|cx| Poll::Ready(get.as_mut().poll(cx))).await;
     drop(lock);
     assert!(
@@ -117,67 +144,381 @@ async fn fresh_bearer_does_not_take_the_client_lock() {
 }
 
 #[tokio::test]
-async fn concurrent_gets_only_wait_when_the_bearer_has_expired() {
-    for expired in [false, true] {
-        let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
-        harness.server.set_token_ttl(Duration::from_mins(10));
-        harness.server.accept_proof("google", "workload-proof");
-        let proof_dir = TempDir::new().expect("proof directory");
-        let proof = proof_dir.path().join("proof");
-        std::fs::write(&proof, "workload-proof").expect("write fixture proof");
-        login_workload(&harness, &proof).await;
-        let client = harness.client();
-        let request = request_for(&harness, "/cache/blob");
-        let cached = client.get(&request).await.expect("initial credential");
+async fn stale_token_is_answered_at_once_and_starts_one_replacement() {
+    let harness = logged_in_with(STALE).await;
+    let client = harness.client();
+    let request = request_for(&harness, "/cache/blob");
+    let starts = Starts::default();
+    let requests_before = harness.server.requests().len();
+    // A refresher holds the lock while it mints: the helper must not wait for it.
+    let lock = FileLock::exclusive_blocking(&harness.home.lock_file()).expect("lock is taken");
+    let mut get = pin!(client.get(&request, &starts));
+
+    let observed = poll_fn(|cx| Poll::Ready(get.as_mut().poll(cx))).await;
+
+    drop(lock);
+    let Poll::Ready(Ok(reply)) = observed else {
+        panic!("a stale token must be answered without waiting, got {observed:?}");
+    };
+    assert_eq!(
+        parsed(&reply)["headers"]["authorization"][0],
+        "Bearer gang-token-1"
+    );
+    assert_eq!(
+        starts.count(),
+        1,
+        "a stale token has its replacement started"
+    );
+    assert_eq!(
+        expires(&reply),
+        harness.clock.wall() + STALE - Duration::from_secs(30),
+        "Bazel asks again where the token enters the expiry margin"
+    );
+    assert_eq!(harness.server.requests().len(), requests_before);
+}
+
+#[tokio::test]
+async fn expiring_tokens_share_one_exchange_and_are_answered_with_its_token() {
+    let harness = logged_in_with(EXPIRING).await;
+    let client = harness.client();
+    let request = request_for(&harness, "/cache/blob");
+    let starter = InProcessRefresh::through(&client);
+
+    let replies = join_all((0..8).map(|_| client.get(&request, &starter)).collect()).await;
+
+    assert_eq!(starter.count(), 8, "every caller starts a replacement");
+    for reply in replies {
+        let reply = reply.expect("every caller is answered");
+        assert_eq!(
+            parsed(&reply)["headers"]["authorization"][0],
+            "Bearer gang-token-2",
+            "waiting callers share the minted bearer"
+        );
+    }
+    assert_eq!(
+        harness.server.token_requests().len(),
+        2,
+        "one login and one exchange"
+    );
+}
+
+#[tokio::test]
+async fn slow_replacement_of_an_expiring_token_stops_the_wait_and_not_the_exchange() {
+    let harness = logged_in_with(EXPIRING).await;
+    let client = harness.client();
+    let request = request_for(&harness, "/cache/blob");
+    let stored = std::fs::read(harness.home.token_file()).expect("read stored token");
+    let hung = HungRefresh::default();
+    let deadline = gang_client::ClientOptions::default()
+        .token_refresh_deadline
+        .get();
+    assert!(
+        deadline < Duration::from_secs(10),
+        "Bazel gives its helper ten seconds"
+    );
+    let mut get = pin!(client.get(&request, &hung));
+    let early = poll_fn(|cx| Poll::Ready(get.as_mut().poll(cx))).await;
+    assert!(early.is_pending(), "the replacement has not ended");
+
+    harness
+        .clock
+        .advance(deadline.saturating_sub(Duration::from_millis(1)));
+    let almost = poll_fn(|cx| Poll::Ready(get.as_mut().poll(cx))).await;
+    assert!(almost.is_pending(), "the deadline has not passed");
+    harness.clock.advance(Duration::from_millis(1));
+    let error = get.await.expect_err("the replacement never ends");
+
+    assert!(
+        matches!(error, ClientError::TokenRefreshTimedOut { deadline: d } if d == deadline),
+        "got {error:?}"
+    );
+    assert!(
+        gang_types::Fix::fix(&error).is_some(),
+        "the error has a fix"
+    );
+    assert_eq!(hung.count(), 1, "the replacement was started first");
+    assert_eq!(
+        std::fs::read(harness.home.token_file()).expect("read stored token"),
+        stored,
+        "the stored token is untouched"
+    );
+}
+
+/// What `gang get` reports for an expiring token whose exchange fails with `status`, and what the
+/// exchange reports when a caller runs it itself.
+async fn refusal_reports(
+    status: u16,
+    body: &[u8],
+) -> ((String, Vec<String>, Option<String>), ClientError) {
+    let exchange = logged_in_with(EXPIRING).await;
+    exchange.server.force_response(status, body.to_vec());
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("the exchange is refused");
+
+    let helper = logged_in_with(EXPIRING).await;
+    helper.server.force_response(status, body.to_vec());
+    let client = helper.client();
+    let error = client
+        .get(
+            &credential_request(&helper),
+            &InProcessRefresh::through(&client),
+        )
+        .await
+        .expect_err("the refresh is refused");
+    (report_of(&expected), error)
+}
+
+#[tokio::test]
+async fn a_refused_exchange_is_reported_with_the_servers_status_and_the_same_fix() {
+    let (expected, error) = refusal_reports(403, br#"{"message":"principal revoked"}"#).await;
+
+    assert!(
+        matches!(error, ClientError::TokenRefreshFailed(_)),
+        "got {error:?}"
+    );
+    assert_eq!(report_of(&error), expected);
+    assert!(
+        expected.0.starts_with("the server answered 403"),
+        "{}",
+        expected.0
+    );
+    assert_eq!(
+        expected.2.as_deref(),
+        Some("ask an operator for a role that grants the permission the action needs")
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_exchange_is_reported_as_rate_limited() {
+    let (expected, error) = refusal_reports(429, b"slow down").await;
+
+    assert_eq!(report_of(&error), expected);
+    assert_eq!(expected.0, "the server is rate limiting this client");
+}
+
+/// An expiring login whose server nobody answers for, and the credential request for it.
+async fn with_dead_server(port: u16) -> (Harness, String) {
+    let harness = logged_in_with(EXPIRING).await;
+    let server = format!("http://127.0.0.1:{port}/");
+    let session = std::fs::read_to_string(harness.home.session_file()).expect("read session");
+    let moved = session.replace(harness.server.url().as_str(), &server);
+    std::fs::write(harness.home.session_file(), moved).expect("write session");
+    (harness, format!(r#"{{"uri":"{server}cache/blob"}}"#))
+}
+
+#[tokio::test]
+async fn an_unreachable_server_is_reported_with_the_reach_fix() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+        listener.local_addr().expect("the bound address").port()
+    };
+    let (exchange, _) = with_dead_server(port).await;
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("nothing answers");
+    let (helper, request) = with_dead_server(port).await;
+    let client = helper.client();
+
+    let error = client
+        .get(&request, &InProcessRefresh::through(&client))
+        .await
+        .expect_err("nothing answers");
+
+    assert_eq!(report_of(&error), report_of(&expected));
+    assert!(report_of(&error).2.is_some(), "the failure names a fix");
+}
+
+#[tokio::test]
+async fn expiring_token_for_another_host_starts_nothing() {
+    let harness = logged_in_with(EXPIRING).await;
+    let starts = Starts::default();
+
+    let error = harness
+        .client()
+        .get(r#"{"uri":"https://other.example/cache/blob"}"#, &starts)
+        .await
+        .expect_err("the host differs from the session's server");
+
+    assert!(matches!(error, ClientError::HostMismatch { .. }));
+    assert_eq!(starts.count(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_refreshes_mint_once() {
+    let harness = logged_in_with(STALE).await;
+    let client = harness.client();
+    let (entered, release) = harness.server.hold_next_mint();
+    let mut first = pin!(client.refresh());
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut first => panic!("refresh completed before the server gate"),
+    }
+    let second = client.refresh();
+    release.notify_one();
+
+    let outcomes = join_all(vec![
+        Box::pin(first) as std::pin::Pin<Box<dyn Future<Output = _>>>,
+        Box::pin(second),
+    ])
+    .await;
+    let third = client.refresh().await.expect("third refresh");
+
+    let outcomes: Vec<_> = outcomes
+        .into_iter()
+        .map(|outcome| outcome.expect("refresh"))
+        .collect();
+    assert_eq!(outcomes, [Refresh::Minted, Refresh::Current]);
+    assert_eq!(third, Refresh::Current);
+    assert_eq!(harness.server.token_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn refresh_leaves_a_fresh_token_alone() {
+    let harness = logged_in_harness().await;
+    let requests_before = harness.server.requests().len();
+
+    let outcome = harness.client().refresh().await.expect("refresh");
+
+    assert_eq!(outcome, Refresh::Current);
+    assert_eq!(harness.server.requests().len(), requests_before);
+}
+
+/// A workload login whose proof the test can take away, and a clock nine minutes on.
+async fn nine_minutes_in() -> (Harness, std::path::PathBuf) {
+    let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
+    harness.server.set_token_ttl(Duration::from_mins(10));
+    harness.server.accept_proof("google", "workload-proof");
+    let source = harness.home.dir().with_file_name("proof");
+    std::fs::write(&source, "workload-proof").expect("write the proof");
+    login_workload(&harness, &source).await;
+    harness.clock.advance(Duration::from_mins(9));
+    (harness, source)
+}
+
+#[tokio::test]
+async fn failed_refresh_keeps_the_session_usable_and_records_the_failure() {
+    let (harness, source) = nine_minutes_in().await;
+    let client = harness.client();
+    let request = request_for(&harness, "/cache/blob");
+    let session = std::fs::read(harness.home.session_file()).expect("read session");
+    let token = std::fs::read(harness.home.token_file()).expect("read token");
+    std::fs::remove_file(&source).expect("the proof source disappears");
+
+    let failure = client
+        .refresh()
+        .await
+        .expect_err("the proof cannot be read");
+
+    assert_eq!(
+        std::fs::read(harness.home.session_file()).expect("read session"),
+        session
+    );
+    assert_eq!(
+        std::fs::read(harness.home.token_file()).expect("read token"),
+        token
+    );
+    let recorded = harness
+        .home
+        .refresh_failure()
+        .expect("read the record")
+        .expect("the failure is recorded");
+    assert_eq!(recorded.at, harness.clock.wall());
+    assert_eq!(
+        report_of(&ClientError::TokenRefreshFailed(recorded.failure)),
+        report_of(&failure),
+        "the record reports the failure as the refresh did"
+    );
+    let starts = Starts::default();
+    let reply = client
+        .get(&request, &starts)
+        .await
+        .expect("the old token still works");
+    assert_eq!(
+        parsed(&reply)["headers"]["authorization"][0],
+        "Bearer gang-token-1"
+    );
+    assert_eq!(starts.count(), 1);
+
+    std::fs::write(&source, "workload-proof").expect("the proof source returns");
+    assert_eq!(client.refresh().await.expect("refresh"), Refresh::Minted);
+    assert_eq!(
+        harness.home.refresh_failure().expect("read the record"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_failure_of_an_earlier_login_is_not_reported_for_the_new_one() {
+    let (harness, source) = nine_minutes_in().await;
+    std::fs::remove_file(&source).expect("the proof source disappears");
+    harness
+        .client()
+        .refresh()
+        .await
+        .expect_err("the proof cannot be read");
+    assert!(
+        harness
+            .home
+            .refresh_failure()
+            .expect("read the record")
+            .is_some()
+    );
+
+    std::fs::write(&source, "workload-proof").expect("the proof source returns");
+    login_workload(&harness, &source).await;
+
+    assert_eq!(
+        harness.home.refresh_failure().expect("read the record"),
+        None
+    );
+}
+
+/// A Bazel server that keeps each reply until its `expires`, and whose helper's replacements run
+/// to completion before it is asked again, never has the helper wait on the server.
+#[tokio::test]
+async fn long_lived_bazel_server_never_waits_on_the_server_for_a_token() {
+    let harness = logged_in_harness().await;
+    let client = harness.client();
+    let request = request_for(&harness, "/cache/blob");
+    let started = harness.clock.wall();
+    let mut asked = 0;
+
+    while harness.clock.wall() < started + Duration::from_hours(1) {
+        let requests_before = harness.server.requests().len();
+        let starts = Starts::default();
+        let reply = client
+            .get(&request, &starts)
+            .await
+            .expect("credential reply");
+        assert_eq!(
+            harness.server.requests().len(),
+            requests_before,
+            "the helper must answer from the stored token"
+        );
+        asked += 1;
+        if starts.count() > 0 {
+            assert_eq!(
+                client.refresh().await.expect("background refresh"),
+                Refresh::Minted
+            );
+        }
+        let next = expires(&reply);
+        assert!(
+            next > harness.clock.wall(),
+            "the reply must be worth keeping"
+        );
         harness
             .clock
-            .advance(Duration::from_secs(if expired { 600 } else { 570 }));
-        let (entered, release) = harness.server.hold_next_mint();
-        let mut mint = pin!(client.get(&request));
-        tokio::select! {
-            () = entered.notified() => {},
-            _ = &mut mint => panic!("refresh completed before the server gate"),
-        }
-        let follower_count = 8;
-        let mut followers: Vec<_> = (0..follower_count)
-            .map(|_| Box::pin(client.get(&request)))
-            .collect();
-        let mut waiting = 0;
-        for follower in &mut followers {
-            match poll_fn(|cx| Poll::Ready(follower.as_mut().poll(cx))).await {
-                Poll::Pending => waiting += 1,
-                Poll::Ready(Ok(reply)) if reply == cached => {}
-                Poll::Ready(_) => panic!("a follower did not return the cached credential"),
-            }
-        }
-        assert_eq!(
-            waiting,
-            if expired { follower_count } else { 0 },
-            "only callers with an expired bearer may wait for the mint"
-        );
-        release.notify_one();
-        let refreshed = mint.await.expect("refresh succeeds");
-        assert!(
-            parsed(&refreshed)["headers"] != parsed(&cached)["headers"],
-            "the refresh must replace the bearer"
-        );
-        if expired {
-            poll_fn(|cx| {
-                followers.retain_mut(|follower| match follower.as_mut().poll(cx) {
-                    Poll::Pending => true,
-                    Poll::Ready(Ok(reply)) if reply == refreshed => false,
-                    Poll::Ready(_) => panic!("expired callers must share the minted bearer"),
-                });
-                if followers.is_empty() {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-        }
-        assert_eq!(harness.server.token_requests().len(), 2);
+            .advance(next.saturating_duration_since(harness.clock.wall()));
     }
+
+    assert!(asked > 10, "the loop covered several token lifetimes");
+    assert!(harness.server.token_requests().len() > 5);
 }
 
 #[tokio::test]
@@ -191,11 +532,17 @@ async fn get_never_uses_a_bearer_from_another_login_on_the_same_host() {
     let old_token = std::fs::read(harness.home.token_file()).expect("read old bearer record");
     let request = request_for(&harness, "/cache/blob");
     let client = harness.client();
-    let old_reply = client.get(&request).await.expect("first login credential");
+    let old_reply = client
+        .get(&request, &Starts::default())
+        .await
+        .expect("first login credential");
     login_workload(&harness, &proof).await;
     std::fs::write(harness.home.token_file(), old_token).expect("simulate mixed generations");
 
-    let reply = client.get(&request).await.expect("new login credential");
+    let reply = client
+        .get(&request, &InProcessRefresh::through(&client))
+        .await
+        .expect("new login credential");
     assert!(
         parsed(&reply)["headers"] != parsed(&old_reply)["headers"],
         "must not serve another login's bearer"
@@ -210,7 +557,7 @@ async fn request_for_another_host_is_a_host_mismatch() {
 
     let error = harness
         .client()
-        .get(request)
+        .get(request, &Starts::default())
         .await
         .expect_err("the host differs from the session's server");
 
@@ -219,50 +566,12 @@ async fn request_for_another_host_is_a_host_mismatch() {
 }
 
 #[tokio::test]
-async fn get_checks_the_host_against_the_session_it_mints_for() {
-    let first = logged_in_harness().await;
-    let second = logged_in_harness().await;
-    first.clock.advance(Duration::from_mins(10));
-    let request = request_for(&first, "/cache/blob");
-    let client = first.client();
-    let lock = FileLock::exclusive_blocking(&first.home.lock_file()).expect("lock is taken");
-    let mut get = pin!(client.get(&request));
-    let polled = poll_fn(|cx| Poll::Ready(get.as_mut().poll(cx))).await;
-    assert!(polled.is_pending(), "get must wait for the client lock");
-
-    let mut session: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(second.home.session_file()).expect("read second session"),
-    )
-    .expect("second session is JSON");
-    let server = second
-        .server
-        .url()
-        .as_str()
-        .replace("127.0.0.1", "localhost");
-    session["server"] = server.into();
-    std::fs::write(
-        first.home.session_file(),
-        serde_json::to_vec(&session).expect("encode second session"),
-    )
-    .expect("store second session");
-    std::fs::copy(second.home.token_file(), first.home.token_file())
-        .expect("store second bearer token");
-    drop(lock);
-
-    assert!(matches!(
-        get.await,
-        Err(ClientError::HostMismatch { requested, server })
-            if requested == "127.0.0.1" && server == "localhost"
-    ));
-}
-
-#[tokio::test]
 async fn malformed_request_json_is_a_credential_request_error() {
     let harness = logged_in_harness().await;
 
     let error = harness
         .client()
-        .get("uri=https://cache.example.com/")
+        .get("uri=https://cache.example.com/", &Starts::default())
         .await
         .expect_err("the request is not JSON");
 
@@ -276,7 +585,7 @@ async fn reply_without_a_session_is_not_logged_in() {
 
     let error = harness
         .client()
-        .get(&request)
+        .get(&request, &Starts::default())
         .await
         .expect_err("no session is stored");
 
@@ -336,7 +645,8 @@ async fn get_mints_after_marked_refusal_for_missing_or_expired_token() {
             clock.clone(),
         );
         let request = request_for(&harness, "/cache/blob");
-        let (result, ()) = tokio::join!(client.get(&request), async {
+        let starter = InProcessRefresh::through(&client);
+        let (result, ()) = tokio::join!(client.get(&request, &starter), async {
             clock.sleeping.notified().await;
             clock.clock.advance(Duration::from_millis(100));
         });

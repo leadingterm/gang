@@ -8,7 +8,7 @@ use std::time::Duration;
 use gang_client::{
     ClientError, ClientOptions, InteractiveLogin, LoggedIn, ProofSource, WorkloadLogin,
 };
-use gang_clock::Timestamp;
+use gang_clock::{Clock, Timestamp};
 use tempfile::TempDir;
 
 use super::support::*;
@@ -378,4 +378,89 @@ async fn renewed_token_rejected_again_fails_without_another_retry() {
     assert!(matches!(error, ClientError::Server { status: 401, .. }));
     assert_eq!(harness.providers.renew_calls(), 1);
     assert_eq!(harness.server.token_requests().len(), 3);
+}
+
+#[tokio::test]
+async fn token_counts_as_issued_when_its_request_was_sent() {
+    let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
+    harness.server.set_token_ttl(Duration::from_mins(10));
+    harness.server.accept_proof("google", "workload-proof");
+    let source = harness.home.dir().with_file_name("proof");
+    write_proof(&source, "workload-proof");
+    let _logged_in = login_workload(&harness, &source)
+        .await
+        .expect("workload login");
+    harness.clock.advance(Duration::from_mins(10));
+    let client = harness.client();
+    let requested_at = harness.clock.wall();
+    let (entered, release) = harness.server.hold_next_mint();
+    let mut renewal = std::pin::pin!(client.token());
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut renewal => panic!("renewal completed before the server gate"),
+    }
+
+    harness.clock.advance(Duration::from_secs(3));
+    release.notify_one();
+    renewal.await.expect("renewal");
+
+    let stored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(harness.home.token_file()).expect("read stored token"),
+    )
+    .expect("the stored token is JSON");
+    assert_eq!(stored["issued_at"], requested_at.as_unix_millis());
+    assert_eq!(
+        stored["expires_at"],
+        requested_at.as_unix_millis() + 600_000,
+        "the three seconds the server took are not part of the token's life"
+    );
+}
+
+/// An interactive login whose provider no longer accepts its refresh token, a day on.
+async fn rejected_renewal() -> Harness {
+    let harness = Harness::start_plain(ConsoleMode::Browser, google()).await;
+    harness
+        .server
+        .accept_proof("google", &minted_proof(1, START + Duration::from_hours(1)));
+    let _logged_in = login_interactive(&harness)
+        .await
+        .expect("interactive login");
+    harness.providers.revoke_refresh_tokens();
+    harness
+        .clock
+        .advance(Duration::from_hours(1) + Duration::from_secs(1));
+    harness
+}
+
+#[tokio::test]
+async fn get_reports_a_rejected_renewal_as_the_exchange_does() {
+    let exchange = rejected_renewal().await;
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("a revoked refresh token cannot renew");
+    let helper = rejected_renewal().await;
+    let client = helper.client();
+
+    let error = client
+        .get(
+            &credential_request(&helper),
+            &InProcessRefresh::through(&client),
+        )
+        .await
+        .expect_err("a revoked refresh token cannot renew");
+
+    assert!(
+        matches!(error, ClientError::TokenRefreshFailed(_)),
+        "{error:?}"
+    );
+    let report = report_of(&error);
+    assert_eq!(report, report_of(&expected));
+    assert_eq!(
+        report.0,
+        "the identity provider no longer accepts the stored login"
+    );
+    assert!(!report.1.is_empty(), "the provider's refusal is a cause");
+    assert_eq!(report.2.as_deref(), Some("run gang login again"));
 }

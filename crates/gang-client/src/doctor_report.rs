@@ -27,6 +27,8 @@ string_enum! {
         CredentialHelper = "credential_helper",
         /// The credential helper returns a token the server accepts.
         Credentials = "credentials",
+        /// The latest background renewal of the bearer token did not fail.
+        TokenRefresh = "token_refresh",
         /// This machine's clock agrees with the server's clock.
         Clock = "clock",
     }

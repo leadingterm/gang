@@ -20,6 +20,7 @@ use crate::conflicts::{CAS_MISMATCH, Conflict, ConflictReason, same_rc};
 use crate::doctor_report::Status;
 use crate::doctor_report::{Check, Finding};
 use crate::errors::{BazelError, REACH_FIX, TRUST_FIX};
+use crate::refresh::RefreshFailure;
 use crate::server_probe::{CredentialFault, ServerFault, same_server};
 
 /// The server as the doctor found it: the URL the user gave and the information it answered with.
@@ -644,6 +645,29 @@ pub(crate) fn credentials_unsupported() -> Finding {
         "unknown authentication scheme",
         "upgrade gang to the server's version",
     )
+}
+
+/// The `token_refresh` finding: whether the latest background renewal of the bearer token failed.
+/// `failure` is what the client directory holds, or the reason it could not be read.
+pub(crate) fn token_refresh(failure: Result<&Option<RefreshFailure>, &String>) -> Finding {
+    match failure {
+        Ok(None) => Finding::ok(Check::TokenRefresh, "no failed background token refresh"),
+        Ok(Some(failure)) => Finding::warn(
+            Check::TokenRefresh,
+            format!(
+                "the background token refresh failed at {}",
+                failure.at.to_rfc3339_seconds()
+            ),
+            "run gang login again if gang get keeps failing",
+        )
+        .with_cause(error_chain(&failure.failure).to_string()),
+        Err(reason) => Finding::warn(
+            Check::TokenRefresh,
+            "cannot read the token refresh record",
+            "delete refresh-failure.json in the client directory",
+        )
+        .with_cause(reason.as_str()),
+    }
 }
 
 /// The `clock` finding: this machine's clock against the server's `Date` header.
@@ -2317,6 +2341,54 @@ mod tests {
             Some("check connectivity to the server"),
         );
         assert_cause(&finding, "connection refused");
+    }
+
+    #[test]
+    fn token_refresh_without_a_record_passes() {
+        assert_finding(
+            &token_refresh(Ok(&None)),
+            Check::TokenRefresh,
+            Status::Ok,
+            "no failed background token refresh",
+            None,
+        );
+    }
+
+    #[test]
+    fn failed_token_refresh_warns_with_its_reason() {
+        let failure = Some(RefreshFailure {
+            generation: crate::session::LoginGeneration::generate().expect("entropy"),
+            at: at(1_700_000_000_000),
+            failure: crate::refresh::RecordedFailure::new(
+                "the server answered 503",
+                "run gang login again",
+            ),
+        });
+
+        let finding = token_refresh(Ok(&failure));
+
+        assert_finding(
+            &finding,
+            Check::TokenRefresh,
+            Status::Warn,
+            "the background token refresh failed at 2023-11-14T22:13:20Z",
+            Some("run gang login again if gang get keeps failing"),
+        );
+        assert_cause(&finding, "the server answered 503");
+    }
+
+    #[test]
+    fn unreadable_token_refresh_record_warns() {
+        let finding = token_refresh(Err(&"not valid JSON".to_owned()));
+
+        assert_finding(
+            &finding,
+            Check::TokenRefresh,
+            Status::Warn,
+            "cannot read the token refresh record",
+            Some("delete refresh-failure.json in the client directory"),
+        );
+        assert_cause(&finding, "not valid JSON");
     }
 
     #[test]

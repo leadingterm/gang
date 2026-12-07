@@ -167,6 +167,7 @@ fn execute(command: Command, entrypoint: &Path, out: &Output) -> Result<ExitCode
         Command::Exec(args) => exec_command::run(entrypoint, &args.command),
         Command::Login(args) => client_command::login(args, out),
         Command::Get => bazel_command::get(out),
+        Command::Refresh => client_command::refresh(out),
         Command::Bazelrc(args) => bazel_command::bazelrc(&args, out),
         Command::Revoke(args) => client_command::revoke(args, out),
         Command::Restore(args) => client_command::restore(&args, out),
