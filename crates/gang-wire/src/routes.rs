@@ -104,6 +104,11 @@ pub struct Route {
     pub cookie: bool,
     /// Whether requests spend the caller's and the shared rate-limit buckets.
     pub rate_limited: bool,
+    /// Whether a controller that does not hold leadership may serve the route: the work needs no
+    /// state that only the leader owns, and every durable write it makes is a compare-and-set
+    /// that two controllers can race. A controller that is yielding or passive still answers it,
+    /// where every other route is refused before its handler with the not-started marker.
+    pub leader_independent: bool,
 }
 
 impl Route {
@@ -220,7 +225,8 @@ macro_rules! routes {
         request: $request:expr,
         response: $response:expr,
         cookie: $cookie:expr,
-        rate_limited: $rate_limited:expr $(,)?
+        rate_limited: $rate_limited:expr,
+        leader_independent: $leader_independent:expr $(,)?
     }; )*) => {
         /// Identifies one route of the table.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -239,6 +245,7 @@ macro_rules! routes {
                 response: $response,
                 cookie: $cookie,
                 rate_limited: $rate_limited,
+                leader_independent: $leader_independent,
             } $(, $collection)?);
         )*
 
@@ -258,10 +265,13 @@ routes! {
         response: "Server",
         cookie: false,
         rate_limited: true,
+        leader_independent: false,
     };
 
     /// `POST /v1/session:authenticate`: exchanges an identity-provider proof for a bearer
-    /// credential. Open, mounted only if the client plugin offers tokens.
+    /// credential. Open, mounted only if the client plugin offers tokens. Leader independent:
+    /// it reads the principal registry consistently, signs with the deployment's one key and
+    /// writes only compare-and-set records, so any controller of the deployment may issue it.
     AUTHENTICATE_SESSION = AuthenticateSession {
         method: Method::Post,
         template: "/v1/session:authenticate",
@@ -270,6 +280,7 @@ routes! {
         response: "AuthenticateResponse",
         cookie: false,
         rate_limited: true,
+        leader_independent: true,
     };
 
     /// Starts a device login. Open, mounted only with device login.
@@ -281,6 +292,7 @@ routes! {
         response: "DeviceAuthorization",
         cookie: false,
         rate_limited: true,
+        leader_independent: false,
     };
 
     /// Retrieves a device authorization.
@@ -293,6 +305,7 @@ routes! {
         response: "DeviceAuthorization",
         cookie: false,
         rate_limited: true,
+        leader_independent: false,
     };
 
     /// Redeems an approved device authorization.
@@ -305,6 +318,7 @@ routes! {
         response: "AuthenticateResponse",
         cookie: false,
         rate_limited: true,
+        leader_independent: false,
     };
 
     /// `POST /v1/certificates`: issues a worker certificate for a signing request. Open,
@@ -317,6 +331,7 @@ routes! {
         response: "Certificate",
         cookie: false,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `POST /v1/certificates/{certificate}:revoke`: revokes one certificate. Requires
@@ -330,6 +345,7 @@ routes! {
         response: "Certificate",
         cookie: false,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/principals`: lists principals. Requires `principals.read`; may be identified
@@ -342,6 +358,7 @@ routes! {
         response: "ListPrincipalsResponse",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `POST /v1/principals/{principal}:revoke`: revokes a principal and its certificates. Requires
@@ -355,6 +372,7 @@ routes! {
         response: "RevokePrincipalResponse",
         cookie: false,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `POST /v1/principals/{principal}:restore`: puts a revoked principal back into service.
@@ -368,6 +386,7 @@ routes! {
         response: "Principal",
         cookie: false,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/roles`: lists roles. Requires `principals.read`; may be identified by the session
@@ -380,6 +399,7 @@ routes! {
         response: "ListRolesResponse",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/events`: lists scaling events, newest first. Requires `events.read`; may be
@@ -392,6 +412,7 @@ routes! {
         response: "ListEventsResponse",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/builds`: lists builds. Requires `builds.read`; may use the session cookie.
@@ -403,6 +424,7 @@ routes! {
         response: "ListBuildsResponse",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/builds/{build}`: retrieves a build. Requires `builds.read`; may use the session cookie.
@@ -415,6 +437,7 @@ routes! {
         response: "Build",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/operations/{operation}/attribution`: retrieves the attribution singleton.
@@ -427,6 +450,7 @@ routes! {
         response: "OperationAttribution",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/state`: the current state. Requires `state.read`; may be identified by the session
@@ -439,6 +463,7 @@ routes! {
         response: "State",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/state:watch`: a server-sent stream of state frames. Requires `state.read`; may be
@@ -451,6 +476,7 @@ routes! {
         response: "Frame",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 
     /// `GET /v1/session`: the caller's session. Open, anonymous callers allowed; may be
@@ -463,6 +489,7 @@ routes! {
         response: "Session",
         cookie: true,
         rate_limited: false,
+        leader_independent: false,
     };
 }
 
@@ -475,6 +502,14 @@ pub fn lookup(method: Method, path: &str) -> Option<(&'static Route, Option<&str
     ROUTES
         .iter()
         .find_map(|route| route.matches(method, path).map(|raw| (route, raw)))
+}
+
+/// Whether a request matches a route that a controller without leadership may serve.
+#[must_use]
+pub fn is_leader_independent(method: Method, path: &str) -> bool {
+    ROUTES
+        .iter()
+        .any(|route| route.leader_independent && route.matches(method, path).is_some())
 }
 
 /// Whether a request matches a `GET` route that accepts the session cookie.
@@ -530,6 +565,45 @@ mod tests {
             assert_eq!(route.permission, None);
             assert!(!route.cookie);
             assert!(route.rate_limited);
+        }
+    }
+
+    #[test]
+    fn only_token_issuance_is_leader_independent() {
+        let independent: Vec<_> = ROUTES
+            .iter()
+            .filter(|route| route.leader_independent)
+            .map(|route| route.id)
+            .collect();
+
+        assert_eq!(independent, [RouteId::AuthenticateSession]);
+    }
+
+    #[test]
+    fn leader_independence_is_decided_by_method_and_exact_path() {
+        assert!(is_leader_independent(
+            Method::Post,
+            "/v1/session:authenticate"
+        ));
+        for (method, path) in [
+            (Method::Get, "/v1/session:authenticate"),
+            (Method::Post, "/v1/session:authenticate/"),
+            (Method::Post, "/v1/session"),
+            (Method::Get, "/v1/session"),
+            (Method::Get, "/v1/server"),
+            (Method::Post, "/v1/certificates"),
+            (Method::Post, "/v1/deviceAuthorizations/BCDF-GHJK:redeem"),
+            (Method::Post, "/v1/principals/google%3Aalice:revoke"),
+        ] {
+            assert!(!is_leader_independent(method, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_leader_independent_route_is_open_and_rate_limited() {
+        for route in ROUTES.iter().filter(|route| route.leader_independent) {
+            assert_eq!(route.permission, None, "{}", route.template);
+            assert!(route.rate_limited, "{}", route.template);
         }
     }
 
