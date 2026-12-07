@@ -2,47 +2,112 @@
 # PR preflight and the queue run portable lint; the queue also runs a separate nix-vm job.
 # Rustfmt and Clippy for every x86 Rust target run in PR preflight and the full test shards.
 # Portable lint checks BUILD sync, infra, scripts, workflows and flake evaluation; no Darwin compilation.
-# With no arguments, run portable lint plus VM checks (x86_64 Linux/KVM). Stop at the first failure.
+# With no arguments, run portable lint plus VM checks (x86_64 Linux/KVM).
 # Usage: nix develop -c tools/lint.sh [--portable|--nix-vm]
 # VM checks require GANG_CONTROLLER_BINARY to point to a qualified ARM64 static gang binary.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-portable() {
-  export PYTHONDONTWRITEBYTECODE=1
-  "${BAZEL:-bazel}" run --config=local --remote_executor= --remote_cache= //:gazelle.check
-  tools/check-required-jobs_test.sh
-  tools/queue-cancel_test.sh
-  tools/check-action-shell.sh --check-config
-  tools/nix-vm_test.sh
-  tools/check-opentofu-tests.sh
-  tools/ci-pr_test.sh
+# The portable checks share no state, so their groups run side by side: the step takes as long as its
+# slowest group rather than the sum. Each group's output and duration print as one block, in a fixed order.
+portable_build() { "${BAZEL:-bazel}" run --config=local --remote_executor= --remote_cache= //:gazelle.check; }
+
+portable_flake() {
+  nix flake check --no-build --all-systems
+  nix eval --raw .#packages.aarch64-darwin.darwin-check.drvPath >/dev/null
+}
+
+portable_python() {
   python3 tools/changelog.py check
   python3 -m unittest discover -s tools -p '*_test.py'
+}
+
+portable_ci() {
+  tools/lint_test.sh
+  tools/check-required-jobs_test.sh
+  tools/queue-cancel_test.sh
+  tools/nix-vm_test.sh
+  tools/ci-pr_test.sh
   tools/ci-targets_test.sh
-  tools/ci-cache_test.sh
   tools/ci-seeds_test.sh
+}
+
+portable_cache() {
+  tools/ci-cache_test.sh
   tools/check-ci-cache_test.sh
   tools/ci-cache-policy_test.sh
   tools/ci-cache-fanin_test.sh
   bash tools/ci-cache-retention_test.sh
+}
+
+portable_release() {
   tools/release-notes_test.sh
   tools/release-ci_test.sh
   tools/verify-deployment_test.sh
   tools/publish-controller-image_test.sh
   tools/verify-remote-build_test.sh
+}
+
+portable_static() (
+  tools/check-action-shell.sh --check-config
+  tools/check-opentofu-tests.sh
   alejandra --check .
   shellcheck infra/scripts/*.sh tools/*.sh
   # actionlint requires a .git entry beside its configuration, workflows, and local actions.
-  (
-    scratch=$(mktemp -d)
-    trap 'rm -rf "$scratch"' EXIT
-    cp -R .github .shellcheckrc "$scratch/"
-    mkdir "$scratch/.git"
-    cd "$scratch"
-    actionlint
-  )
-  nix flake check --no-build --all-systems
-  nix eval --raw .#packages.aarch64-darwin.darwin-check.drvPath >/dev/null
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  cp -R .github .shellcheckrc "$scratch/"
+  mkdir "$scratch/.git"
+  cd "$scratch"
+  actionlint
+)
+
+# run_concurrently FUNCTION...: runs each function in its own subshell at once, then prints each one's
+# output and duration in argument order. A function stops at its first failing command; every
+# function runs to the end, and the exit status is nonzero when any of them failed. Call it as a plain
+# command: bash ignores `set -e` under `if`, `||` and `&&`, which would let a group run past a failure.
+run_concurrently() (
+  if (( $# == 0 )); then
+    echo 'no lint groups to run' >&2
+    exit 1
+  fi
+  logs=$(mktemp -d)
+  trap 'rm -rf "$logs"' EXIT
+  pids=()
+  for group in "$@"; do
+    (
+      SECONDS=0
+      set +e
+      (set -e; "$group")
+      status=$?
+      echo "lint group ${group#portable_}: ${SECONDS} s, exit $status"
+      exit "$status"
+    ) >"$logs/$group" 2>&1 &
+    pids+=($!)
+  done
+  failed=0
+  index=0
+  for group in "$@"; do
+    wait "${pids[index]}" || failed=1
+    ((index += 1))
+    cat "$logs/$group"
+  done
+  exit "$failed"
+)
+
+# Prints the name of every `portable_*` function, one per line: each is one group, so adding one adds
+# its checks to the run. `declare -F` is a builtin of every bash; `compgen` is missing from the devShell's.
+lint_groups() {
+  local name
+  while read -r _ _ name; do
+    if [[ $name == portable_* ]]; then echo "$name"; fi
+  done < <(declare -F)
+}
+
+portable() {
+  export PYTHONDONTWRITEBYTECODE=1
+  local groups
+  mapfile -t groups < <(lint_groups)
+  run_concurrently "${groups[@]}"
 }
 
 nix_vm() (
@@ -114,16 +179,22 @@ nix_vm() (
   nix build "${link_args[@]}" --print-build-logs --no-write-lock-file --override-input gang-binaries "path:$staged" "${checks[@]}"
 )
 
-if (( $# == 0 )); then
-  portable
-  nix_vm
-elif (( $# == 1 )); then
-  case "$1" in
-    --portable) portable ;;
-    --nix-vm) nix_vm ;;
-    *) echo "Usage: $0 [--portable|--nix-vm]" >&2; exit 2 ;;
-  esac
-else
-  echo "Usage: $0 [--portable|--nix-vm]" >&2
-  exit 2
+main() {
+  if (( $# == 0 )); then
+    portable
+    nix_vm
+  elif (( $# == 1 )); then
+    case "$1" in
+      --portable) portable ;;
+      --nix-vm) nix_vm ;;
+      *) echo "Usage: $0 [--portable|--nix-vm]" >&2; exit 2 ;;
+    esac
+  else
+    echo "Usage: $0 [--portable|--nix-vm]" >&2
+    exit 2
+  fi
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
 fi
