@@ -24,7 +24,7 @@ use crate::api::ServerApi;
 use crate::bazelrc;
 use crate::browser::LocalBrowser;
 use crate::console::Console;
-use crate::credential_helper::{CredentialRequest, HelperReply, credential_reply};
+use crate::credential_helper::{CredentialRequest, credential_reply};
 use crate::errors::ClientError;
 use crate::home::ClientHome;
 use crate::lock::ClientLock;
@@ -32,7 +32,7 @@ use crate::loopback::LoopbackListener;
 use crate::options::ClientOptions;
 use crate::proof_source::ProofSource;
 use crate::providers::LoginProviders;
-use crate::refresh::{Freshness, Refresh, RefreshFailure, Zone};
+use crate::refresh::{Freshness, Refresh, RefreshFailure, RefreshStarter, Zone};
 use crate::session::{LoginGeneration, Session, SessionKind};
 use crate::stored::{StoredToken, jwt_expiry};
 
@@ -252,7 +252,6 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         };
         let _lock = self.home.lock().await?;
         session.replace(&self.home, &stored, proof.as_ref(), refresh.as_ref())?;
-        self.home.remove(&self.home.refresh_failure_file())?;
         Ok(LoggedIn {
             provider: name,
             expires_at: stored.expires_at,
@@ -402,7 +401,6 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
 
         let _lock = self.home.lock().await?;
         session.replace(&self.home, &stored, None, None)?;
-        self.home.remove(&self.home.refresh_failure_file())?;
         Ok(LoggedIn {
             provider: provider.clone(),
             expires_at: stored.expires_at,
@@ -424,9 +422,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// [`ClientError::Server`], and [`ClientError::Body`] when the server refuses or cannot be
     /// reached; and the storage errors of [`ClientError::Io`] and [`ClientError::Session`].
     pub async fn token(&self) -> Result<BearerToken, ClientError> {
-        self.session_token(|_| Ok(()), Zone::Fresh)
-            .await
-            .map(|lease| lease.token)
+        self.session_token().await.map(|lease| lease.token)
     }
 
     /// Returns the stored session's provider, if a login exists.
@@ -512,17 +508,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             .map(|stored| (session, stored)))
     }
 
-    /// The stored session's bearer token, from the cache when it is at worst in the `accept`
-    /// zone and otherwise freshly minted under the client lock.
+    /// The stored session's bearer token: the cached one while it is fresh, otherwise a freshly
+    /// minted one under the client lock.
     ///
-    /// A caller that accepts only a fresh token and finds the lock taken uses a cached token that
-    /// has not expired, since the holder is replacing it. A caller that accepts a stale token
-    /// never does: inside the expiry margin it waits for the replacement.
-    async fn session_token(
-        &self,
-        check: impl FnOnce(&Session) -> Result<(), ClientError>,
-        accept: Zone,
-    ) -> Result<Lease, ClientError> {
+    /// A caller that finds the lock taken uses a cached token that has not expired, since the
+    /// holder is replacing it.
+    async fn session_token(&self) -> Result<Lease, ClientError> {
         let mut refresh_lock = None;
         let cached = match self.cached_session_token() {
             Ok(cached) => cached,
@@ -532,14 +523,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         if let Some((session, stored)) = cached {
             let now = self.clock.wall();
             let lease = Lease::new(session, &stored, now, &self.options);
-            if lease.freshness.zone <= accept {
-                check(&lease.session)?;
+            if lease.freshness.zone == Zone::Fresh {
                 return Ok(lease);
             }
-            if accept == Zone::Fresh && stored.expires_at > now {
+            if stored.expires_at > now {
                 refresh_lock = self.home.try_lock()?;
                 if refresh_lock.is_none() && stored.expires_at > self.clock.wall() {
-                    check(&lease.session)?;
                     return Ok(lease);
                 }
             }
@@ -548,20 +537,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             Some(lock) => lock,
             None => self.home.lock().await?,
         };
-        Ok(self.token_under_lock(&lock, check, accept).await?.0)
+        Ok(self.token_under_lock(&lock).await?.0)
     }
 
     /// The stored session's token as the holder of the client lock sees it: the stored one when
-    /// it is at worst in the `accept` zone, otherwise a freshly minted one. Also says whether a
-    /// token was minted.
-    async fn token_under_lock(
-        &self,
-        _lock: &ClientLock,
-        check: impl FnOnce(&Session) -> Result<(), ClientError>,
-        accept: Zone,
-    ) -> Result<(Lease, bool), ClientError> {
+    /// it is fresh, otherwise a freshly minted one. Also says whether a token was minted.
+    async fn token_under_lock(&self, _lock: &ClientLock) -> Result<(Lease, bool), ClientError> {
         let mut session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
-        check(&session)?;
         let mut stored = self
             .stored_token()?
             .filter(|stored| stored.generation == session.generation);
@@ -575,7 +557,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         }
         if let Some(stored) = stored {
             let lease = Lease::new(session, &stored, self.clock.wall(), &self.options);
-            if lease.freshness.zone <= accept {
+            if lease.freshness.zone == Zone::Fresh {
                 return Ok((lease, false));
             }
             session = lease.session;
@@ -591,62 +573,44 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         Ok((lease, true))
     }
 
-    /// Replaces the stored bearer token when it is outside its fresh zone, unless another process
-    /// is already doing so. This is the work `gang get` leaves to a detached process when it
-    /// answers with a stale token; it never waits for the lock.
+    /// Replaces the stored bearer token when it is outside its fresh zone. This is the one place
+    /// the helper's token exchange runs: `gang get` starts it detached ([`RefreshStarter`]) and
+    /// never cancels it, so a deadline cannot lose a rotated refresh token. It waits for the
+    /// client lock, and finds the token replaced when another refresh held it: one exchange
+    /// per replacement, however many refreshes start.
     ///
-    /// A failure is also kept in the client directory (see [`Client::refresh_failure`]) until a
-    /// token is minted again. The stored session is untouched by a failed refresh, except that a
-    /// login the server refuses outright is forgotten, as when any other caller finds it out.
+    /// A failure is kept in the client directory, stamped with the login it belongs to, until a
+    /// token is minted again ([`ClientHome::refresh_failure`], `gang doctor`). The stored session
+    /// and token are untouched by a failed refresh, except that a login the server refuses
+    /// outright is forgotten, as when any other caller finds it out.
     ///
     /// # Errors
     ///
     /// The errors of [`Client::token`].
     pub async fn refresh(&self) -> Result<Refresh, ClientError> {
-        let outcome = self.refresh_stored().await;
-        if let Err(error) = &outcome {
-            // Best effort: when the client directory cannot be written, the minting that just
-            // failed is already failing for the same reason, and the error returned is the
-            // better report.
-            let _ = self.record_refresh_failure(error);
+        let lock = self.home.lock().await?;
+        match self.token_under_lock(&lock).await {
+            Ok((_, minted)) => Ok(if minted {
+                Refresh::Minted
+            } else {
+                Refresh::Current
+            }),
+            Err(error) => {
+                // Best effort, under the lock so that no later mint or login is overwritten: a
+                // directory that cannot be written for this record is the same one the failed
+                // refresh could not use, and the error returned is the better report.
+                let _ = self.record_refresh_failure(&error);
+                Err(error)
+            }
         }
-        outcome
     }
 
-    async fn refresh_stored(&self) -> Result<Refresh, ClientError> {
-        let Some(lock) = self.home.try_lock()? else {
-            return Ok(Refresh::InFlight);
-        };
-        let (_, minted) = self
-            .token_under_lock(&lock, |_| Ok(()), Zone::Fresh)
-            .await?;
-        Ok(if minted {
-            Refresh::Minted
-        } else {
-            Refresh::Current
-        })
-    }
-
-    /// The failure of the latest background refresh, if no token was minted since.
-    ///
-    /// # Errors
-    ///
-    /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
-    pub fn refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
-        let path = self.home.refresh_failure_file();
-        self.home
-            .read(&path)?
-            .map(|bytes| {
-                serde_json::from_slice(&bytes).map_err(|source| ClientError::Session {
-                    path: path.clone(),
-                    source,
-                })
-            })
-            .transpose()
-    }
-
+    /// Keeps `error` as the failure of the login that is stored now. The caller holds the lock.
     fn record_refresh_failure(&self, error: &ClientError) -> Result<(), ClientError> {
-        let path = self.home.refresh_failure_file();
+        let Some(generation) = Session::load(&self.home)?.and_then(|session| session.generation)
+        else {
+            return Ok(());
+        };
         let mut message = error.to_string();
         let mut source = std::error::Error::source(error);
         while let Some(cause) = source {
@@ -654,52 +618,90 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             message.push_str(&cause.to_string());
             source = cause.source();
         }
-        let record = RefreshFailure {
+        self.home.write_refresh_failure(&RefreshFailure {
+            generation,
             at: self.clock.wall(),
             error: message,
-        };
-        let bytes =
-            serde_json::to_vec(&record).map_err(|source| ClientError::Session { path, source })?;
-        self.home
-            .write_private(&self.home.refresh_failure_file(), &bytes)
+        })
     }
 
     /// Answers one Bazel credential helper request: the JSON request on standard input, the
     /// JSON reply on standard output.
     ///
     /// A stored token that has more than the expiry margin left is answered at once, with no
-    /// network and without waiting for the client lock; the answer says when a replacement is
-    /// due ([`HelperReply::refresh_due`]) and the reply's `expires` is when Bazel must ask again.
-    /// Only a token inside the expiry margin is replaced first, within
-    /// [`ClientOptions::token_refresh_deadline`].
+    /// network and without the client lock; a stale one also has `starter` begin its
+    /// replacement. The reply's `expires` is when Bazel must ask again.
+    ///
+    /// A token inside the expiry margin, or none, has `starter` begin the replacement first,
+    /// then waits, within [`ClientOptions::token_refresh_deadline`], for the stored token to be
+    /// replaced (or for the replacement to fail). The exchange runs only in the process
+    /// `starter` starts; the deadline stops this wait and never that exchange.
     ///
     /// # Errors
     ///
     /// [`ClientError::CredentialRequest`] when the request is not valid JSON of the expected
     /// shape; [`ClientError::NotLoggedIn`] when no session is stored; [`ClientError::HostMismatch`]
     /// when the request is for another host than the session's server;
-    /// [`ClientError::TokenRefreshTimedOut`] when the replacement takes longer than the deadline;
-    /// and the errors of [`Client::token`].
-    pub async fn get(&self, request_json: &str) -> Result<HelperReply, ClientError> {
+    /// [`ClientError::TokenRefreshFailed`] when the replacement fails;
+    /// [`ClientError::TokenRefreshTimedOut`] when it takes longer than the deadline; and the
+    /// storage errors of [`ClientError::Io`] and [`ClientError::Session`].
+    pub async fn get(
+        &self,
+        request_json: &str,
+        starter: &impl RefreshStarter,
+    ) -> Result<String, ClientError> {
         let request: CredentialRequest =
             serde_json::from_str(request_json).map_err(ClientError::CredentialRequest)?;
+        let lease = if let Some(lease) = self.usable_lease(&request)? {
+            lease
+        } else {
+            let session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
+            check_host(&request.uri, &session.server)?;
+            self.await_renewal(starter, &request).await?
+        };
+        if lease.freshness.zone == Zone::Stale {
+            // The renewal outlives this process: its end is not awaited.
+            drop(starter.start());
+        }
+        Ok(credential_reply(&lease.token, lease.freshness.reuse_until))
+    }
+
+    /// The stored token and session as a credential for `request`, when the token has more than
+    /// the expiry margin left.
+    fn usable_lease(&self, request: &CredentialRequest) -> Result<Option<Lease>, ClientError> {
+        let cached = match self.cached_session_token() {
+            Ok(cached) => cached,
+            Err(ClientError::Session { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let Some((session, stored)) = cached else {
+            return Ok(None);
+        };
+        check_host(&request.uri, &session.server)?;
+        let lease = Lease::new(session, &stored, self.clock.wall(), &self.options);
+        Ok((lease.freshness.zone != Zone::Expiring).then_some(lease))
+    }
+
+    /// Has `starter` begin the replacement of the stored token and waits, within the deadline,
+    /// for it to end. Waiting on the client lock instead would race the replacement for it: a
+    /// waiter that wins takes the lock the replacement needs.
+    async fn await_renewal(
+        &self,
+        starter: &impl RefreshStarter,
+        request: &CredentialRequest,
+    ) -> Result<Lease, ClientError> {
         let deadline = self.options.token_refresh_deadline.get();
-        let lease = Clock::timeout(
-            &self.clock,
-            deadline,
-            self.session_token(
-                |session| check_host(&request.uri, &session.server),
-                Zone::Stale,
-            ),
-        )
-        .await
-        .map_err(|_| ClientError::TokenRefreshTimedOut {
-            seconds: deadline.as_secs(),
-        })??;
-        Ok(HelperReply {
-            reply: credential_reply(&lease.token, lease.freshness.reuse_until),
-            refresh_due: lease.freshness.zone == Zone::Stale,
-        })
+        Clock::timeout(&self.clock, deadline, starter.start())
+            .await
+            .map_err(|_| ClientError::TokenRefreshTimedOut { deadline })?;
+        if let Some(lease) = self.usable_lease(request)? {
+            return Ok(lease);
+        }
+        let reason = self.home.refresh_failure()?.map_or_else(
+            || "the refresh ended without storing a token".to_owned(),
+            |failure| failure.error,
+        );
+        Err(ClientError::TokenRefreshFailed { reason })
     }
 
     /// Renders the Bazel settings of a server, without touching the client's state.
@@ -778,7 +780,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// A server API and a fresh bearer token from the stored session. The bearer is presented
     /// per request, not stored in the API.
     async fn authorized(&self) -> Result<(ServerApi, BearerToken), ClientError> {
-        let lease = self.session_token(|_| Ok(()), Zone::Fresh).await?;
+        let lease = self.session_token().await?;
         let api = ServerApi::try_new(
             &lease.session.server,
             ServerTrust::from(lease.session.ca_pin.as_ref()),

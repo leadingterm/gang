@@ -14,17 +14,6 @@ pub struct CredentialRequest {
     pub uri: Url,
 }
 
-/// The helper's answer to one request.
-#[must_use]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelperReply {
-    /// The JSON Bazel reads from standard output.
-    pub reply: String,
-    /// Whether the token in `reply` is stale, so a replacement is due now. The process that
-    /// prints the reply starts it (see [`crate::Client::refresh`]).
-    pub refresh_due: bool,
-}
-
 /// The helper's reply for `token`: the authorization header and the time Bazel should ask again,
 /// `expires`. Bazel caches the reply until then (`CredentialCacheExpiry`), so `expires` is chosen
 /// by the caller: before the token's own expiry, while it can still be answered from quickly.

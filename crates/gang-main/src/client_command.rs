@@ -80,8 +80,8 @@ pub(crate) fn login(args: LoginArgs, out: &Output) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Replaces the stored bearer token unless it is fresh or another process is replacing it. A
-/// failure is kept in the client directory, where `gang doctor` can find it.
+/// Replaces the stored bearer token unless it is fresh, waiting for a replacement that is under
+/// way. A failure is kept in the client directory, where `gang doctor` reports it.
 pub(crate) fn refresh(out: &Output) -> Result<ExitCode> {
     let client = client(out)?;
     let _outcome = runtime::block_on(client.refresh())?;

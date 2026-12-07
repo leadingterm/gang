@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use gang_os::PathIo;
 use gang_os::fs::{self, Mode, PRIVATE_FILE, PUBLIC_FILE, PrivateDir};
 
+use crate::refresh::RefreshFailure;
+use crate::session::Session;
 use crate::{ClientError, ClientOptions};
 
 /// Environment variable that selects the client directory on a CI runner.
@@ -108,7 +110,15 @@ impl ClientHome {
         };
         let contents = String::from_utf8(contents)
             .map_err(|_| PathIo::new("read", &path, ErrorKind::InvalidData.into()))?;
-        toml::from_str(&contents).map_err(|source| ClientError::Options { path, source })
+        let options: ClientOptions =
+            toml::from_str(&contents).map_err(|source| ClientError::Options {
+                path: path.clone(),
+                source,
+            })?;
+        options
+            .validate()
+            .map_err(|reason| ClientError::OptionsInvalid { path, reason })?;
+        Ok(options)
     }
 
     /// The client options file.
@@ -144,6 +154,35 @@ impl ClientHome {
     #[must_use]
     pub fn refresh_failure_file(&self) -> PathBuf {
         self.dir.join(REFRESH_FAILURE_FILE)
+    }
+
+    /// The failure of the latest refresh of the stored login, if no token was minted since. A
+    /// record of an earlier login is ignored.
+    ///
+    /// # Errors
+    ///
+    /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
+    pub fn refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
+        let path = self.refresh_failure_file();
+        let Some(bytes) = self.read(&path)? else {
+            return Ok(None);
+        };
+        let failure: RefreshFailure = serde_json::from_slice(&bytes)
+            .map_err(|source| ClientError::Session { path, source })?;
+        let current = Session::load(self)?.and_then(|session| session.generation);
+        Ok((current == Some(failure.generation)).then_some(failure))
+    }
+
+    pub(crate) fn write_refresh_failure(
+        &self,
+        failure: &RefreshFailure,
+    ) -> Result<(), ClientError> {
+        let path = self.refresh_failure_file();
+        let bytes = serde_json::to_vec(failure).map_err(|source| ClientError::Session {
+            path: path.clone(),
+            source,
+        })?;
+        self.write_private(&path, &bytes)
     }
 
     /// The lock file that serializes the client operations which rewrite the identity files.
@@ -298,6 +337,28 @@ mod tests {
         let options = home.options().expect("options load");
 
         assert_eq!(options.browser_command.as_deref(), Some("browser"));
+    }
+
+    #[test]
+    fn options_that_cannot_work_together_are_refused_at_load() {
+        let tmp = TempDir::new().expect("temp dir");
+        let home = home_in(&tmp);
+        home.ensure_dir().expect("directory is created");
+        let path = home.dir().join("client.toml");
+        for text in [
+            "token_refresh_margin = '10s'\ntoken_expiry_margin = '11s'\n",
+            "token_refresh_deadline = '10s'\n",
+        ] {
+            std::fs::write(&path, text).expect("options are written");
+
+            assert!(
+                matches!(
+                    home.options(),
+                    Err(ClientError::OptionsInvalid { path: ref error_path, .. }) if *error_path == path
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

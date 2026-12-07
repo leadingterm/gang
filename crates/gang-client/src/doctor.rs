@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use gang_clock::Clock;
 use gang_tls::ServerTrust;
-use gang_types::Url;
+use gang_types::{Url, error_chain};
 use gang_wire::{Authentication, Server};
 use serde_json::Value;
 
@@ -16,9 +16,11 @@ use crate::doctor_checks::{
     Endpoint, Gang, action_environment, bazel_failed, bazel_reported, clock, credential_helper,
     credentials, credentials_not_needed, credentials_unsupported, helper_for, needs_bazel,
     needs_gang_executor, needs_helper, needs_server, remote_endpoint, remote_headers,
-    server_failed, server_reached, tls_certificate, tls_trusted,
+    server_failed, server_reached, tls_certificate, tls_trusted, token_refresh,
 };
 use crate::doctor_report::{Check, Finding, Report, Status};
+use crate::errors::ClientError;
+use crate::refresh::RefreshFailure;
 use crate::server_probe::ServerProbe;
 
 /// A step of a [`Doctor::diagnose_with`] run.
@@ -51,6 +53,7 @@ pub struct Doctor<'a, B, S, K> {
     trust: ServerTrust<'a>,
     options: &'a ClientOptions,
     owned_rc: PathBuf,
+    refresh_failure: Result<Option<RefreshFailure>, String>,
 }
 
 impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
@@ -73,7 +76,19 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
             trust,
             options,
             owned_rc,
+            refresh_failure: Ok(None),
         }
+    }
+
+    /// Reports the background token refresh as the client directory holds it: the failure of
+    /// the latest one, or the reason the record could not be read.
+    #[must_use]
+    pub fn with_refresh_failure(
+        mut self,
+        failure: Result<Option<RefreshFailure>, ClientError>,
+    ) -> Self {
+        self.refresh_failure = failure.map_err(|error| error_chain(&error).to_string());
+        self
     }
 
     /// Runs every check and returns the report. A check whose input failed is reported as
@@ -96,7 +111,8 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
             .credential_row(info.as_ref(), options.as_ref(), observe)
             .await;
         // The clock reading is taken with the server's answer, but its row closes the report.
-        for finding in [credentials, clock] {
+        let refresh = token_refresh(self.refresh_failure.as_ref());
+        for finding in [credentials, refresh, clock] {
             push(&mut findings, observe, finding);
         }
         Report::new(findings)
@@ -391,6 +407,40 @@ mod tests {
             .await
     }
 
+    #[tokio::test]
+    async fn a_failed_background_refresh_is_a_warning_that_keeps_the_setup_healthy() {
+        let clock = TestClock::new(now());
+        let bazel = FakeBazel {
+            options: Some(healthy_options()),
+        };
+        let probe = healthy_server(Some(now()));
+        let options = ClientOptions::default();
+        let server = server();
+        let failure = RefreshFailure {
+            generation: crate::session::LoginGeneration::generate().expect("entropy"),
+            at: now(),
+            error: "the proof cannot be read".to_owned(),
+        };
+
+        let report = Doctor::new(
+            &bazel,
+            &probe,
+            &clock,
+            &server,
+            ServerTrust::System,
+            &options,
+            PathBuf::new(),
+        )
+        .with_refresh_failure(Ok(Some(failure)))
+        .diagnose()
+        .await;
+
+        let row = finding(&report, Check::TokenRefresh);
+        assert_eq!(row.status, Status::Warn);
+        assert_eq!(row.cause.as_deref(), Some("the proof cannot be read"));
+        assert!(report.is_healthy(), "a warning does not break the setup");
+    }
+
     fn finding(report: &Report, check: Check) -> &Finding {
         report
             .findings()
@@ -470,6 +520,7 @@ mod tests {
                 (Check::TlsCertificate, Status::Ok),
                 (Check::CredentialHelper, Status::Ok),
                 (Check::Credentials, Status::Ok),
+                (Check::TokenRefresh, Status::Ok),
                 (Check::Clock, Status::Ok),
             ]
         );
@@ -616,6 +667,7 @@ mod tests {
                 (Check::TlsCertificate, Status::Skip),
                 (Check::CredentialHelper, Status::Skip),
                 (Check::Credentials, Status::Skip),
+                (Check::TokenRefresh, Status::Ok),
                 (Check::Clock, Status::Skip),
             ]
         );
@@ -644,6 +696,7 @@ mod tests {
                 (Check::TlsCertificate, Status::Skip),
                 (Check::CredentialHelper, Status::Skip),
                 (Check::Credentials, Status::Skip),
+                (Check::TokenRefresh, Status::Ok),
                 (Check::Clock, Status::Ok),
             ]
         );
@@ -741,6 +794,7 @@ mod tests {
                 Seen::Finished(Check::CredentialHelper, Status::Ok),
                 Seen::Started(Check::Credentials),
                 Seen::Finished(Check::Credentials, Status::Ok),
+                Seen::Finished(Check::TokenRefresh, Status::Ok),
                 Seen::Finished(Check::Clock, Status::Ok),
             ]
         );
@@ -776,6 +830,7 @@ mod tests {
                 Seen::Finished(Check::TlsCertificate, Status::Skip),
                 Seen::Finished(Check::CredentialHelper, Status::Skip),
                 Seen::Finished(Check::Credentials, Status::Skip),
+                Seen::Finished(Check::TokenRefresh, Status::Ok),
                 Seen::Finished(Check::Clock, Status::Skip),
             ]
         );
@@ -805,6 +860,7 @@ mod tests {
                 Seen::Finished(Check::TlsCertificate, Status::Skip),
                 Seen::Finished(Check::CredentialHelper, Status::Skip),
                 Seen::Finished(Check::Credentials, Status::Skip),
+                Seen::Finished(Check::TokenRefresh, Status::Ok),
                 Seen::Finished(Check::Clock, Status::Ok),
             ]
         );

@@ -5,13 +5,25 @@
 //! the refresh margin (`token_refresh_margin`) and the smaller expiry margin
 //! (`token_expiry_margin`). This is the shape of `google-auth-library-java`'s `OAuth2Credentials`:
 //! a *stale* token is served while a single-flight refresh replaces it, and only an *expiring*
-//! one makes the caller wait.
+//! one makes the caller wait, and the caller's deadline never cancels the shared refresh.
 
 use gang_clock::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::options::ClientOptions;
+use crate::session::LoginGeneration;
 use crate::stored::StoredToken;
+
+/// Starts the replacement of the stored bearer token in a process of its own, as `gang get`
+/// needs it. The process runs [`Client::refresh`](crate::Client::refresh) and outlives its
+/// starter.
+pub trait RefreshStarter {
+    /// Starts a replacement now. The returned future completes when the replacement has ended,
+    /// however it ended. Dropping it leaves the replacement running; reporting a replacement
+    /// that could not be started is the starter's own business, and such a replacement has
+    /// ended at once.
+    fn start(&self) -> impl Future<Output = ()>;
+}
 
 /// How far a stored token has aged. Ordered from the best to the worst state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,15 +48,17 @@ pub(crate) struct Freshness {
 }
 
 impl Freshness {
-    /// The freshness of `stored` at `now`. Both margins are capped by the configured percentage
-    /// of the token's lifetime, and the expiry margin never exceeds the refresh margin.
+    /// The freshness of `stored` at `now`. The refresh margin is capped by the configured
+    /// percentage of the token's lifetime, and the expiry margin by half the refresh margin.
     pub(crate) fn of(stored: &StoredToken, now: Timestamp, options: &ClientOptions) -> Self {
         let lifetime = stored
             .expires_at
             .saturating_duration_since(stored.issued_at);
         let cap = options.token_refresh_cap.of_duration(lifetime);
         let refresh = options.token_refresh_margin.min(cap);
-        let expiry = options.token_expiry_margin.min(refresh);
+        // At least half the refresh margin stays between the zones, so that a token that lives
+        // for less than `token_expiry_margin` over `token_refresh_cap` still has a stale zone.
+        let expiry = options.token_expiry_margin.min(refresh / 2);
         let remaining = stored.expires_at.saturating_duration_since(now);
         let (zone, reuse_until) = if remaining <= expiry {
             (Zone::Expiring, stored.expires_at)
@@ -61,8 +75,6 @@ impl Freshness {
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
-    /// Another process is refreshing the token; nothing was done.
-    InFlight,
     /// The stored token is fresh; nothing was done.
     Current,
     /// A new token was minted and stored.
@@ -72,6 +84,8 @@ pub enum Refresh {
 /// A failed refresh, kept in the client directory until a token is minted again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshFailure {
+    /// The login the failed refresh belonged to; a record of another login is ignored.
+    pub(crate) generation: LoginGeneration,
     /// When the refresh failed.
     pub at: Timestamp,
     /// The failure and its causes, outermost first.
@@ -169,28 +183,81 @@ mod tests {
     }
 
     #[test]
-    fn expiry_margin_never_exceeds_the_refresh_margin() {
+    fn expiry_margin_never_exceeds_half_the_refresh_margin() {
         let token = stored(issued(), Duration::from_mins(10));
         let options = ClientOptions {
             token_refresh_margin: Duration::from_secs(10),
-            token_expiry_margin: Duration::from_mins(1),
+            token_expiry_margin: Duration::from_secs(10),
             ..ClientOptions::default()
         };
-        let margin = Duration::from_secs(10);
+        let ms = Duration::from_millis(1);
 
-        // The stale zone is empty: a token is fresh until the margin, then expiring.
-        assert_eq!(
-            zone(
-                &token,
-                token.expires_at - margin - Duration::from_millis(1),
-                &options
+        let cases = [
+            (Duration::from_secs(10) + ms, Zone::Fresh),
+            (Duration::from_secs(10), Zone::Stale),
+            (Duration::from_secs(5) + ms, Zone::Stale),
+            (Duration::from_secs(5), Zone::Expiring),
+        ];
+        for (remaining, expected) in cases {
+            assert_eq!(
+                zone(&token, token.expires_at - remaining, &options),
+                expected,
+                "with {remaining:?} left"
+            );
+        }
+    }
+
+    /// With the default options, a token that lives as long as the shortest the server issues
+    /// (20 seconds) or one minute still has a stale zone that a helper can answer from.
+    #[test]
+    fn short_lived_tokens_keep_a_stale_zone_under_the_default_options() {
+        let options = ClientOptions::default();
+        let ms = Duration::from_millis(1);
+
+        // (lifetime, remaining, zone): the refresh margin is 20% of the lifetime, the expiry
+        // margin half of that.
+        let cases = [
+            (
+                Duration::from_secs(20),
+                Duration::from_secs(4) + ms,
+                Zone::Fresh,
             ),
-            Zone::Fresh
-        );
-        assert_eq!(
-            zone(&token, token.expires_at - margin, &options),
-            Zone::Expiring
-        );
+            (Duration::from_secs(20), Duration::from_secs(4), Zone::Stale),
+            (
+                Duration::from_secs(20),
+                Duration::from_secs(2) + ms,
+                Zone::Stale,
+            ),
+            (
+                Duration::from_secs(20),
+                Duration::from_secs(2),
+                Zone::Expiring,
+            ),
+            (
+                Duration::from_mins(1),
+                Duration::from_secs(12) + ms,
+                Zone::Fresh,
+            ),
+            (Duration::from_mins(1), Duration::from_secs(12), Zone::Stale),
+            (
+                Duration::from_mins(1),
+                Duration::from_secs(6) + ms,
+                Zone::Stale,
+            ),
+            (
+                Duration::from_mins(1),
+                Duration::from_secs(6),
+                Zone::Expiring,
+            ),
+        ];
+        for (lifetime, remaining, expected) in cases {
+            let token = stored(issued(), lifetime);
+            assert_eq!(
+                zone(&token, token.expires_at - remaining, &options),
+                expected,
+                "a {lifetime:?} token with {remaining:?} left"
+            );
+        }
     }
 
     #[test]

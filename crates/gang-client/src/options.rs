@@ -55,12 +55,15 @@ pub struct ClientOptions {
     #[serde(with = "gang_types::duration")]
     pub token_refresh_margin: Duration,
     /// A cached bearer token is replaced before `gang get` answers once its remaining life is
-    /// below this margin, never larger than the refresh margin. It also keeps Bazel from
-    /// presenting a token the server may already count as expired. Zero is a valid margin.
+    /// below this margin. It is the in-flight buffer: Bazel keeps a token only until this margin
+    /// before its expiry, so a request sent with it still reaches the server while it is valid.
+    /// At most the refresh margin; a token short enough that the margin would reach more than
+    /// half of its refresh margin uses that half. Zero is a valid margin.
     #[serde(with = "gang_types::duration")]
     pub token_expiry_margin: Duration,
-    /// The longest `gang get` waits to replace a token inside its expiry margin, lock wait
-    /// included, before it fails. Bazel gives its credential helper ten seconds. Must not be zero.
+    /// The longest `gang get` waits for the replacement of a token inside its expiry margin
+    /// before it fails; the replacement itself goes on. Bazel kills a helper after its default
+    /// ten seconds (`--credential_helper_timeout`), so it must stay below that. Must not be zero.
     pub token_refresh_deadline: NonZeroDuration,
     /// Maximum bearer-token refresh margin as a percentage of its lifetime. Defaults to 20%.
     pub token_refresh_cap: Percent,
@@ -80,6 +83,30 @@ pub struct ClientOptions {
     pub proof_command_timeout: NonZeroDuration,
     /// The largest output accepted from a workload proof command. Must not be zero.
     pub proof_command_max_output: NonZeroBytes,
+}
+
+/// Bazel's default `--credential_helper_timeout`: a helper that takes this long is killed, and
+/// the call it served fails.
+const BAZEL_HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl ClientOptions {
+    /// Checks the relations between settings that each parse alone.
+    ///
+    /// # Errors
+    ///
+    /// The first relation that does not hold: the expiry margin above the refresh margin, or a
+    /// refresh deadline that Bazel's default helper timeout would cut off.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.token_expiry_margin > self.token_refresh_margin {
+            return Err("token_expiry_margin must not exceed token_refresh_margin");
+        }
+        if self.token_refresh_deadline.get() >= BAZEL_HELPER_TIMEOUT {
+            return Err(
+                "token_refresh_deadline must stay below Bazel's default 10s --credential_helper_timeout",
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for ClientOptions {
@@ -187,6 +214,41 @@ mod tests {
         let back: ClientOptions = serde_json::from_str(&json).expect("options deserialize");
 
         assert_eq!(back, options);
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        assert_eq!(ClientOptions::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn expiry_margin_above_the_refresh_margin_is_rejected() {
+        let options = ClientOptions {
+            token_refresh_margin: Duration::from_secs(10),
+            token_expiry_margin: Duration::from_secs(11),
+            ..ClientOptions::default()
+        };
+
+        assert!(options.validate().is_err());
+        assert_eq!(
+            ClientOptions {
+                token_expiry_margin: Duration::from_secs(10),
+                ..options
+            }
+            .validate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn refresh_deadline_must_stay_below_bazels_helper_timeout() {
+        let at = |seconds| ClientOptions {
+            token_refresh_deadline: NonZeroDuration::from_secs(seconds),
+            ..ClientOptions::default()
+        };
+
+        assert_eq!(at(9).validate(), Ok(()));
+        assert!(at(10).validate().is_err());
     }
 
     #[test]

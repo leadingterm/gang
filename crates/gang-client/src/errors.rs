@@ -235,10 +235,25 @@ pub enum ClientError {
         source: gang_os::RunError,
     },
     /// Replacing a bearer token that is about to expire took longer than the helper may wait.
-    #[error("the bearer token was not renewed within {seconds} seconds")]
+    /// The replacement goes on in the background.
+    #[error("the bearer token was not renewed within {}", gang_types::duration::display(*deadline))]
     TokenRefreshTimedOut {
-        /// The time allowed, in whole seconds.
-        seconds: u64,
+        /// The time allowed.
+        deadline: Duration,
+    },
+    /// The replacement of a bearer token that is about to expire failed.
+    #[error("the bearer token could not be renewed: {reason}")]
+    TokenRefreshFailed {
+        /// The failure the refresh recorded.
+        reason: String,
+    },
+    /// The client options file holds values that cannot work together.
+    #[error("client options file {} is invalid: {reason}", path.display())]
+    OptionsInvalid {
+        /// The client options file.
+        path: PathBuf,
+        /// What is wrong with the values.
+        reason: &'static str,
     },
     /// The credential helper request from Bazel is not the expected JSON.
     #[error("the credential request is not valid")]
@@ -263,7 +278,9 @@ impl Fix for ClientError {
                 Some(Cow::Borrowed("run gang setup again to refresh the preview"))
             }
             Self::HomeUnknown => Some(Cow::Borrowed("set HOME or RUNNER_TEMP")),
-            Self::Options { .. } => Some(Cow::Borrowed("fix or delete the client options file")),
+            Self::Options { .. } | Self::OptionsInvalid { .. } => {
+                Some(Cow::Borrowed("fix or delete the client options file"))
+            }
             Self::NotLoggedIn => Some(Cow::Borrowed("gang login --server <URL>")),
             Self::UnsupportedServerUrl { .. } => {
                 Some(Cow::Borrowed("use an http or https URL for --server"))
@@ -300,7 +317,10 @@ impl Fix for ClientError {
                 "run gang login again and approve its code in a browser before it expires",
             )),
             Self::TokenRefreshTimedOut { .. } => Some(Cow::Borrowed(
-                "run the build again, the renewal continues in the background; gang doctor checks the server",
+                "run the build again: the renewal continues in the background; gang doctor shows how it ends",
+            )),
+            Self::TokenRefreshFailed { .. } => Some(Cow::Borrowed(
+                "run gang doctor; run gang login again if it keeps failing",
             )),
             Self::TokenCommand { .. } => Some(Cow::Borrowed(
                 "check that the proof command exists and is executable",
@@ -502,6 +522,16 @@ mod tests {
                     limit: NonZeroBytes::kib(1),
                 },
             },
+            ClientError::TokenRefreshTimedOut {
+                deadline: Duration::from_secs(5),
+            },
+            ClientError::TokenRefreshFailed {
+                reason: "cannot read the proof".to_owned(),
+            },
+            ClientError::OptionsInvalid {
+                path: PathBuf::from("/home/ci/client.toml"),
+                reason: "token_refresh_margin must exceed token_expiry_margin",
+            },
             ClientError::CredentialRequest(json_error()),
         ]
     }
@@ -668,6 +698,22 @@ mod tests {
                 assert!(!fix.is_empty(), "{error}");
                 assert!(!fix.contains('\n'), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn refresh_deadline_is_worded_in_the_unit_it_was_configured_in() {
+        for (deadline, text) in [
+            (Duration::from_millis(500), "500ms"),
+            (Duration::from_secs(5), "5s"),
+            (Duration::from_millis(1500), "1500ms"),
+        ] {
+            let error = ClientError::TokenRefreshTimedOut { deadline };
+
+            assert_eq!(
+                error.to_string(),
+                format!("the bearer token was not renewed within {text}")
+            );
         }
     }
 

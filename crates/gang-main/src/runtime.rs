@@ -15,8 +15,9 @@ where
 }
 
 /// Runs `future` to completion on a current-thread runtime, which costs no worker threads, and
-/// leaves without waiting for blocking tasks still running. For the credential helper: a wait for
-/// the client lock that outlived its deadline must not hold up the helper's exit.
+/// leaves without waiting for blocking tasks still running. For the credential helper: its wait
+/// for a detached refresh is a blocking task, and giving up on it must not hold up the helper's
+/// exit.
 pub(crate) fn block_on_helper<T, E>(
     future: impl Future<Output = std::result::Result<T, E>>,
 ) -> Result<T>

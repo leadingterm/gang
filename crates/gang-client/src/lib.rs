@@ -52,7 +52,7 @@ pub use conflicts::{
     Conflict, ConflictReason, NOT_GANG_CONFIG, RcEdit, Writable, find_conflicts, rc_edits, writable,
 };
 pub use console::Console;
-pub use credential_helper::{CredentialRequest, HelperReply};
+pub use credential_helper::CredentialRequest;
 pub use doctor::{Doctor, Event};
 pub use doctor_report::{Check, Finding, Report, Status};
 pub use errors::{BazelError, ClientError};
@@ -60,7 +60,7 @@ pub use home::ClientHome;
 pub use options::{ClientOptions, DEFAULT_BROWSER_COMMAND};
 pub use proof_source::ProofSource;
 pub use providers::LoginProviders;
-pub use refresh::{Refresh, RefreshFailure};
+pub use refresh::{Refresh, RefreshFailure, RefreshStarter};
 pub use server_probe::{
     ClientProbe, CredentialFault, ServerFault, ServerProbe, ServerReading, StoredLogin, pin_for,
     same_server, stored_login,
