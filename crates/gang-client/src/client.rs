@@ -214,13 +214,14 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                         login: section_of(&logins, &name)?.clone(),
                     },
                 };
+                let requested_at = self.clock.wall();
                 let response = api
                     .authenticate(&AuthenticateRequest {
                         provider: name.clone(),
                         credential: Credential::Proof(grant.proof.clone()),
                     })
                     .await?;
-                let stored = self.response_token(&session, response);
+                let stored = response_token(&session, response, requested_at);
                 (session, stored, Some(grant.proof), grant.refresh_token)
             }
             LoginOutcome::Device(mut response) => {
@@ -235,7 +236,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                     provider: name.clone(),
                     kind: SessionKind::Device,
                 };
-                let stored = self.response_token(&session, response);
+                let stored = response_token(&session, response, self.clock.wall());
                 (session, stored, None, Some(refresh))
             }
         };
@@ -366,6 +367,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         )?;
         token_logins(api.server(None).await?)?;
         let proof = source.read(&self.clock, &self.options).await?;
+        let requested_at = self.clock.wall();
         let response = api
             .authenticate(&AuthenticateRequest {
                 provider: provider.clone(),
@@ -379,7 +381,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             provider: provider.clone(),
             kind: SessionKind::Workload { source },
         };
-        let stored = self.response_token(&session, response);
+        let stored = response_token(&session, response, requested_at);
 
         let _lock = self.home.lock().await?;
         session.replace(&self.home, &stored, None, None)?;
@@ -658,6 +660,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 provider: session.provider.clone(),
                 credential: Credential::RefreshToken(self.stored_refresh_token()?),
             };
+            let requested_at = self.clock.wall();
             let response = match api.authenticate(&request).await {
                 Err(ClientError::LoginRejected) => {
                     self.home.remove(&self.home.session_file())?;
@@ -670,7 +673,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             if let Some(refresh) = &response.refresh_token {
                 self.write_refresh_token(refresh)?;
             }
-            return self.store_response(session, response);
+            return self.store_response(session, response, requested_at);
         }
         let stored = match &session.kind {
             SessionKind::Interactive { .. } => self.stored_id_token()?,
@@ -681,11 +684,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             Some(proof) => proof,
             None => self.renew_proof(session).await?,
         };
+        let mut requested_at;
         let response = loop {
             let request = AuthenticateRequest {
                 provider: session.provider.clone(),
                 credential: Credential::Proof(proof.clone()),
             };
+            requested_at = self.clock.wall();
             match api.authenticate(&request).await {
                 Err(
                     ClientError::LoginRejected
@@ -699,18 +704,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 result => break result?,
             }
         };
-        self.store_response(session, response)
-    }
-
-    /// Prepares the stored bearer token from a server response.
-    fn response_token(&self, session: &Session, response: AuthenticateResponse) -> StoredToken {
-        let issued_at = self.clock.wall();
-        StoredToken {
-            generation: session.generation,
-            token: response.token,
-            issued_at,
-            expires_at: issued_at + response.lifetime,
-        }
+        self.store_response(session, response, requested_at)
     }
 
     /// Stores a server-issued bearer token.
@@ -718,8 +712,9 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         &self,
         session: &Session,
         response: AuthenticateResponse,
+        requested_at: Timestamp,
     ) -> Result<BearerToken, ClientError> {
-        let stored = self.response_token(session, response);
+        let stored = response_token(session, response, requested_at);
         self.write_bearer(&stored)?;
         Ok(bearer(stored))
     }
@@ -909,6 +904,23 @@ fn bearer(stored: StoredToken) -> BearerToken {
     BearerToken {
         value: stored.token,
         expires_at: stored.expires_at,
+    }
+}
+
+/// Prepares the stored bearer token from a server response to a request sent at `requested_at`.
+/// The token counts as issued when the request was sent, so the time the exchange took, and the
+/// clock skew it hides, only shorten the stored life: the server's expiry is never earlier than
+/// the client's.
+fn response_token(
+    session: &Session,
+    response: AuthenticateResponse,
+    requested_at: Timestamp,
+) -> StoredToken {
+    StoredToken {
+        generation: session.generation,
+        token: response.token,
+        issued_at: requested_at,
+        expires_at: requested_at + response.lifetime,
     }
 }
 

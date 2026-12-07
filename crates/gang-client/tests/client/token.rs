@@ -8,7 +8,7 @@ use std::time::Duration;
 use gang_client::{
     ClientError, ClientOptions, InteractiveLogin, LoggedIn, ProofSource, WorkloadLogin,
 };
-use gang_clock::Timestamp;
+use gang_clock::{Clock, Timestamp};
 use tempfile::TempDir;
 
 use super::support::*;
@@ -378,4 +378,40 @@ async fn renewed_token_rejected_again_fails_without_another_retry() {
     assert!(matches!(error, ClientError::Server { status: 401, .. }));
     assert_eq!(harness.providers.renew_calls(), 1);
     assert_eq!(harness.server.token_requests().len(), 3);
+}
+
+#[tokio::test]
+async fn token_counts_as_issued_when_its_request_was_sent() {
+    let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
+    harness.server.set_token_ttl(Duration::from_mins(10));
+    harness.server.accept_proof("google", "workload-proof");
+    let source = harness.home.dir().with_file_name("proof");
+    write_proof(&source, "workload-proof");
+    let _logged_in = login_workload(&harness, &source)
+        .await
+        .expect("workload login");
+    harness.clock.advance(Duration::from_mins(10));
+    let client = harness.client();
+    let requested_at = harness.clock.wall();
+    let (entered, release) = harness.server.hold_next_mint();
+    let mut renewal = std::pin::pin!(client.token());
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut renewal => panic!("renewal completed before the server gate"),
+    }
+
+    harness.clock.advance(Duration::from_secs(3));
+    release.notify_one();
+    renewal.await.expect("renewal");
+
+    let stored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(harness.home.token_file()).expect("read stored token"),
+    )
+    .expect("the stored token is JSON");
+    assert_eq!(stored["issued_at"], requested_at.as_unix_millis());
+    assert_eq!(
+        stored["expires_at"],
+        requested_at.as_unix_millis() + 600_000,
+        "the three seconds the server took are not part of the token's life"
+    );
 }
