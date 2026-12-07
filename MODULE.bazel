@@ -402,6 +402,14 @@ crate.from_cargo(
     lockfile = "//:Cargo.Bazel.lock",
     manifests = ["//:Cargo.toml"],
 )
+
+# Cargo's `[profile.dev.package.sha2] opt-level = 3`. Unoptimized, the SHA-256 intrinsics are calls to
+# wrapper functions that are not inlined, and fastbuild tests that hash blobs spent most of their
+# time there (`//crates/gang-aws:gang_aws_unit_test`: about three quarters of its samples).
+crate.annotation(
+    crate = "sha2",
+    rustc_flags = ["-Copt-level=3"],
+)
 use_repo(crate, "rust_crates")
 
 opentofu_source = use_repo_rule("//bazel/opentofu:repositories.bzl", "opentofu_source")
