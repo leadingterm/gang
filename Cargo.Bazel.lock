@@ -1,5 +1,5 @@
 {
-  "checksum": "78e8c7c640bd8d03effd35d42c3f1a9e409dde7936b4dd60df9bacd0eb8c611f",
+  "checksum": "68247f5efd7c0a1615686977de8aaefc9ed3b4626fe76c6993b62a3f39ad011d",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -25776,6 +25776,12 @@
           }
         },
         "edition": "2018",
+        "rustc_flags": {
+          "common": [
+            "-Copt-level=3"
+          ],
+          "selects": {}
+        },
         "version": "0.10.9"
       },
       "license": "MIT OR Apache-2.0",
@@ -25843,6 +25849,12 @@
           }
         },
         "edition": "2024",
+        "rustc_flags": {
+          "common": [
+            "-Copt-level=3"
+          ],
+          "selects": {}
+        },
         "version": "0.11.1"
       },
       "license": "MIT OR Apache-2.0",
