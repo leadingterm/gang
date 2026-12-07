@@ -16,6 +16,15 @@ pub(crate) enum Block {
 }
 
 impl Block {
+    /// Whether this placement failed for capacity: no worker had the room, disk or CPU for it,
+    /// as opposed to a hold or tier credit standing in the way.
+    pub(crate) const fn is_capacity(self) -> bool {
+        matches!(
+            self,
+            Self::NoFittingWorker | Self::Disk | Self::CpuSaturation
+        )
+    }
+
     const LABELS: [&'static str; 6] = [
         "no_fitting_worker",
         "disk",

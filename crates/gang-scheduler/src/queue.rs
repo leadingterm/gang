@@ -30,7 +30,8 @@ struct FleetQueue {
     holds: Vec<HeadroomHold>,
     /// The same holds by pinned worker, sorted by worker, so occupancy checks need no scan.
     pinned: Vec<(WorkerKey, QueueKey)>,
-    /// Per tier, when its first unheld aging candidate reaches `[actions.headroom] wait`.
+    /// Per tier, when the earliest action whose placement failed for capacity this pass, and
+    /// that holds no worker, reaches `[actions.headroom] wait`.
     age_check_at: [Option<Tick>; PriorityTier::DISPATCH_ORDER.len()],
     /// Whether a hold left or a holder's reservation changed since the holds were last
     /// re-planned.
@@ -299,7 +300,6 @@ pub struct OperationQueue {
     headroom_tuning: HeadroomTuning,
     backfill_cleanup_grace: Duration,
     released_backfills: Vec<WorkerKey>,
-    headroom_scan_limit: usize,
     headroom_now: Tick,
     headroom_events: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
 }
@@ -313,7 +313,6 @@ impl Default for OperationQueue {
             headroom_tuning: HeadroomTuning::default(),
             backfill_cleanup_grace: Duration::ZERO,
             released_backfills: Vec::new(),
-            headroom_scan_limit: 256,
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
         }
@@ -337,7 +336,6 @@ impl OperationQueue {
             headroom_tuning: HeadroomTuning::default(),
             backfill_cleanup_grace: Duration::ZERO,
             released_backfills: Vec::new(),
-            headroom_scan_limit: 256,
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
         })
@@ -510,8 +508,13 @@ impl OperationQueue {
         self.pending.revision
     }
 
+    /// Starts a placement pass over `fleet`; the blocked actions it meets schedule the next
+    /// hold checks afresh.
     pub(crate) fn begin_scan(&mut self, fleet: usize) {
         self.pending.begin_scan(fleet);
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.age_check_at = [None; PriorityTier::DISPATCH_ORDER.len()];
+        }
     }
 
     /// Highest-priority headroom hold in this fleet, if any.
@@ -553,11 +556,6 @@ impl OperationQueue {
             .binary_search_by_key(&worker, |&(pinned, _)| pinned)
             .ok()?;
         pinned.get(position).map(|&(_, head)| head)
-    }
-
-    /// Whether `tier` holds a worker in `fleet`.
-    pub(crate) fn tier_holds(&self, fleet: usize, tier: PriorityTier) -> bool {
-        self.headrooms(fleet).any(|(head, _)| head.tier() == tier)
     }
 
     /// The hold that gives way first once `joining` holds too: among the holds that are not
@@ -644,11 +642,9 @@ impl OperationQueue {
     pub(crate) fn set_headroom_tuning(
         &mut self,
         tuning: HeadroomTuning,
-        scan_limit: usize,
         backfill_cleanup_grace: Duration,
     ) {
         self.headroom_tuning = tuning;
-        self.headroom_scan_limit = scan_limit;
         self.backfill_cleanup_grace = backfill_cleanup_grace;
     }
 
@@ -808,32 +804,22 @@ impl OperationQueue {
         self.headroom_now = self.headroom_now.max(now);
     }
 
-    pub(crate) fn aging_candidates(
-        &self,
-        fleet: usize,
-        tier: PriorityTier,
-    ) -> impl Iterator<Item = QueueKey> + '_ {
-        self.by_fleet
-            .get(fleet)
-            .into_iter()
-            .flat_map(move |index| &index.tiers[tier.dispatch_index()])
-            .copied()
-            .take(self.headroom_scan_limit)
+    /// Whether an action queued at `queued_at` has waited `[actions.headroom] wait`.
+    pub(crate) fn has_aged(&self, queued_at: Tick) -> bool {
+        queued_at + self.headroom_tuning.wait.get() <= self.headroom_now
     }
 
-    pub(crate) fn can_age_head(
-        &mut self,
-        fleet: usize,
-        tier: PriorityTier,
-        queued_at: Option<Tick>,
-    ) -> bool {
-        let Some(index) = self.by_fleet.get_mut(fleet) else {
-            return false;
-        };
-        let ready = queued_at.map(|at| at + self.headroom_tuning.wait.get());
-        index.age_check_at[tier.dispatch_index()] =
-            ready.filter(|&ready| ready > self.headroom_now);
-        ready.is_some_and(|ready| ready <= self.headroom_now)
+    /// Schedules a hold check in `fleet` for when a blocked action of `tier` queued at
+    /// `queued_at` ages, unless an earlier one is pending.
+    pub(crate) fn note_unaged(&mut self, fleet: usize, tier: PriorityTier, queued_at: Tick) {
+        let ready = queued_at + self.headroom_tuning.wait.get();
+        let now = self.headroom_now;
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            let check = &mut index.age_check_at[tier.dispatch_index()];
+            if check.is_none_or(|at| at <= now || ready < at) {
+                *check = Some(ready);
+            }
+        }
     }
 
     pub(crate) fn fulfill_headroom(&mut self, entry: QueueKey, candidates: FleetSet) {

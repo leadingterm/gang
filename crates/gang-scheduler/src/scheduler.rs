@@ -603,7 +603,6 @@ impl Scheduler {
         let mut queue = OperationQueue::new(catalog.len())?;
         queue.set_headroom_tuning(
             policy.actions.headroom,
-            policy.dispatch_scan_limit,
             policy.actions.backfill_cleanup_grace(),
         );
         let mut workers = WorkerRegistry::from_catalog(catalog)?;

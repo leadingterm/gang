@@ -1322,13 +1322,17 @@ mod harness {
             );
         }
 
-        /// A head that lost its hold this step while it could still drain that worker must not
-        /// rank ahead of a holder of its tier in that fleet whose worker it could drain: the
-        /// hold that gives way is always its tier's youngest. Heads whose own worker no longer
-        /// fits them lost their hold as ineligible and take a new one when their fleet is scanned.
+        /// A hold candidate is an aged action that fits no worker now (EASY: its placement fails
+        /// for capacity). A candidate that lost its hold this step while it could still drain
+        /// that worker must not rank ahead of a holder of its tier in that fleet whose worker it
+        /// could drain: the hold that gives way is always its tier's youngest. A head that now fits
+        /// a worker is left to placement, and one whose own worker no longer fits it lost its hold
+        /// as ineligible and takes a new one when its fleet is scanned.
         fn verify_released_heads_keep_rank(&self, context: &str) {
             let queue = self.scheduler.queue();
             let workers = self.scheduler.workers();
+            let now = self.now().tick;
+            let wait = self.scheduler.policy().actions.headroom.wait.get();
             for (&pinned, before) in &self.pre_workers {
                 let Some(released) = before.held_head else {
                     continue;
@@ -1345,7 +1349,11 @@ mod harness {
                 let drains_own = workers
                     .get(pinned)
                     .is_some_and(|worker| drainable(worker, op));
-                if !(still_queued && unheld && drains_own) {
+                let candidate = op.queued_since.tick + wait <= now
+                    && !workers
+                        .workers_sorted()
+                        .any(|(_, worker)| fits_now(worker, op));
+                if !(still_queued && unheld && drains_own && candidate) {
                     continue;
                 }
                 for (holder, worker) in queue.headrooms(before.fleet) {
@@ -2842,6 +2850,22 @@ mod harness {
             && op.reservation.disk <= capacity.disk
     }
 
+    /// Whether `op` could be placed on `worker` now, holds aside: the worker accepts work, serves
+    /// `op`'s fleet and rootfs pin, has a free slot and no disk hold, and its free capacity fits
+    /// `op`.
+    fn fits_now(worker: &Worker, op: &Operation) -> bool {
+        let free = worker.ledger.free();
+        worker.is_available_for_dispatch()
+            && op.candidates.contains(worker.fleet)
+            && op
+                .environment
+                .as_ref()
+                .is_none_or(|pin| worker.environment() == Some(pin))
+            && op.reservation.cpu_millicores <= free.cpu_millicores
+            && op.reservation.memory <= free.memory
+            && op.reservation.disk <= free.disk
+    }
+
     fn origin_ms(tick: Tick) -> u64 {
         u64::try_from(tick.saturating_duration_since(Tick::ORIGIN).as_millis()).expect("fits u64")
     }
@@ -3498,9 +3522,11 @@ mod harness {
     /// window with at most one hold per priority tier, the rule this change replaced (measured at
     /// 8b73c74; the knob that selected it no longer exists).
     const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: u64 = 43_200;
-    /// The share of that the shipped rule must keep while Gate holds all but one worker: 15%,
-    /// the measured 6,840 core-seconds (15.8%) rounded down to a whole percent.
-    const COHORT_INTERACTIVE_FLOOR_PERCENT: u64 = 15;
+    /// The share of that the shipped rule must keep while Gate holds all but one worker: 16%.
+    /// The scenario has no jitter, so the measured 7,320 core-seconds (16.9%) only moves when the
+    /// policy does; the margin of under one point, rounding down to a whole percent, absorbs
+    /// tie-break shifts but fails any change that costs Interactive a test.
+    const COHORT_INTERACTIVE_FLOOR_PERCENT: u64 = 16;
 
     /// The Gate shard cohort with the mixed scenario's Interactive rounds queued behind it. While
     /// Gate holds 12 of the 13 workers, Interactive keeps a measured floor of its throughput under

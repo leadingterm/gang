@@ -373,26 +373,6 @@ fn hold_room(
     (lowest.tier() < head.tier()).then_some(HoldRoom::Evict(lowest))
 }
 
-/// Whether any head of `tier` could start a hold in `fleet`, checked before walking candidates:
-/// below the limit, as the tier's first hold, ahead of the tier's first holder, or in place of an
-/// extra hold of its tier or a lower one.
-fn tier_may_hold(
-    fleet: usize,
-    tier: qos::PriorityTier,
-    queue: &OperationQueue,
-    workers: &WorkerRegistry,
-) -> bool {
-    queue.headrooms(fleet).count() < fleet_hold_limit(fleet, workers)
-        || !queue.tier_holds(fleet, tier)
-        || queue
-            .aging_candidates(fleet, tier)
-            .next()
-            .is_some_and(|first| queue.held_by(fleet, first).is_none())
-        || queue
-            .yielding_hold(fleet, None)
-            .is_some_and(|extra| extra.tier() <= tier)
-}
-
 /// Whether a Gate `head` may pin a worker that `holder` pins for a lower tier.
 fn gate_outranks(head: QueueKey, holder: QueueKey) -> bool {
     head.tier().is_gate() && holder.tier() < head.tier()
@@ -713,70 +693,43 @@ fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers
     }
 }
 
-fn protect_aged_heads(
+/// EASY backfill's reservation: an action whose placement just failed for capacity, fitting no
+/// worker of its fleets now, holds a worker in `fleet` once it has aged, within [`hold_room`];
+/// before it has aged it schedules the check for when it will. An action that fits a worker is
+/// left to placement, so the hold goes to the first action of its tier that cannot start, not to
+/// the queue front. Returns whether the action holds a worker in `fleet`.
+fn hold_blocked(
     fleet: usize,
-    queue: &mut OperationQueue,
+    entry: QueueKey,
+    reason: Block,
     operations: &Operations,
-    workers: &WorkerRegistry,
-    mut projection: Option<&mut Backfill<'_>>,
-) {
-    for tier in qos::PriorityTier::DISPATCH_ORDER {
-        protect_aged_head(
-            fleet,
-            tier,
-            queue,
-            operations,
-            workers,
-            projection.as_deref_mut(),
-        );
-    }
-}
-
-/// Starts holds for `tier`'s aged blocked heads in queue order, as many as the fleet has room
-/// for, so every aged head holds within one scan rather than one per scan.
-fn protect_aged_head(
-    fleet: usize,
-    tier: qos::PriorityTier,
     queue: &mut OperationQueue,
-    operations: &Operations,
     workers: &WorkerRegistry,
-    mut projection: Option<&mut Backfill<'_>>,
-) {
-    for _ in 0..fleet_hold_limit(fleet, workers) {
-        if !tier_may_hold(fleet, tier, queue, workers) {
-            let _ = queue.can_age_head(fleet, tier, None);
-            return;
-        }
-        let head = queue.aging_candidates(fleet, tier).find_map(|head| {
-            let op = operations.get(head.key)?;
-            (queue.allows_dispatch_on_fleet(fleet, head.priority.0)
-                && !already_held(queue, head, op)
-                && workers
-                    .fleet_workers(fleet)
-                    .iter()
-                    .filter_map(|&key| workers.get(key))
-                    .any(|worker| can_start_drain(worker, op)))
-            .then_some((head, op))
-        });
-        if !queue.can_age_head(fleet, tier, head.map(|(_, op)| op.queued_since.tick)) {
-            return;
-        }
-        let Some((head, op)) = head else {
-            return;
-        };
-        if select_worker_for_operation(op, workers).is_some()
-            || !start_headroom(
-                fleet,
-                head,
-                operations,
-                queue,
-                workers,
-                projection.as_deref_mut(),
-            )
-        {
-            return;
-        }
+    projection: Option<&mut Backfill<'_>>,
+) -> bool {
+    let Some(op) = operations.get(entry.key) else {
+        return false;
+    };
+    if queue.held_by(fleet, entry).is_some() {
+        return true;
     }
+    let blocked = reason.is_capacity()
+        && !already_held(queue, entry, op)
+        && select_worker_for_operation(op, workers).is_none()
+        && workers
+            .fleet_workers(fleet)
+            .iter()
+            .filter_map(|&key| workers.get(key))
+            .any(|worker| can_start_drain(worker, op));
+    if !blocked {
+        return false;
+    }
+    let queued_at = op.queued_since.tick;
+    if !queue.has_aged(queued_at) {
+        queue.note_unaged(fleet, entry.tier(), queued_at);
+        return false;
+    }
+    start_headroom(fleet, entry, operations, queue, workers, projection)
 }
 
 /// Attempts to place a single queued operation (`op_key`) onto its best eligible worker.
@@ -802,9 +755,6 @@ pub(crate) fn place_with_backfill(
     refresh_headroom(queue, operations, workers);
     let op = operations.get(op_key)?;
     let entry = QueueKey::new(op.priority, op.seq, op_key);
-    for fleet in op.candidates {
-        protect_aged_heads(fleet, queue, operations, workers, backfill.as_deref_mut());
-    }
     let selection = select_worker(op, workers, Some((queue, entry)));
     let resolved = resolve_backfill(
         selection,
@@ -818,7 +768,28 @@ pub(crate) fn place_with_backfill(
     let (worker_key, fill) = match resolved {
         Ok(worker) => worker,
         Err(reason) => {
-            let _ = hold_headroom(entry, op, operations, queue, workers, None, backfill);
+            let _ = hold_headroom(
+                entry,
+                op,
+                operations,
+                queue,
+                workers,
+                None,
+                backfill.as_deref_mut(),
+            );
+            for fleet in op.candidates {
+                if hold_blocked(
+                    fleet,
+                    entry,
+                    reason,
+                    operations,
+                    queue,
+                    workers,
+                    backfill.as_deref_mut(),
+                ) {
+                    break;
+                }
+            }
             let fleet = match reason {
                 Block::HeldBy { worker, .. } => workers.get(worker).map(|worker| worker.fleet),
                 _ => None,
@@ -1071,7 +1042,6 @@ pub(crate) fn scan_queue(
         return;
     };
     queue.begin_scan(fleet);
-    protect_aged_heads(fleet, queue, operations, workers, backfill.as_deref_mut());
     // Both marks are consumed: one re-plan answers every event since the last.
     if workers.take_released(fleet) | queue.take_replan(fleet) {
         replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
@@ -1135,6 +1105,15 @@ pub(crate) fn scan_queue(
                 {
                     *seen = true;
                 }
+                let _ = hold_blocked(
+                    fleet,
+                    entry,
+                    reason,
+                    operations,
+                    queue,
+                    workers,
+                    backfill.as_deref_mut(),
+                );
                 queue.record_block(operations, entry, Some(fleet), reason);
                 skipped = skipped.saturating_add(1);
                 if skipped >= scan_limit {
@@ -2015,6 +1994,37 @@ mod tests {
             [higher, lower].map(|entry| fleet.queue.held_by(0, entry)),
             [Some(keys[1]), None],
             "the two-hold limit keeps one Interactive hold, the first-ranked head's"
+        );
+    }
+
+    /// EASY: the tier's hold goes to its first aged action that fits no worker, not to its queue
+    /// front. Interactive's front, a 1-core compile, fits the worker with a free core; the aged
+    /// 6-core test behind it fits none and takes the tier's guaranteed hold.
+    #[test]
+    fn the_tier_hold_goes_to_its_first_action_that_fits_nowhere() {
+        let (mut fleet, keys) = PinFleet::new(4);
+        fleet.run(keys[0], resources(8_000, 1, 1), 100);
+        fleet.run(keys[1], resources(7_000, 1, 1), 300);
+        fleet.run(keys[2], resources(8_000, 1, 1), 200);
+        fleet.run(keys[3], resources(8_000, 1, 1), 400);
+        let (_, gate_pin) = fleet.hold(200, resources(6_000, 1, 1));
+        assert_eq!(gate_pin, keys[0]);
+        let compile = fleet.admit(100, resources(1_000, 1, 1));
+        let test = fleet.admit(100, resources(6_000, 1, 1));
+        fleet.at = now(31);
+        let placed = fleet.scan(ScanTarget::Fleet(0));
+        assert_eq!(
+            placed
+                .iter()
+                .map(|assignment| assignment.operation)
+                .collect::<Vec<_>>(),
+            [compile.key],
+            "the front fits and is placed"
+        );
+        assert_eq!(
+            fleet.queue.held_by(0, test),
+            Some(keys[2]),
+            "the aged test behind it fits no worker and holds the earliest free drain"
         );
     }
 
