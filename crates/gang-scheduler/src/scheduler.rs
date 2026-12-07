@@ -4174,7 +4174,7 @@ mod tests {
     }
 
     /// Replaces the `//app:history` memory history with `peak_gib` peaks and runs the refit and
-    /// the post-refit dispatch it opens, as a release of a kill floor does.
+    /// the post-refit dispatch it opens, as a history change at `Executed` does.
     fn refit_history_to(
         sched: &mut Scheduler,
         key: &crate::sketch::SketchKey,
@@ -4196,19 +4196,18 @@ mod tests {
         sched.dispatch_fleets(opened, now(second), &mut Effects::new());
     }
 
-    /// How the fill sits beside a held head refitted below its 120 GiB reservation.
-    #[derive(Clone, Copy, Debug)]
-    enum RefitFill {
-        /// Refitted to 72 GiB, the head fits beside the 16 GiB fill once the 20 s blocker ends,
-        /// and not even without the fill before.
+    /// Where the fill leased to a held head's shadow sits once a refit shrinks the head.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fill {
+        /// The refitted head fits beside the fill once the 20 s blocker ends.
         Beside,
-        /// Refitted to 90 GiB, the head needs the fill's 16 GiB too once the 20 s blocker ends.
+        /// The fill holds resources the refitted head needs once the 20 s blocker ends.
         InTheWay,
     }
 
     #[test]
     fn a_refit_reprojects_the_held_head_shadow_and_its_leases() {
-        for fill in [RefitFill::Beside, RefitFill::InTheWay] {
+        for fill in [Fill::Beside, Fill::InTheWay] {
             refit_under_a_lease(fill);
         }
     }
@@ -4217,7 +4216,7 @@ mod tests {
     /// both end, and a 16 GiB fill is leased to that 100 s shadow. A refit shrinks the head: its
     /// shadow is projected again with its own lease left out, since the head may revoke it, so it
     /// moves to the 20 s blocker's end, and the fill's lease ends by it.
-    fn refit_under_a_lease(fill_fit: RefitFill) {
+    fn refit_under_a_lease(fill_fit: Fill) {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let (key, second) = seed_memory_history(&mut sched, 100);
@@ -4267,8 +4266,8 @@ mod tests {
         assert_eq!(lease(&sched), at(100));
 
         let (peak_gib, refitted_gib) = match fill_fit {
-            RefitFill::Beside => (60, 72),
-            RefitFill::InTheWay => (75, 90),
+            Fill::Beside => (60, 72),
+            Fill::InTheWay => (75, 90),
         };
         refit_history_to(&mut sched, &key, second, peak_gib);
         assert_eq!(
@@ -5600,6 +5599,478 @@ mod tests {
             aged.memory < Bytes::gib(3),
             "the kill aged out with its half-windows: {aged:?}"
         );
+    }
+
+    /// An `//app:bin` request that only an aarch64 fleet admits.
+    fn arm_request(name: &str) -> AdmissionRequest {
+        let mut request = exec_req(name, name.as_bytes(), 100);
+        request.platform_properties = [(property::ISA.to_owned(), "aarch64".to_owned())]
+            .into_iter()
+            .collect();
+        request
+    }
+
+    /// An x86 fleet with 128 GiB memory and 200 GiB disk, an aarch64 fleet with 60 GiB and
+    /// 100 GiB, and one worker of each.
+    fn x86_and_arm() -> Scheduler {
+        let fleet = |name: &str, isa, memory_gib, disk_gib| {
+            FleetProperties::new(
+                &FleetName::try_new(name).expect("fleet"),
+                isa,
+                &"bwrap",
+                &"host:test".parse().expect("env"),
+                Resources {
+                    vcpus: 8,
+                    memory: Bytes::gib(memory_gib),
+                    disk: Bytes::gib(disk_gib),
+                },
+                &FleetActionPolicy::default(),
+                std::iter::empty(),
+            )
+        };
+        let cat = FleetCatalog::try_new(vec![
+            fleet("x86", Isa::X86_64, 128, 200),
+            fleet("arm", Isa::Aarch64, 60, 100),
+        ])
+        .expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        for (fleet, seed, memory_gib, disk_gib) in [("x86", 1, 128, 200), ("arm", 2, 60, 100)] {
+            let instance = format!("i-{fleet}");
+            sched
+                .register(
+                    now(1),
+                    worker_reg(fleet, &instance, seed, 16_000, memory_gib, disk_gib),
+                    &mut Effects::new(),
+                )
+                .expect("worker");
+        }
+        sched
+    }
+
+    /// Whether `out` assigns `operation` to a worker.
+    fn assigns(out: &Effects, operation: OperationKey) -> bool {
+        out.iter().any(|effect| {
+            matches!(effect, Effect::AssignWorker { operation: assigned, .. } if *assigned == operation)
+        })
+    }
+
+    /// The resource a history change lowers under a held head.
+    #[derive(Clone, Copy, Debug)]
+    enum Lowered {
+        Memory,
+        Disk,
+    }
+
+    impl Lowered {
+        /// The `//app:bin` family's history: 18 natural exits at [`Self::low`] and one kill at
+        /// the family's high peak, which is its p95 while the family holds 19 samples.
+        fn history(self, now_s: u64) -> Vec<crate::sketch::Observation> {
+            let gib_kb = |gib: u64| gib * 1024 * 1024;
+            let resource = match self {
+                Self::Memory => KillResource::Memory,
+                Self::Disk => KillResource::Disk,
+            };
+            let low = crate::sketch::Observation {
+                peak_memory_kb: gib_kb(20),
+                peak_disk_kb: gib_kb(40),
+                now_s,
+                ..crate::sketch::Observation::default()
+            };
+            let mut history = vec![low; 18];
+            history.push(crate::sketch::Observation {
+                ending: crate::sketch::Ending::Killed {
+                    resource,
+                    peak_kb: self.high().get() / 1024,
+                },
+                now_s,
+                ..crate::sketch::Observation::default()
+            });
+            history
+        }
+
+        /// The lowered resource of `reservation`.
+        const fn of(self, reservation: ActionResources) -> Bytes {
+            match self {
+                Self::Memory => reservation.memory,
+                Self::Disk => reservation.disk,
+            }
+        }
+
+        /// The memory and disk peaks of the family's natural exits.
+        fn low() -> AttemptUsage {
+            exit_usage(Bytes::gib(20), Bytes::gib(40))
+        }
+
+        /// The family's high peak, before headroom.
+        fn high(self) -> Bytes {
+            match self {
+                Self::Memory => Bytes::gib(64),
+                Self::Disk => Bytes::gib(150),
+            }
+        }
+
+        /// GiB of memory and disk of the 100 s blocker, the 20 s blocker and the fill.
+        const fn sizes(self, fill: Fill) -> [(u64, u64); 3] {
+            match (self, fill) {
+                (Self::Memory, Fill::Beside) => [(72, 1), (30, 1), (8, 1)],
+                (Self::Memory, Fill::InTheWay) => [(72, 1), (30, 1), (20, 1)],
+                (Self::Disk, Fill::Beside) => [(4, 100), (4, 60), (8, 1)],
+                (Self::Disk, Fill::InTheWay) => [(4, 100), (4, 60), (8, 30)],
+            }
+        }
+    }
+
+    /// An x86 `name` request for `target` reserving `memory_gib` and `disk_gib`.
+    fn targeted_request(
+        name: &str,
+        target: &str,
+        priority: i32,
+        (memory_gib, disk_gib): (u64, u64),
+    ) -> AdmissionRequest {
+        let mut request = exec_req(name, name.as_bytes(), priority);
+        request.target = Some(TargetLabel::try_new(target).expect("target"));
+        for (key, gib) in [
+            (property::MEMORY_KB, memory_gib),
+            (property::DISK_KB, disk_gib),
+        ] {
+            request
+                .platform_properties
+                .insert(key.to_owned(), (gib * 1024 * 1024).to_string());
+        }
+        request
+    }
+
+    /// Acknowledges every attempt `out` assigns.
+    fn accept_assigned(sched: &mut Scheduler, second: u64, out: &Effects) {
+        for effect in out {
+            if let Effect::AssignWorker {
+                worker, attempt_id, ..
+            } = effect
+            {
+                sched.on_worker(
+                    now(second),
+                    *worker,
+                    WorkerEvent::Accept {
+                        attempt_id: attempt_id.clone(),
+                    },
+                    &mut Effects::new(),
+                );
+            }
+        }
+    }
+
+    /// Admits `request` at `second` and acknowledges its attempt when it is assigned.
+    fn admit_accepted(
+        sched: &mut Scheduler,
+        second: u64,
+        request: AdmissionRequest,
+    ) -> OperationKey {
+        let mut out = Effects::new();
+        let operation = sched
+            .execute(now(second), request, &mut out)
+            .expect("admitted");
+        accept_assigned(sched, second, &out);
+        operation
+    }
+
+    /// The worker and attempt id of `operation`'s active attempt.
+    fn running_attempt(sched: &Scheduler, operation: OperationKey) -> (WorkerKey, AttemptId) {
+        let attempts = sched.attempts();
+        let attempt = attempts
+            .get(attempts.active_for_operation(operation).expect("running"))
+            .expect("attempt");
+        (attempt.worker, attempt.id.clone())
+    }
+
+    /// Reports `operation`'s attempt ended by `termination` with `usage`, returning the effects
+    /// after acknowledging what they assign.
+    fn report_executed(
+        sched: &mut Scheduler,
+        second: u64,
+        operation: OperationKey,
+        (usage, termination): (AttemptUsage, Termination),
+    ) -> Effects {
+        let (worker, attempt_id) = running_attempt(sched, operation);
+        let mut out = Effects::new();
+        sched.on_worker(
+            now(second),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id,
+                usage,
+                termination,
+                side_channel_memory_failure: false,
+            }),
+            &mut out,
+        );
+        accept_assigned(sched, second, &out);
+        out
+    }
+
+    /// Reports `operation`'s attempt ended by `termination` at 1 GiB peaks, then uploaded,
+    /// returning both events' effects after acknowledging what they assign.
+    fn finish(
+        sched: &mut Scheduler,
+        second: u64,
+        operation: OperationKey,
+        termination: Termination,
+    ) -> Effects {
+        let (worker, attempt_id) = running_attempt(sched, operation);
+        let usage = exit_usage(Bytes::gib(1), Bytes::gib(1));
+        let mut out = report_executed(sched, second, operation, (usage, termination));
+        let completed = complete_ok(sched, second, worker, attempt_id);
+        accept_assigned(sched, second, &completed);
+        for effect in &completed {
+            out.push(effect.clone());
+        }
+        out
+    }
+
+    #[test]
+    fn a_lowered_history_under_a_held_head_reprojects_its_shadow() {
+        for lowered in [Lowered::Memory, Lowered::Disk] {
+            history_lowered_under_a_held_head(lowered, Fill::Beside);
+        }
+    }
+
+    #[test]
+    fn a_lowered_history_under_a_held_head_bounds_a_lease_in_its_way() {
+        for lowered in [Lowered::Disk, Lowered::Memory] {
+            history_lowered_under_a_held_head(lowered, Fill::InTheWay);
+        }
+    }
+
+    /// One run of [`history_lowered_under_a_held_head`] before its history changes.
+    struct HeldHead {
+        sched: Scheduler,
+        second: u64,
+        /// The aarch64 `//app:bin` operation whose natural exit lowers the family's p95.
+        low_peak: OperationKey,
+        long: OperationKey,
+        short: OperationKey,
+        head: OperationKey,
+        fill: OperationKey,
+        sibling: OperationKey,
+        x86: WorkerKey,
+        entry: QueueKey,
+    }
+
+    /// The `//app:bin` family's p95 is a kill's high peak, and an aarch64 `//app:bin` operation
+    /// runs on the aarch64 worker. On the x86 worker a 100 s and a 20 s blocker
+    /// run, an x86 `//app:bin` head fitted from the high p95 holds the worker until both end, a
+    /// fill is leased to that shadow, and a younger x86 `//app:bin` sibling queues.
+    fn held_head(lowered: Lowered, fill_fit: Fill) -> HeldHead {
+        let mut sched = x86_and_arm();
+        let second = 10;
+        for (target, runtime_secs) in [("//app:b100", 100), ("//app:b20", 20), ("//app:fill", 50)] {
+            learn_runtime(&mut sched, second, target, runtime_secs);
+        }
+        let family = crate::sketch::SketchKey::for_attempt(Some("//app:bin"), Some("Rustc"), "");
+        for observation in lowered.history(second) {
+            let sketch = sched.learned.histories_mut().resource_mut();
+            assert!(sketch.observe(
+                family.clone(),
+                &observation,
+                &mut crate::sketch::OperationPeaks::default(),
+            ));
+        }
+        let low_peak = admit_accepted(&mut sched, second, arm_request("operations/low-peak"));
+        let [long_size, short_size, fill_size] = lowered.sizes(fill_fit);
+        let long = admit_accepted(
+            &mut sched,
+            second,
+            targeted_request("operations/b100", "//app:b100", 100, long_size),
+        );
+        let short = admit_accepted(
+            &mut sched,
+            second,
+            targeted_request("operations/b20", "//app:b20", 100, short_size),
+        );
+        let head = admit_accepted(
+            &mut sched,
+            second,
+            exec_req("operations/head", b"head", 100),
+        );
+        let fill = admit_accepted(
+            &mut sched,
+            second,
+            targeted_request("operations/fill", "//app:fill", 10, fill_size),
+        );
+        let sibling = admit_accepted(
+            &mut sched,
+            second,
+            exec_req("operations/sibling", b"sibling", 100),
+        );
+        let x86 = running_attempt(&sched, long).0;
+        let op = sched.operations().get(head).expect("head");
+        let entry = QueueKey::new(op.priority, op.seq, head);
+        HeldHead {
+            sched,
+            second,
+            low_peak,
+            long,
+            short,
+            head,
+            fill,
+            sibling,
+            x86,
+            entry,
+        }
+    }
+
+    impl HeldHead {
+        /// The lowered resource of `operation`'s reservation.
+        fn fitted(&self, lowered: Lowered, operation: OperationKey) -> Bytes {
+            let op = self.sched.operations().get(operation).expect("op");
+            lowered.of(op.reservation)
+        }
+
+        /// The fill's lease deadline, if it holds one.
+        fn lease(&self) -> Option<Tick> {
+            let attempts = self.sched.attempts();
+            attempts
+                .get(attempts.active_for_operation(self.fill).expect("fill runs"))
+                .and_then(crate::Attempt::backfill_lease)
+                .map(|lease| lease.shadow)
+        }
+
+        /// The tick `secs` after admission.
+        fn at(&self, secs: u64) -> Tick {
+            now(self.second).tick + Duration::from_secs(secs)
+        }
+
+        /// The worker `operation`'s hold pins on the x86 fleet.
+        fn held(&self, operation: OperationKey) -> Option<WorkerKey> {
+            let op = self.sched.operations().get(operation).expect("op");
+            let entry = QueueKey::new(op.priority, op.seq, operation);
+            self.sched.queue().held_by(0, entry)
+        }
+    }
+
+    /// The aarch64 operation's natural exit is the family's 20th sample, so its p95 falls from
+    /// the kill to the natural peaks. Refitted at `Executed`, the head fits once the 20 s blocker
+    /// ends, so its shadow and the fill's lease move there, the hold stays, the head starts at
+    /// the new shadow, and the sibling succeeds its hold and starts once the 100 s blocker ends.
+    fn history_lowered_under_a_held_head(lowered: Lowered, fill_fit: Fill) {
+        let mut run = held_head(lowered, fill_fit);
+        let case = format!("{lowered:?} with the fill {fill_fit:?}");
+        let high = run.fitted(lowered, run.sibling);
+        assert!(
+            run.fitted(lowered, run.head) == high && high > lowered.high(),
+            "{case}: the head and the sibling are fitted from the kill: {high:?}"
+        );
+        assert_eq!(
+            run.held(run.head),
+            Some(run.x86),
+            "{case}: the head holds x86"
+        );
+        assert_eq!(
+            run.sched.queue().backfill_shadow(0, run.entry),
+            Some(run.at(100)),
+            "{case}: at the kill's p95 the head needs both blockers gone"
+        );
+        assert_eq!(
+            run.lease(),
+            Some(run.at(100)),
+            "{case}: the fill is leased to that shadow"
+        );
+        lower_the_history(&mut run, lowered, &case);
+        start_the_head(&mut run, fill_fit, &case);
+        let freed = finish(
+            &mut run.sched,
+            run.second + 110,
+            run.long,
+            Termination::Exited,
+        );
+        assert!(
+            assigns(&freed, run.sibling),
+            "{case}: the sibling starts once x86 has room"
+        );
+    }
+
+    /// Reports the aarch64 operation's natural exit and checks the refit it triggers at
+    /// `Executed`.
+    fn lower_the_history(run: &mut HeldHead, lowered: Lowered, case: &str) {
+        let out = report_executed(
+            &mut run.sched,
+            run.second + 5,
+            run.low_peak,
+            (Lowered::low(), Termination::Exited),
+        );
+        let refitted = run.fitted(lowered, run.head);
+        assert!(
+            refitted < lowered.high() && run.fitted(lowered, run.sibling) == refitted,
+            "{case}: the head and its sibling follow the history down: {refitted:?}"
+        );
+        assert!(
+            !assigns(&out, run.head) && !assigns(&out, run.sibling),
+            "{case}: both still need the 20 s blocker gone"
+        );
+        assert_eq!(
+            run.held(run.head),
+            Some(run.x86),
+            "{case}: the refit keeps the hold"
+        );
+        assert_eq!(
+            run.sched.queue().backfill_shadow(0, run.entry),
+            Some(run.at(20)),
+            "{case}: the shadow is projected again for the refitted head"
+        );
+        assert_eq!(
+            run.lease(),
+            Some(run.at(20)),
+            "{case}: the fill's lease ends by the new shadow"
+        );
+    }
+
+    /// Ends the 20 s blocker and, when the fill is in the way, revokes it at the new shadow;
+    /// the head starts and the sibling succeeds its hold.
+    fn start_the_head(run: &mut HeldHead, fill_fit: Fill, case: &str) {
+        let second = run.second + 20;
+        let ended = finish(&mut run.sched, second, run.short, Termination::Exited);
+        let started = match fill_fit {
+            Fill::Beside => ended,
+            Fill::InTheWay => {
+                assert!(
+                    !assigns(&ended, run.head),
+                    "{case}: the fill still holds the head's room"
+                );
+                let mut revoked = Effects::new();
+                run.sched.on_timer(now(second), &mut revoked);
+                assert!(
+                    revoked.iter().any(|effect| matches!(
+                        effect,
+                        Effect::BackfillPreemptions {
+                            reason: BackfillStop::Shadow,
+                            ..
+                        }
+                    )),
+                    "{case}: the fill is revoked at the new shadow"
+                );
+                finish(&mut run.sched, second + 1, run.fill, Termination::Cancelled)
+            }
+        };
+        assert!(
+            assigns(&started, run.head),
+            "{case}: the head starts at its new shadow"
+        );
+        assert_eq!(
+            run.sched.queue().held_by(0, run.entry),
+            None,
+            "{case}: the hold ends by dispatch"
+        );
+        assert_eq!(
+            run.held(run.sibling),
+            Some(run.x86),
+            "{case}: the queued sibling takes over the hold"
+        );
+        if fill_fit == Fill::Beside {
+            assert_eq!(
+                run.lease(),
+                Some(run.at(20)),
+                "{case}: the successor's lease never moves later"
+            );
+        }
     }
 
     #[test]
