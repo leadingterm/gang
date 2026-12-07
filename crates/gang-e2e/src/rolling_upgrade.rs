@@ -29,8 +29,11 @@ use crate::system::{Probe, Variant};
 use crate::upgrade_credentials::ColdHelpers;
 use crate::upgrade_evidence::BuildEvidence;
 use crate::upgrade_fixture::ReleaseFixture;
+use gang_wire::routes::GET_SERVER;
+
 use crate::upgrade_probe::{
-    Availability, DirectTarget, probe_authentication, probe_capabilities, probe_refusal,
+    Availability, DirectTarget, probe_authentication, probe_authentication_at_endpoint,
+    probe_capabilities, probe_refusal,
 };
 
 const PROBES: [Probe; 8] = [
@@ -223,8 +226,14 @@ struct HeldDrainWitness {
     started: Duration,
     finished: Duration,
     deadline: Duration,
+    /// What a route that needs leadership answered: a complete not-started `503`.
     refusal: Option<(u16, bool)>,
     refusal_required: bool,
+    /// What token issuance answered: status, not-started marker, and whether a token came back.
+    authentication: (u16, bool, bool),
+    /// Whether the original controller runs a build that serves token issuance without
+    /// leadership. A published N-1 build refuses it like every other route.
+    authentication_served: bool,
     controller_pid: u32,
     before: HeldState,
     after: HeldState,
@@ -237,20 +246,31 @@ impl HeldDrainWitness {
             && self.after.valid()
             && self.owner_rechecked
             && (!self.refusal_required || self.refusal == Some((503, true)))
+            && self.authentication == self.expected_authentication()
             && self.controller_pid != 0
             && self.started < self.finished
             && self.finished <= self.deadline
             && self.finished < released
     }
 
+    fn expected_authentication(&self) -> (u16, bool, bool) {
+        if self.authentication_served {
+            (200, false, true)
+        } else {
+            (503, true, false)
+        }
+    }
+
     fn receipt(&self) -> String {
         format!(
-            "held witness start/end/deadline={:?}/{:?}/{:?}, direct refusal={:?}, refusal required={}, original controllerPID={}, held before-launch/after-health={:?}/{:?}, successor healthy owner rechecked={}",
+            "held witness start/end/deadline={:?}/{:?}/{:?}, direct refusal={:?}, refusal required={}, direct authentication (status, not-started, token)={:?} served by original={}, original controllerPID={}, held before-launch/after-health={:?}/{:?}, successor healthy owner rechecked={}",
             self.started,
             self.finished,
             self.deadline,
             self.refusal,
             self.refusal_required,
+            self.authentication,
+            self.authentication_served,
             self.controller_pid,
             self.before,
             self.after,
@@ -273,6 +293,9 @@ struct Handoff<'a> {
     before_transition: Option<HeldState>,
     applied: Instant,
     continuity_observed: bool,
+    /// Whether the original controller's build serves token issuance without leadership: true
+    /// unless the original is a published release from before it did.
+    authentication_served: bool,
 }
 
 impl Handoff<'_> {
@@ -344,10 +367,17 @@ fn held_drain(
         &handoff.client.endpoint,
         &handoff.client.credentials,
         target,
-        body,
+        GET_SERVER.template,
         remaining_budget(start, budget)?.min(settings.upgrade_probe_timeout),
     )?;
     let refusal = Some((response.status, response.marker));
+    let issuance = probe_authentication(
+        &handoff.client.endpoint,
+        &handoff.client.credentials,
+        target,
+        body,
+        remaining_budget(start, budget)?.min(settings.upgrade_probe_timeout),
+    )?;
     monitor.mint_pair()?;
     handoff
         .client
@@ -359,6 +389,8 @@ fn held_drain(
         deadline: start.duration_since(handoff.applied) + budget,
         refusal,
         refusal_required: true,
+        authentication: (issuance.status, issuance.marker, issuance.issued),
+        authentication_served: handoff.authentication_served,
         controller_pid: cluster.controller_pid(0)?,
         before,
         after,
@@ -1162,9 +1194,9 @@ impl Upgrade<'_> {
                         )),
                         Ok(_) => client,
                     })
-                    .and_then(|commands| result.map(|mut checks| {
+                    .and_then(|(commands, unreached)| result.map(|mut checks| {
                         checks.push(Check::passed(format!(
-                            "config-only: {commands} uncached protected GangCli get commands sampled before, across and after refresh at installed authentication-budget cadence; zero command failures; existing client retries only; original rc/session/bound proof reused; original raw availability sampling remains separate"
+                            "config-only: {commands} uncached protected GangCli get commands sampled before, across and after refresh at installed authentication-budget cadence, each round with one raw session:authenticate request that no controller refused (no 503, no not-started marker); zero command failures and {unreached} raw requests without any HTTP answer; existing client retries only; original rc/session/bound proof reused; original raw availability sampling remains separate"
                         )));
                         checks.push(Check::passed(format!(
                             "config-only count-one refresh: actual pinned selectors {:?}->{:?}; exact installed seed maximum 1 -> promoted maximum 2, only deployed input delta; same canonical controller executable; offline SSM/IAM retention model, real local processes",
@@ -1187,7 +1219,7 @@ impl Upgrade<'_> {
         &self,
         stopped: &mpsc::Receiver<()>,
         ready: mpsc::SyncSender<()>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         let stack = self.cluster.stack();
         let root = stack.placement().root().join("continuity-credentials");
         let configuration = fs::read_to_string(self.cluster.release_config_path(0)?)
@@ -1196,7 +1228,10 @@ impl Upgrade<'_> {
             &configuration,
             stack.settings().upgrade_probe_interval,
         )?;
-        let mint = || {
+        // Raw token requests that got no HTTP answer at all; reported, never a verdict, because
+        // the endpoint's connection handling is not what this witness is about.
+        let mut unreached = 0;
+        let mut mint = || {
             self.client.assert_original_rc()?;
             if ColdHelpers::session_bytes(stack.gang_cli(), &self.client.endpoint)?
                 != self.client.original_session
@@ -1216,6 +1251,26 @@ impl Upgrade<'_> {
             .map_err(E2eError::system_from(
                 "continuous protected cold credential pair",
             ))?;
+            // The same proof, once, straight at the issuance route through the endpoint: no client
+            // retry stands between this request and a refusal, so any controller that refuses
+            // issuance while it yields or waits is seen here. The handover must not show one.
+            match probe_authentication_at_endpoint(
+                &self.client.endpoint,
+                &self.client.credentials,
+                ColdHelpers::proof_request(stack.gang_cli(), &self.client.endpoint)?,
+                stack.settings().upgrade_probe_timeout,
+            ) {
+                Ok(issuance)
+                    if (issuance.status, issuance.marker, issuance.issued)
+                        == (200, false, true) => {}
+                Ok(issuance) => {
+                    return Err(E2eError::system(format!(
+                        "a raw token request was not served during the handover: status={} not-started={} token={}",
+                        issuance.status, issuance.marker, issuance.issued
+                    )));
+                }
+                Err(_) => unreached += 1,
+            }
             Ok(())
         };
         let mut commands = 0;
@@ -1231,7 +1286,7 @@ impl Upgrade<'_> {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // A final fresh pair is launched after all old-exit and post-build observations.
                     mint()?;
-                    return Ok(commands + 2);
+                    return Ok((commands + 2, unreached));
                 }
             }
         }
@@ -1302,6 +1357,7 @@ impl Upgrade<'_> {
             before_transition: None,
             applied: Instant::now(),
             continuity_observed: false,
+            authentication_served: self.releases.mode != Refresh::ReleaseUpgrade,
         };
         if context.old_identity.is_some() {
             let (_, before) = context.observe_held(&self.cluster)?;
@@ -2040,6 +2096,8 @@ mod tests {
                 deadline: Duration::from_millis(8090),
                 refusal: Some((503, true)),
                 refusal_required: true,
+                authentication: (200, false, true),
+                authentication_served: true,
                 controller_pid: 42,
                 before: state,
                 after: state,
@@ -2096,6 +2154,33 @@ mod tests {
             let mut drain = credential_drain();
             mutate(held_evidence(&mut drain));
             assert!(!drain_credentials_ok(&drain, Duration::from_secs(4)));
+        }
+    }
+
+    /// An original that serves token issuance without leadership must be seen to issue a token
+    /// while it refuses leader-only routes; a published N-1 original must be seen to refuse it.
+    #[test]
+    fn held_drain_requires_the_original_to_serve_or_refuse_issuance_as_its_build_does() {
+        let cases: [(bool, (u16, bool, bool), bool); 8] = [
+            (true, (200, false, true), true),
+            (true, (503, true, false), false),
+            (true, (200, false, false), false),
+            (true, (200, true, true), false),
+            (false, (503, true, false), true),
+            (false, (200, false, true), false),
+            (false, (503, false, false), false),
+            (false, (401, false, false), false),
+        ];
+        for (served, authentication, accepted) in cases {
+            let mut drain = credential_drain();
+            let witness = held_evidence(&mut drain);
+            witness.authentication_served = served;
+            witness.authentication = authentication;
+            assert_eq!(
+                drain_credentials_ok(&drain, Duration::from_secs(4)),
+                accepted,
+                "served={served} authentication={authentication:?}"
+            );
         }
     }
 

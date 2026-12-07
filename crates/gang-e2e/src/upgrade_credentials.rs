@@ -84,8 +84,9 @@ impl ColdHelpers {
         Ok([self.mint(0)?, self.mint(1)?])
     }
 
-    /// Paces two uncached authentication requests within the installed caller/shared budgets.
-    /// This is test traffic pacing, not a handover wait or a retry after any failure.
+    /// Paces three uncached authentication requests, the two cold commands and one raw probe of
+    /// the issuance route, within the installed caller/shared budgets. This is test traffic
+    /// pacing, not a handover wait or a retry after any failure.
     pub(crate) fn continuity_interval(
         configuration: &str,
         probe_interval: Duration,
@@ -108,7 +109,7 @@ impl ColdHelpers {
                 .refill_interval
                 .get()
                 .max(limits.global.refill_interval.get())
-                .saturating_mul(2),
+                .saturating_mul(3),
         ))
     }
 
@@ -671,9 +672,9 @@ mod tests {
                 .client
                 .refill_interval
                 .get()
-                .saturating_mul(2),
+                .saturating_mul(3),
         );
-        for (client, global, expected) in [("3s", "1s", 6), ("1s", "5s", 10)] {
+        for (client, global, expected) in [("3s", "1s", 9), ("1s", "5s", 15)] {
             let configuration = format!(
                 "[server.rate_limit.client]\nburst=30\nrefill_interval='{client}'\n\
                  [server.rate_limit.global]\nburst=500\nrefill_interval='{global}'"
