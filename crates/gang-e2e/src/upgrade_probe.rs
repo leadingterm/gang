@@ -35,10 +35,12 @@ pub(crate) struct DirectTarget {
     pub proxy_protocol_v2: bool,
 }
 
-/// Secret-free status and admission marker of one complete authentication response.
+/// Secret-free status and admission marker of one complete authentication response, and whether
+/// it carried a bearer token (the token itself is never kept).
 pub(crate) struct AuthenticationObservation {
     pub(crate) status: u16,
     pub(crate) marker: bool,
+    pub(crate) issued: bool,
 }
 
 struct DirectExchange {
@@ -50,6 +52,7 @@ struct DirectReply {
     status: u16,
     headers: http::HeaderMap,
     trailers: http::HeaderMap,
+    body: Vec<u8>,
 }
 
 /// Observes status and the exact admission marker after the complete response body and trailers.
@@ -71,22 +74,57 @@ pub(crate) fn probe_authentication(
     Ok(AuthenticationObservation {
         status: reply.status,
         marker: refusal_marker(&reply.headers),
+        issued: issued_token(&reply),
     })
 }
 
-/// Requires a complete, explicitly not-started HTTP 503 on the original public listener.
+/// [`probe_authentication`] through the endpoint's own address, the way a client reaches it.
+pub(crate) fn probe_authentication_at_endpoint(
+    endpoint: &Url,
+    credentials: &Credentials,
+    body: Bytes,
+    timeout: Duration,
+) -> Result<AuthenticationObservation> {
+    let address = endpoint
+        .socket_addrs(|| None)
+        .map_err(E2eError::io("resolving the endpoint address"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| E2eError::system("endpoint has no address"))?;
+    probe_authentication(
+        endpoint,
+        credentials,
+        DirectTarget {
+            address,
+            proxy_protocol_v2: false,
+        },
+        body,
+        timeout,
+    )
+}
+
+/// Whether `reply` is a successful token issuance.
+fn issued_token(reply: &DirectReply) -> bool {
+    reply.status == 200
+        && !refusal_marker(&reply.headers)
+        && serde_json::from_slice::<gang_wire::AuthenticateResponse>(&reply.body)
+            .is_ok_and(|response| !response.token.expose().is_empty())
+}
+
+/// Requires a complete, explicitly not-started HTTP 503 from a route that needs leadership, on
+/// the original public listener. `path` is a `GET` of the public API.
 pub(crate) fn probe_refusal(
     endpoint: &Url,
     credentials: &Credentials,
     target: DirectTarget,
-    body: Bytes,
+    path: &str,
     timeout: Duration,
 ) -> Result<AuthenticationObservation> {
     let reply = direct_probe(
         endpoint,
         credentials,
         target,
-        authentication_exchange(endpoint, body)?,
+        public_exchange(endpoint, credentials, path)?,
         timeout,
     )?;
     decode_refusal(&reply)
@@ -105,6 +143,7 @@ fn decode_refusal(reply: &DirectReply) -> Result<AuthenticationObservation> {
     Ok(AuthenticationObservation {
         status: reply.status,
         marker: true,
+        issued: false,
     })
 }
 
@@ -337,11 +376,13 @@ async fn receive_direct(
         status: parts.status.as_u16(),
         headers: parts.headers,
         trailers: http::HeaderMap::new(),
+        body: Vec::new(),
     };
     let mut size = 0;
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(direct_h2_error("reading direct probe response"))?;
         size = direct_response_size(size, chunk.len())?;
+        reply.body.extend_from_slice(&chunk);
         body.flow_control()
             .release_capacity(chunk.len())
             .map_err(direct_h2_error("releasing direct probe flow control"))?;
@@ -874,6 +915,38 @@ mod tests {
             "secret-marker",
         ] {
             assert!(!rendered.contains(secret));
+        }
+    }
+
+    fn reply(status: u16, marker: Option<&str>, body: &str) -> DirectReply {
+        let mut headers = http::HeaderMap::new();
+        if let Some(marker) = marker {
+            headers.insert(
+                REQUEST_NOT_STARTED_HEADER,
+                http::HeaderValue::from_str(marker).expect("a header value"),
+            );
+        }
+        DirectReply {
+            status,
+            headers,
+            trailers: http::HeaderMap::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn issuance_needs_a_served_response_that_carries_a_token() {
+        let token = r#"{"token":"abc","lifetime":"600s"}"#;
+        for (reply, issued) in [
+            (reply(200, None, token), true),
+            (reply(200, Some("true"), token), false),
+            (reply(503, Some("true"), token), false),
+            (reply(200, None, r#"{"token":"","lifetime":"600s"}"#), false),
+            (reply(200, None, "not json"), false),
+            (reply(200, None, ""), false),
+            (reply(401, None, token), false),
+        ] {
+            assert_eq!(issued_token(&reply), issued, "{}", reply.status);
         }
     }
 

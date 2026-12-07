@@ -70,6 +70,59 @@ async fn controller_gates_preserve_lapse_admission_and_old_worker_store_drain_io
     assert_readiness_admission(&gates, false).await;
 }
 
+/// A controller that does not hold leadership, whether yielding or still passive, serves token
+/// issuance and refuses everything else before its handler, on both listeners' gates.
+#[tokio::test]
+async fn a_controller_without_leadership_serves_only_token_issuance() {
+    let harness = Harness::anonymous(HarnessOptions::default());
+    let readiness = crate::health::Readiness::default();
+    let public = harness.gate.clone().with_readiness(readiness.clone());
+    let worker = crate::gate::Gate::worker(harness.core.clone()).with_readiness(readiness);
+    let mut issuance = cookie_parts("POST", "/v1/session:authenticate", None, None);
+
+    let admitted = public
+        .admit(RequestScope::Controller, &Peer::default(), &mut issuance)
+        .await;
+
+    assert!(
+        matches!(admitted, Ok(GateDecision::Admit(_))),
+        "{admitted:?}"
+    );
+    for (method, path) in [
+        ("GET", "/v1/session:authenticate"),
+        ("GET", "/v1/server"),
+        ("GET", "/v1/session"),
+        ("POST", "/v1/certificates"),
+        ("POST", "/v1/deviceAuthorizations"),
+        ("POST", "/v1/deviceAuthorizations/BCDF-GHJK:redeem"),
+        ("POST", "/v1/principals/example-idp%3Aalice:revoke"),
+        ("GET", "/v1/state"),
+        ("POST", EXECUTE_PATH),
+        ("GET", "/ui/"),
+    ] {
+        let mut parts = cookie_parts(method, path, None, None);
+        let refused = public
+            .admit(RequestScope::Controller, &Peer::default(), &mut parts)
+            .await;
+        assert!(
+            matches!(refused, Ok(GateDecision::NotLeading)),
+            "{method} {path}: {refused:?}"
+        );
+    }
+    let mut on_worker_listener = cookie_parts("POST", "/v1/session:authenticate", None, None);
+    let refused = worker
+        .admit(
+            RequestScope::Controller,
+            &Peer::default(),
+            &mut on_worker_listener,
+        )
+        .await;
+    assert!(
+        matches!(refused, Ok(GateDecision::NotLeading)),
+        "the worker listener issues no tokens: {refused:?}"
+    );
+}
+
 async fn assert_worker_store_admission(gates: &[impl RequestGate], promoted: bool) {
     for (index, gate) in gates.iter().enumerate() {
         let mut parts = cookie_parts(

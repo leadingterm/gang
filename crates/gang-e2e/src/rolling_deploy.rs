@@ -236,7 +236,7 @@ fn idle_replacement(cluster: &Cluster<'_>) -> Result<Vec<Check>> {
                 &stack.endpoint()?,
                 &credentials,
                 cluster.controller_public_target(old)?,
-                bytes::Bytes::from_static(b"{}"),
+                gang_wire::routes::GET_SERVER.template,
                 stack.settings().handshake_timeout,
             )?;
             cluster.observe_yielded_controller(old, original_pid)?;
