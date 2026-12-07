@@ -121,6 +121,14 @@ runs:
         [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
         mv -T -- "$combined" "$BAZEL_CACHE_SNAPSHOT"
         echo 'has-snapshot=true' >> "$GITHUB_OUTPUT"
+    - name: Retire caches that no job can restore
+      if: steps.prepare.outputs.has-snapshot == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
+      run: bash tools/ci-cache-retention.sh purge "$GITHUB_REF" "$BAZEL_CACHE_PREFIX" "$BAZEL_DISK_CACHE_KEY" "$SNAPSHOT_BUDGET" | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Admit cache replacement
       id: admit
       if: steps.prepare.outputs.has-snapshot == 'true'

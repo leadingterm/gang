@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-(( $# == 5 )) || { echo 'Usage: ci-cache-retention.sh admit|replace|reject REF PREFIX KEY BUDGET' >&2; exit 2; }
+(( $# == 5 )) || { echo 'Usage: ci-cache-retention.sh purge|admit|replace|reject REF PREFIX KEY BUDGET' >&2; exit 2; }
 operation=$1 ref=$2 prefix=$3 key=$4 budget=$5
 [[ $key == "$prefix"?* && $budget =~ ^[1-9][0-9]{0,9}$ ]] && (( budget <= 2250000000 )) || exit 2
 [[ $ref == refs/heads/main && $prefix =~ ^bazel-v3-linux-(x86_64-Linux-X64|arm64-Linux-ARM64)-(fastbuild|opt)-default-$ ]] || exit 2
@@ -21,19 +21,28 @@ owned_total() {
 }
 owned=$(owned_total "$entries")
 superseded=$(jq -c --arg ref "$ref" --arg prefix "$prefix" --arg key "$key" '
-  ($prefix | sub("-opt-default-$"; "-default-")) as $legacy |
-  [.[] | select(.ref == $ref and .key != $key and
-    ((.key | startswith($prefix)) or
-     ($legacy != $prefix and (.key | startswith($legacy)))))] | sort_by(.id)
+  [.[] | select(.ref == $ref and .key != $key and (.key | startswith($prefix)))] | sort_by(.id)
 ' <<< "$entries")
 old_bytes=$(entries_total "$superseded")
 replacement_budget=9750000000
 steady_budget=7500000000
 
+# A Bazel cache key that names neither compilation mode is from before the mode joined the key (#152): no job
+# restores it, and while it stays it can fill the budget so that no new generation is ever admitted.
+unrestorable=$(jq -c --arg ref "$ref" '
+  [.[] | select(.ref == $ref and (.key | startswith("bazel-v3-")) and ((.key | test("-(fastbuild|opt)-default-")) | not))] | sort_by(.id)
+' <<< "$entries")
+
 published=$(jq -c --arg ref "$ref" --arg key "$key" \
   '[.[] | select(.ref == $ref and .key == $key)]' <<< "$entries")
 
 case $operation in
+  purge)
+    while IFS=$'\t' read -r cache_id size; do
+      gh api --method DELETE "repos/$GH_REPO/actions/caches/$cache_id" --silent
+      printf 'Retired unrestorable cache ID %s (%s bytes)\n' "$cache_id" "$size"
+    done < <(jq -r '.[] | [.id, .size_in_bytes] | @tsv' <<< "$unrestorable")
+    ;;
   admit)
     printf 'Cache admission: repository=%s owned=%s incoming_cap=%s superseded=%s\n' "$total" "$owned" "$budget" "$old_bytes"
     if [[ $published != '[]' ]] || (( total + budget > replacement_budget || owned + budget - old_bytes > steady_budget )); then
