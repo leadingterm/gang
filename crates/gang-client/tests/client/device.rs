@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gang_client::{ClientError, InteractiveLogin, LocalBrowser};
-use gang_clock::Timestamp;
+use gang_clock::{Clock, Timestamp};
 use gang_wire::{Authentication, DeviceLogin};
 
 use super::support::{ConsoleMode, Harness, START, base64url, google, provider};
@@ -76,6 +76,37 @@ async fn device_login_without_a_browser_polls_until_approved() {
         "device-refresh"
     );
     assert!(h.home.token_file().exists());
+}
+
+#[tokio::test]
+async fn device_token_counts_as_issued_when_its_redemption_was_sent() {
+    let h = Harness::start_plain(ConsoleMode::Silent, device_info()).await;
+    h.server.device_answers(&[(200, None)]);
+    let (entered, release) = h.server.hold_next_mint();
+    let (result, sent_at) = tokio::join!(login(&h, LocalBrowser::Unavailable), async {
+        h.server.wait_device_calls(1).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        h.clock.advance(Duration::from_secs(5));
+        entered.notified().await;
+        let sent_at = h.clock.wall();
+        h.clock.advance(Duration::from_secs(3));
+        release.notify_one();
+        sent_at
+    });
+
+    let _logged = result.expect("device login succeeds");
+
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.home.token_file()).expect("read stored token"))
+            .expect("the stored token is JSON");
+    assert_eq!(stored["issued_at"], sent_at.as_unix_millis());
+    assert_eq!(
+        stored["expires_at"],
+        sent_at.as_unix_millis() + 600_000,
+        "the three seconds the server took are not part of the token's life"
+    );
 }
 
 #[tokio::test]

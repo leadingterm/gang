@@ -557,7 +557,8 @@ async fn dispatch(
         return route_not_found();
     };
     let id = id.as_deref();
-    if *route == routes::AUTHENTICATE_SESSION {
+    if *route == routes::AUTHENTICATE_SESSION || route.id == routes::REDEEM_DEVICE_AUTHORIZATION.id
+    {
         let gate = shared.lock().mint_gate.take();
         if let Some((entered, release)) = gate {
             entered.notify_one();

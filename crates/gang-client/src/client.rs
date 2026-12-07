@@ -51,7 +51,12 @@ enum LoginOutcome {
     /// A browser returned an identity-provider grant.
     Interactive(LoginGrant),
     /// The server redeemed a device authorization.
-    Device(AuthenticateResponse),
+    Device {
+        /// The server's answer.
+        response: AuthenticateResponse,
+        /// When the successful redemption was sent.
+        requested_at: Timestamp,
+    },
 }
 
 /// An interactive login through a browser, in the server's identity-provider list.
@@ -191,15 +196,15 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 tokio::select! {
                     result = &mut browser => match result {
                         Ok(grant) => LoginOutcome::Interactive(grant),
-                        Err(_) => LoginOutcome::Device(poll.await?),
+                        Err(_) => poll.await?,
                     },
                     result = &mut poll => match result {
-                        Ok(response) => LoginOutcome::Device(response),
+                        Ok(outcome) => outcome,
                         Err(_) => LoginOutcome::Interactive(browser.await?),
                     },
                 }
             } else {
-                LoginOutcome::Device(poll.await?)
+                poll.await?
             }
         } else {
             LoginOutcome::Interactive(Box::pin(self.loopback_login(&name, &logins, true)).await?)
@@ -226,7 +231,10 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 let stored = response_token(&session, response, requested_at);
                 (session, stored, Some(grant.proof), grant.refresh_token)
             }
-            LoginOutcome::Device(mut response) => {
+            LoginOutcome::Device {
+                mut response,
+                requested_at,
+            } => {
                 let refresh = response
                     .refresh_token
                     .take()
@@ -238,7 +246,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                     provider: name.clone(),
                     kind: SessionKind::Device,
                 };
-                let stored = response_token(&session, response, self.clock.wall());
+                let stored = response_token(&session, response, requested_at);
                 (session, stored, None, Some(refresh))
             }
         };
@@ -291,7 +299,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     }
 
     /// Creates and polls a device authorization until approval or expiry.
-    async fn device_login(&self, api: &ServerApi) -> Result<AuthenticateResponse, ClientError> {
+    async fn device_login(&self, api: &ServerApi) -> Result<LoginOutcome, ClientError> {
         let started = self.clock.monotonic();
         let operation = async {
             let authorization = api.create_device_authorization().await?;
@@ -313,6 +321,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 let mut delay = authorization.poll_interval;
                 loop {
                     self.clock.sleep(delay).await;
+                    let requested_at = self.clock.wall();
                     match api.redeem_device_authorization(code, secret).await {
                         Err(ClientError::AuthorizationPending) => {
                             delay = authorization.poll_interval;
@@ -320,7 +329,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                         Err(ClientError::RateLimited { retry_after }) => {
                             delay = retry_after.unwrap_or(authorization.poll_interval);
                         }
-                        result => return result,
+                        result => {
+                            return result.map(|response| LoginOutcome::Device {
+                                response,
+                                requested_at,
+                            });
+                        }
                     }
                 }
             };
