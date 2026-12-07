@@ -5,7 +5,7 @@
 //! restored from persisted records, driven synchronously during execution, and returned via
 //! [`Scheduler::into_learned`](crate::Scheduler::into_learned) for post-drain persistence flushes.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use gang_clock::Timestamp;
 use gang_config::{ActionsConfig, ScalingConfig};
@@ -42,7 +42,7 @@ impl Learned {
             reserve_cpu: true,
             reserve_memory: true,
             reserve_disk: true,
-            min_cpu_millicores: u64::from(actions.cpu.min_reservation_millicores.get()),
+            min_cpu_millicores: NonZeroU64::from(actions.cpu.min_reservation_millicores),
         };
         let resource = ResourceSketch::for_actions(policy, actions);
         let durations = ActionDurations::new(actions.history_keys, actions.history_window);

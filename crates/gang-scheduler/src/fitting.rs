@@ -8,7 +8,7 @@ use gang_types::{
     ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
 };
 
-use crate::sketch::{MemoryDemand, ResourceSketch, SketchKey};
+use crate::sketch::{Entry, LiveUsage, MemoryDemand, ResourceSketch, SketchKey};
 
 /// Immutable original client resource floors extracted at admission time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -310,8 +310,8 @@ impl LearnedBounds {
     }
 }
 
-/// Resolves each dimension across exact keys. Actions without exact history use sibling CPU
-/// and cold-start defaults (§5.3 step 4).
+/// Resolves each dimension across exact keys, with no attempt running. Actions without exact
+/// history use sibling CPU and cold-start defaults (§5.3 step 4).
 #[must_use]
 pub fn lookup_learned_or_cold_start(
     sketch: &mut ResourceSketch,
@@ -338,7 +338,8 @@ pub fn lookup_learned_or_cold_start(
     .resources
 }
 
-/// Resolves history using the current eligible ceiling without changing shared measurements.
+/// Resolves history, with no attempt running, using the current eligible ceiling without
+/// changing shared measurements.
 #[must_use]
 pub(crate) fn lookup_bounded_history(
     sketch: &mut ResourceSketch,
@@ -352,6 +353,7 @@ pub(crate) fn lookup_bounded_history(
     lookup_history_keys(
         sketch,
         &HistoryKeys::for_request(target, mnemonic, command_digest),
+        LiveUsage::default(),
         now_s,
         cold_start,
         bounds,
@@ -412,12 +414,13 @@ impl HistoryKeys {
     }
 }
 
-/// Resolves `keys`' history using the current eligible ceiling without changing shared
-/// measurements.
+/// Resolves `keys`' history, bounded by the `live` usage of the running attempts of its most
+/// specific key, using the current eligible ceiling without changing shared measurements.
 #[must_use]
 pub(crate) fn lookup_history_keys(
     sketch: &mut ResourceSketch,
     keys: &HistoryKeys,
+    live: LiveUsage,
     now_s: u64,
     cold_start: &ColdStartTuning,
     bounds: LearnedBounds,
@@ -426,11 +429,16 @@ pub(crate) fn lookup_history_keys(
     let mut memory_kb = 0;
     let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
+    let mut live = live;
     for key in keys.exact.iter().flatten() {
-        let Some(entry) = sketch.lookup(key, now_s) else {
+        // Running attempts report against the most specific key alone.
+        let live = std::mem::take(&mut live);
+        let entry = sketch.lookup(key, now_s);
+        let Some(entry) = entry.or_else(|| (live != LiveUsage::default()).then(Entry::default))
+        else {
             continue;
         };
-        let shaped = sketch.shape(&entry);
+        let shaped = sketch.shape(&entry, live);
         if cpu.is_none() {
             cpu = shaped.cpu_count;
         }
@@ -760,6 +768,8 @@ mod tests {
         Resources,
     };
 
+    use std::num::NonZeroU64;
+
     use super::*;
     use crate::escalation::KillResource;
     use crate::sketch::{Budget, Ending, Observation, OperationPeaks, Policy};
@@ -806,7 +816,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
-                min_cpu_millicores: 25,
+                min_cpu_millicores: NonZeroU64::new(25).expect("nonzero"),
             },
             Budget {
                 target: 16,
@@ -891,7 +901,7 @@ mod tests {
                 &Observation {
                     ending: Ending::Killed {
                         resource: KillResource::Memory,
-                        peak_kb: 64 * 1024 * 1024,
+                        exceeded_kb: NonZeroU64::new(64 * 1024 * 1024).expect("nonzero"),
                     },
                     now_s: second,
                     ..Observation::default()
@@ -952,7 +962,7 @@ mod tests {
                 now_s: 10,
                 ending: Ending::Killed {
                     resource: KillResource::Memory,
-                    peak_kb: 100_000,
+                    exceeded_kb: NonZeroU64::new(100_000).expect("nonzero"),
                 },
                 ..Observation::default()
             },
@@ -1058,7 +1068,7 @@ mod tests {
                 cpu_millicores: Some(2_000),
                 ending: Ending::Killed {
                     resource: KillResource::Memory,
-                    peak_kb: 127 * 1024 * 1024,
+                    exceeded_kb: NonZeroU64::new(127 * 1024 * 1024).expect("nonzero"),
                 },
                 now_s: 10,
                 ..Observation::default()
@@ -1134,7 +1144,7 @@ mod tests {
                 cpu_millicores: Some(40_000),
                 ending: Ending::Killed {
                     resource: KillResource::Memory,
-                    peak_kb: 5 * 1024 * 1024,
+                    exceeded_kb: NonZeroU64::new(5 * 1024 * 1024).expect("nonzero"),
                 },
                 now_s: 10,
                 ..Observation::default()
@@ -1341,7 +1351,7 @@ mod tests {
             &Observation {
                 ending: Ending::Killed {
                     resource: KillResource::Disk,
-                    peak_kb: 5 * 1024 * 1024,
+                    exceeded_kb: NonZeroU64::new(5 * 1024 * 1024).expect("nonzero"),
                 },
                 now_s: 10,
                 ..Observation::default()
@@ -1475,7 +1485,7 @@ mod tests {
                 &Observation {
                     ending: Ending::Killed {
                         resource: KillResource::Memory,
-                        peak_kb: 122 * 1024 * 1024,
+                        exceeded_kb: NonZeroU64::new(122 * 1024 * 1024).expect("nonzero"),
                     },
                     now_s: 10,
                     ..Observation::default()

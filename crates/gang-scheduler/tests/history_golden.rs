@@ -1,13 +1,13 @@
 //! Golden-fixture tests pinning the learned-history wire format, `SHA-256` keys, and shaped
 //! resource/duration reservations.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Ending, Histories, KillResource, MemoryDemand, Observation,
+    ActionDurations, Budget, Ending, Histories, KillResource, LiveUsage, MemoryDemand, Observation,
     OperationPeaks, Policy, ResourceSketch, Shaped, SketchKey, history_id,
 };
 use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
@@ -59,7 +59,7 @@ fn make_histories(percentile: u8) -> Histories {
             reserve_cpu: true,
             reserve_memory: true,
             reserve_disk: true,
-            min_cpu_millicores: 25,
+            min_cpu_millicores: NonZeroU64::MIN.saturating_add(24),
         },
         Budget {
             target: 8,
@@ -134,7 +134,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         .lookup(&target_key, now_s)
         .expect("target restored");
     assert_eq!(
-        median.resource().shape(&target_entry),
+        median.resource().shape(&target_entry, LiveUsage::default()),
         Shaped {
             cpu_count: Some(653),
             memory_kb: 48_002,
@@ -149,7 +149,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         .lookup(&cmd_key, now_s)
         .expect("command restored");
     assert_eq!(
-        median.resource().shape(&cmd_entry),
+        median.resource().shape(&cmd_entry, LiveUsage::default()),
         Shaped {
             cpu_count: Some(1_800),
             memory_kb: 26_865,
@@ -199,7 +199,7 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
         &Observation {
             ending: Ending::Killed {
                 resource: KillResource::Memory,
-                peak_kb: 40_000,
+                exceeded_kb: NonZeroU64::new(40_000).expect("nonzero"),
             },
             now_s: 86_400,
             ..Observation::default()
@@ -280,5 +280,10 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
         .resource_mut()
         .lookup(&target_key, now_s)
         .expect("p95 target restored");
-    assert_eq!(p95.resource().shape(&p95_entry).cpu_count, Some(1_800));
+    assert_eq!(
+        p95.resource()
+            .shape(&p95_entry, LiveUsage::default())
+            .cpu_count,
+        Some(1_800)
+    );
 }

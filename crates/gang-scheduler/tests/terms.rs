@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use gang_config::ScalingConfig;
 use gang_scheduler::{
-    AttemptUsage, CancelCause, Census, CompletionStatus, Learned, OperationUpdate, SketchKey,
-    Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
+    AttemptUsage, CancelCause, Census, CompletionStatus, Learned, LiveUsage, OperationUpdate,
+    SketchKey, Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
 };
 use gang_spi::{LearnedHistory, SchedulerSnapshot};
 use gang_types::{Bytes, FleetActionPolicy, InstanceId, Isa, Mnemonic, NonZeroBytes, TargetLabel};
@@ -381,7 +381,10 @@ fn term_boundary_learned_preservation_across_scheduler_terms() {
         .resource_mut()
         .lookup(&key, (snapshot_wall.as_unix_millis() / 1000) + 1)
         .expect("restored sketch entry");
-    let shaped = learned2.histories().resource().shape(&entry);
+    let shaped = learned2
+        .histories()
+        .resource()
+        .shape(&entry, LiveUsage::default());
     assert!(shaped.memory_kb >= 10 * 1024 * 1024);
     assert!(shaped.disk_kb >= 12 * 1024 * 1024);
 

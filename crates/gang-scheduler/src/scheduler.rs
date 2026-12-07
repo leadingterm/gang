@@ -28,9 +28,9 @@ use crate::admission::{
     admit_action,
 };
 use crate::attempts::{
-    AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
-    CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
-    TerminalFailure, Termination,
+    AcceptOutcome, AttemptKey, AttemptPhase, AttemptUsage, Attempts, CompletedOutcome,
+    CompletedReport, CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome,
+    ExecutedReport, PublishEvent, TerminalFailure, Termination,
 };
 use crate::backfill::{
     Backfill, BackfillKind, BackfillLease, BackfillStop, ProjectedFit, ReleaseSchedules,
@@ -46,7 +46,7 @@ use crate::operations::{Now, OperationKey, OperationStage, Operations};
 use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::{OperationQueue, QueueKey};
 use crate::servable::Servable;
-use crate::sketch::{Inflight, MemoryDemand, SketchError};
+use crate::sketch::{LiveUsage, MemoryDemand, SketchError, SketchKey};
 use crate::snapshot::fill_snapshot;
 use crate::timers::{TimerQueue, TimerSubject, on_timer as sweep_timers};
 use crate::workers::{RegistrationError, WorkerKey, WorkerRegistration, WorkerRegistry};
@@ -244,7 +244,7 @@ pub struct Scheduler {
     learned: Learned,
     profiles: HashMap<OperationKey, ActionProfile>,
     promoted: Vec<WorkerKey>,
-    history_operations: HashMap<crate::sketch::SketchKey, BTreeSet<OperationKey>>,
+    history_operations: HashMap<SketchKey, BTreeSet<OperationKey>>,
     /// Reused buffer of the siblings a history change refits.
     sibling_scratch: Vec<OperationKey>,
     /// The names of the armed per-identity grace timers.
@@ -329,12 +329,44 @@ impl Scheduler {
         }
     }
 
+    /// The live usage of the running attempts sharing history `key`.
+    fn live_usage(&self, key: &SketchKey) -> LiveUsage {
+        live_usage(&self.attempts, &self.history_operations, key)
+    }
+
+    /// The history key of `attempt` while it runs, with the key's live usage now.
+    fn running_key(&self, attempt: AttemptKey) -> Option<(SketchKey, LiveUsage)> {
+        let key = self
+            .attempts
+            .get(attempt)
+            .filter(|attempt| attempt.phase == AttemptPhase::Running)
+            .and_then(|attempt| self.profiles.get(&attempt.operation))
+            .and_then(|profile| profile.history.key())?;
+        Some((key.clone(), self.live_usage(key)))
+    }
+
+    /// Refits the siblings of each history key whose live usage changed from `before`, as its
+    /// shape may have changed, and returns the fleets whose queues changed.
+    fn refit_live_changes(
+        &mut self,
+        before: impl IntoIterator<Item = (SketchKey, LiveUsage)>,
+        now: Now,
+    ) -> FleetSet {
+        let mut opened = FleetSet::EMPTY;
+        for (key, live) in before {
+            if self.live_usage(&key) != live {
+                opened |= self.refit_siblings_of(&key, now, None);
+            }
+        }
+        opened
+    }
+
     /// Refits the live operations sharing the history `key` after its shape changed, skipping the
     /// one whose attempt `completed`, and returns the fleets whose queues changed. Every change to
     /// a history's shape, including one that lowers it, must call this.
     fn refit_siblings_of(
         &mut self,
-        key: &crate::sketch::SketchKey,
+        key: &SketchKey,
         now: Now,
         completed: Option<OperationKey>,
     ) -> FleetSet {
@@ -423,9 +455,14 @@ impl Scheduler {
         let admitted = self.fitted_fleets(operation);
         let profile = self.profiles.get(&operation)?;
         let catalog = self.capacity.current();
+        let live = profile
+            .history
+            .key()
+            .map_or_else(LiveUsage::default, |key| self.live_usage(key));
         Some(crate::fitting::lookup_history_keys(
             self.learned.histories_mut().resource_mut(),
             &profile.history,
+            live,
             now.wall.as_unix_millis() / 1000,
             &self.policy.actions.cold_start,
             crate::fitting::LearnedBounds::for_admitted(catalog, admitted, profile.floors),
@@ -752,10 +789,12 @@ impl Scheduler {
             capacity: &self.capacity,
             workers: &self.workers,
         };
+        let (attempts, history_operations) = (&self.attempts, &self.history_operations);
         let outcome = admit_action(
             request,
             now,
             &context,
+            |key| live_usage(attempts, history_operations, key),
             self.learned.histories_mut().resource_mut(),
             &mut self.operations,
             &mut self.queue,
@@ -1000,31 +1039,16 @@ impl Scheduler {
                     entry.live_load = None;
                 }
                 for update in inflight {
-                    let Some(operation) =
-                        self.attempts
-                            .ratchet_inflight(worker, &update, &mut self.workers)
-                    else {
-                        continue;
-                    };
-                    let Some(key) = self
-                        .profiles
-                        .get(&operation)
-                        .and_then(|profile| profile.history.key().cloned())
-                    else {
-                        continue;
-                    };
-                    let recorded = self
-                        .learned
-                        .histories_mut()
-                        .resource_mut()
-                        .observe_inflight(
-                            key.clone(),
-                            (update.cpu_millicores > 0).then_some(update.cpu_millicores),
-                            (update.memory.get() > 0).then_some(update.memory.get().div_ceil(1024)),
-                            now.wall.as_unix_millis() / 1000,
-                        );
-                    if recorded == Inflight::Changed {
-                        opened |= self.refit_siblings_of(&key, now, None);
+                    let running = self
+                        .attempts
+                        .lookup_id(&update.attempt_id)
+                        .and_then(|attempt| self.running_key(attempt));
+                    if self
+                        .attempts
+                        .ratchet_inflight(worker, &update, &mut self.workers)
+                        .is_some()
+                    {
+                        opened |= self.refit_live_changes(running, now);
                     }
                 }
                 let cleared_hold = self
@@ -1083,6 +1107,14 @@ impl Scheduler {
             .then(|| disconnected.environment().cloned())
             .flatten();
         self.fill_dispatch_slots(disconnected.fleet, None, now, out);
+        let mut running: Vec<(SketchKey, LiveUsage)> = Vec::new();
+        for &attempt in self.attempts.worker_attempts(worker) {
+            if let Some(key) = self.running_key(attempt)
+                && running.iter().all(|(seen, _)| *seen != key.0)
+            {
+                running.push(key);
+            }
+        }
         for (operation, attempt) in
             self.attempts
                 .lost_attributions(worker, &disconnected.id, now.wall)
@@ -1112,6 +1144,8 @@ impl Scheduler {
             self.push_publish(failed, out);
         }
         Self::report_backfill_requeues(loss.preempted, loss.wasted_cpu, out);
+        // `place_requeued` below rescans every fleet these refits change.
+        let _opened = self.refit_live_changes(running, now);
         self.place_requeued(loss.requeued, now, out);
         self.settle_pins(now, retired.as_slice(), &[], out);
     }
@@ -1765,6 +1799,7 @@ impl Scheduler {
         let Some(op_key) = self.attempts.get(attempt_key).map(|a| a.operation) else {
             return;
         };
+        let running = self.running_key(attempt_key);
         let fallback = fallback_profile();
         let profile = self.profiles.get(&op_key).unwrap_or(&fallback);
         let history_key = profile.history.key().cloned();
@@ -1823,11 +1858,13 @@ impl Scheduler {
             ExecutedOutcome::Ignored => return,
         }
 
+        // `dispatch_pending` below rescans every fleet these refits change.
         if !executed.usage.wall_time.is_zero()
             && let Some(key) = history_key
         {
-            // `dispatch_pending` below rescans every fleet these refits change.
             let _opened = self.refit_siblings_of(&key, now, Some(op_key));
+        } else {
+            let _opened = self.refit_live_changes(running, now);
         }
         self.timers.disarm(TimerSubject::Ack(attempt_key));
         if !self
@@ -2463,10 +2500,19 @@ const fn fallback_profile() -> ActionProfile {
     }
 }
 
+/// The live usage of the running attempts of the operations sharing history `key`.
+fn live_usage(
+    attempts: &Attempts,
+    history_operations: &HashMap<SketchKey, BTreeSet<OperationKey>>,
+    key: &SketchKey,
+) -> LiveUsage {
+    attempts.live_usage(history_operations.get(key).into_iter().flatten().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::num::NonZeroU32;
+    use std::num::{NonZeroU32, NonZeroU64};
     use std::sync::Arc;
 
     use crate::{CancelCause, RequeueCause};
@@ -3024,6 +3070,14 @@ mod tests {
                 &mut out,
             )
             .expect("sibling");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            &mut out,
+        );
         let keepalive = |memory| WorkerEvent::KeepAlive {
             cache: None,
             memory_capacity: None,
@@ -3614,6 +3668,14 @@ mod tests {
                 &mut out,
             )
             .expect("sibling");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            &mut out,
+        );
         let key = sched
             .profiles
             .get(&operation)
@@ -3636,9 +3698,7 @@ mod tests {
                 &mut out,
             );
         }
-        let sketch = sched.learned.histories_mut().resource_mut();
-        let entry = sketch.lookup(&key, 5).expect("live entry");
-        assert_eq!(entry.live_memory_kb, 512 * 1024);
+        assert_eq!(sched.live_usage(&key).memory_kb, 512 * 1024);
         let fresh = fresh_reservation(&mut sched, 5, "operations/fresh");
         assert_eq!(
             sched
@@ -3675,6 +3735,14 @@ mod tests {
                 &mut out,
             )
             .expect("sibling");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            &mut out,
+        );
         let key = sched
             .profiles
             .get(&operation)
@@ -3714,11 +3782,188 @@ mod tests {
             "the queued sibling's CPU follows a lowered estimate down and keeps it when a report \
              carries none: {queued_cpu:?}"
         );
-        let sketch = sched.learned.histories_mut().resource_mut();
-        let entry = sketch.lookup(&key, 6).expect("live entry");
         assert_eq!(
-            entry.live_cpu_millicores, 2_000,
+            sched.live_usage(&key).cpu_millicores,
+            2_000,
             "a lower estimate replaces a higher one, and a report without one keeps it"
+        );
+    }
+
+    /// A scheduler with one single-slot worker running `operations/first` and its sibling
+    /// `operations/sibling` queued behind it, both of `//app:bin` on `Rustc`.
+    fn running_with_queued_sibling(
+        sched: &mut Scheduler,
+    ) -> (WorkerKey, AttemptId, OperationKey, OperationKey) {
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-live", 1, 8_000, 16, 100);
+        reg.ceilings.cpu_millicores = 8_000;
+        reg.max_inflight = NonZeroU32::new(1);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        let operation = sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let sibling = sched
+            .execute(
+                now(3),
+                exec_req("operations/sibling", b"sibling", 100),
+                &mut out,
+            )
+            .expect("sibling");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            &mut out,
+        );
+        (worker, attempt_id, operation, sibling)
+    }
+
+    fn report_inflight(
+        sched: &mut Scheduler,
+        (second, worker): (u64, WorkerKey),
+        attempt_id: &AttemptId,
+        cpu_millicores: u64,
+        memory: Bytes,
+    ) {
+        sched.on_worker(
+            now(second),
+            worker,
+            WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                load: None,
+                inflight: vec![crate::attempts::AttemptUsageUpdate {
+                    attempt_id: attempt_id.clone(),
+                    cpu_millicores,
+                    memory,
+                }],
+            },
+            &mut Effects::new(),
+        );
+    }
+
+    fn report_pressure_kill(
+        sched: &mut Scheduler,
+        (second, worker): (u64, WorkerKey),
+        attempt_id: AttemptId,
+        peak_memory: Bytes,
+    ) {
+        sched.on_worker(
+            now(second),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id,
+                usage: AttemptUsage {
+                    peak_memory: Some(peak_memory),
+                    ..ok_usage()
+                },
+                termination: Termination::Killed(KillCause::MemoryPressure),
+                side_channel_memory_failure: false,
+            }),
+            &mut Effects::new(),
+        );
+    }
+
+    #[test]
+    fn an_ended_attempt_leaves_its_cold_key_to_the_sibling_cpu_estimate() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        for index in 0..5 {
+            assert!(sched.learned.histories_mut().resource_mut().observe(
+                crate::sketch::SketchKey::for_attempt(
+                    Some(&format!("//app:sibling_{index}")),
+                    Some("Rustc"),
+                    "",
+                ),
+                &crate::sketch::Observation {
+                    cpu_millicores: Some(3_000),
+                    now_s: 1,
+                    ..crate::sketch::Observation::default()
+                },
+                &mut crate::sketch::OperationPeaks::default(),
+            ));
+        }
+        let estimate = sched
+            .learned
+            .histories_mut()
+            .resource_mut()
+            .sibling_cpu("//app:bin", "Rustc", 2)
+            .expect("sibling estimate");
+        let (worker, attempt_id, _, _) = running_with_queued_sibling(&mut sched);
+        report_inflight(
+            &mut sched,
+            (4, worker),
+            &attempt_id,
+            6_000,
+            Bytes::new(512 * 1024 * 1024),
+        );
+        let running = fresh_reservation(&mut sched, 4, "operations/running");
+        assert!(
+            running.cpu_millicores > estimate,
+            "the running attempt's estimate bounds its cold key: {running:?}"
+        );
+        report_pressure_kill(
+            &mut sched,
+            (5, worker),
+            attempt_id,
+            Bytes::new(512 * 1024 * 1024),
+        );
+        let after = fresh_reservation(&mut sched, 6, "operations/after");
+        assert_eq!(
+            after.cpu_millicores, estimate,
+            "the killed attempt's CPU is neither learned nor live: its siblings' estimate applies"
+        );
+    }
+
+    #[test]
+    fn a_runaway_attempt_stops_bounding_its_history_when_it_ends() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        let key = crate::sketch::SketchKey::for_attempt(Some("//app:bin"), Some("Rustc"), "");
+        for _ in 0..40 {
+            assert!(sched.learned.histories_mut().resource_mut().observe(
+                key.clone(),
+                &crate::sketch::Observation {
+                    peak_memory_kb: 1024 * 1024,
+                    cpu_millicores: Some(1_000),
+                    now_s: 1,
+                    ..crate::sketch::Observation::default()
+                },
+                &mut crate::sketch::OperationPeaks::default(),
+            ));
+        }
+        let (worker, attempt_id, _, sibling) = running_with_queued_sibling(&mut sched);
+        let reservation = |sched: &Scheduler| {
+            sched
+                .operations()
+                .get(sibling)
+                .expect("sibling")
+                .reservation
+        };
+        let settled = reservation(&sched);
+        report_inflight(&mut sched, (4, worker), &attempt_id, 1_000, Bytes::gib(12));
+        assert!(
+            reservation(&sched).memory >= Bytes::gib(12),
+            "a running attempt's working set bounds its siblings"
+        );
+        report_pressure_kill(&mut sched, (5, worker), attempt_id, Bytes::gib(12));
+        let after = fresh_reservation(&mut sched, 6, "operations/after");
+        assert!(
+            after.memory < Bytes::gib(12),
+            "one kill among 41 samples does not move the p95 bucket, and the ended attempt bounds \
+             nothing: {after:?}, settled at {settled:?}"
+        );
+        assert_eq!(
+            reservation(&sched).memory,
+            after.memory,
+            "the queued sibling refits down with it"
         );
     }
 
@@ -5329,7 +5574,7 @@ mod tests {
                     &crate::sketch::Observation {
                         ending: crate::sketch::Ending::Killed {
                             resource: KillResource::Memory,
-                            peak_kb: killed_peak_memory_kb,
+                            exceeded_kb: NonZeroU64::new(killed_peak_memory_kb).expect("nonzero"),
                         },
                         now_s: second,
                         ..crate::sketch::Observation::default()
@@ -5680,7 +5925,7 @@ mod tests {
             history.push(crate::sketch::Observation {
                 ending: crate::sketch::Ending::Killed {
                     resource,
-                    peak_kb: self.high().get() / 1024,
+                    exceeded_kb: NonZeroU64::new(self.high().get() / 1024).expect("nonzero"),
                 },
                 now_s,
                 ..crate::sketch::Observation::default()
@@ -8769,6 +9014,14 @@ mod tests {
             )
             .expect("first");
         let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        sched.on_worker(
+            now(2),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            &mut out,
+        );
         let queued: Vec<OperationKey> = (0..4)
             .map(|index| {
                 sched

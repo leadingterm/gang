@@ -204,6 +204,8 @@ mod tests {
     use gang_config::HistoryWindow;
     use gang_types::Percent;
 
+    use std::num::NonZeroU64;
+
     use super::*;
     use crate::sketch::{Budget, Observation, OperationPeaks, Policy};
 
@@ -216,7 +218,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
-                min_cpu_millicores: 25,
+                min_cpu_millicores: NonZeroU64::new(25).expect("nonzero"),
             },
             Budget {
                 target: capacity,

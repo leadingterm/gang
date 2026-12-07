@@ -1,13 +1,13 @@
 //! Behavioral persistence cases shared by all database backends.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Histories, Observation, OperationPeaks, Policy, ResourceSketch,
-    SketchKey, Snapshot,
+    ActionDurations, Budget, Histories, LiveUsage, Observation, OperationPeaks, Policy,
+    ResourceSketch, SketchKey, Snapshot,
 };
 use gang_server::LearnedHistoryStore;
 use gang_spi::{
@@ -51,7 +51,7 @@ impl HistoryFixture {
     fn lookup_shape(&self, key: &SketchKey, now_s: u64) -> Option<gang_scheduler::Shaped> {
         let mut histories = self.0.lock();
         let entry = histories.resource_mut().lookup(key, now_s)?;
-        Some(histories.resource().shape(&entry))
+        Some(histories.resource().shape(&entry, LiveUsage::default()))
     }
 
     fn record(&self, target: &str, mnemonic: &str, millis: u64, now: Timestamp) {
@@ -88,7 +88,7 @@ fn default_policy() -> Policy {
         reserve_cpu: true,
         reserve_memory: true,
         reserve_disk: true,
-        min_cpu_millicores: 25,
+        min_cpu_millicores: NonZeroU64::MIN.saturating_add(24),
     }
 }
 

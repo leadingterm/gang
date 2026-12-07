@@ -8,7 +8,7 @@
 //!   `Executed` awaiting `Completed`).
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use crate::placement::PlacedAssignment;
 use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
 use crate::rates::{SourceRates, execution_timing};
-use crate::sketch::{Ending, Observation, OperationPeaks, ResourceSketch, SketchKey};
+use crate::sketch::{Ending, LiveUsage, Observation, OperationPeaks, ResourceSketch, SketchKey};
 use crate::workers::{WorkerKey, WorkerRegistry};
 
 /// Generation-checked `u32` handle for an [`Attempt`] stored in [`Attempts`].
@@ -336,8 +336,12 @@ pub struct Attempt {
     pub operation: OperationKey,
     /// Worker holding this attempt's reservations.
     pub worker: WorkerKey,
-    /// Resource reservation held on `worker`'s ledger for this attempt.
+    /// Resource reservation held on `worker`'s ledger for this attempt, which grows with the
+    /// working set it reports.
     pub reservation: ActionResources,
+    /// The reservation this attempt was assigned at dispatch, which never changes: a kill
+    /// teaches only past it.
+    pub assigned: ActionResources,
     /// CPU priority tier at dispatch, unaffected by later operation promotion.
     pub tier: PriorityTier,
     cpu_reservation: AttemptCpuReservation,
@@ -363,6 +367,9 @@ pub struct Attempt {
     backfill_lease: Option<BackfillLease>,
     backfill_cleanup_deadline: Option<Tick>,
     cpu_time: Option<Duration>,
+    /// What this attempt reported measuring while running, the only phase whose end every path
+    /// observes: `Executed` or the loss of its worker.
+    inflight: LiveUsage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +725,11 @@ impl Attempts {
         })
     }
 
+    /// Grows the ledger reservation of one of `worker_key`'s unfinished attempts to its working
+    /// set and, once it runs, records the live measurement, returning the attempt's operation.
+    ///
+    /// The working set is a lower bound and only grows. The CPU estimate replaces the last one,
+    /// up or down; an update without one keeps it.
     pub(crate) fn ratchet_inflight(
         &mut self,
         worker_key: WorkerKey,
@@ -739,7 +751,38 @@ impl Attempts {
             worker.ledger.ratchet_compute(0, memory_delta).ok()?;
             attempt.reservation.memory = memory;
         }
+        if attempt.phase == AttemptPhase::Running {
+            if update.cpu_millicores > 0 {
+                attempt.inflight.cpu_millicores = update.cpu_millicores;
+            }
+            attempt.inflight.memory_kb = attempt
+                .inflight
+                .memory_kb
+                .max(update.memory.get().div_ceil(1024));
+        }
         Some(attempt.operation)
+    }
+
+    /// The live usage of the running attempts of `operations`: what bounds their history until
+    /// they end. An attempt's contribution ends at `Executed` or when it is lost, however it
+    /// ended.
+    pub(crate) fn live_usage(
+        &self,
+        operations: impl IntoIterator<Item = OperationKey>,
+    ) -> LiveUsage {
+        let mut live = LiveUsage::default();
+        for operation in operations {
+            let Some(attempt) = self
+                .active_for_operation(operation)
+                .and_then(|key| self.get(key))
+            else {
+                continue;
+            };
+            if attempt.phase == AttemptPhase::Running {
+                live = live.max(attempt.inflight);
+            }
+        }
+        live
     }
     /// Creates an empty attempt registry.
     #[must_use]
@@ -832,6 +875,7 @@ impl Attempts {
             operation: assignment.operation,
             worker: assignment.worker,
             reservation: assignment.reservation,
+            assigned: assignment.reservation,
             tier: PriorityTier::from_priority(assignment.priority),
             cpu_reservation: AttemptCpuReservation {
                 guaranteed: assignment.guaranteed,
@@ -854,6 +898,7 @@ impl Attempts {
             },
             backfill_cleanup_deadline: None,
             cpu_time: None,
+            inflight: LiveUsage::default(),
         };
         let (index, generation) = self.slab.insert(attempt)?;
         let key = AttemptKey { index, generation };
@@ -990,7 +1035,12 @@ impl Attempts {
         let Some(key) = self.lookup_id(report.attempt_id) else {
             return ExecutedOutcome::Ignored;
         };
-        let preempted = self.get(key).is_some_and(Attempt::backfill_preempted);
+        let Some((preempted, assigned)) = self
+            .get(key)
+            .map(|attempt| (attempt.backfill_preempted(), attempt.assigned))
+        else {
+            return ExecutedOutcome::Ignored;
+        };
         let Some((worker, operation, reservation, tier, guaranteed, assign_seq, owns_operation)) =
             self.mark_phase_executed(key, report.usage.cpu_time)
         else {
@@ -1015,7 +1065,7 @@ impl Attempts {
             };
         };
 
-        let kill = observe_execution(sketch, sketch_key, report, reservation, peaks);
+        let kill = observe_execution(sketch, sketch_key, report, assigned, peaks);
 
         if report.termination == Termination::DeadlineExceeded {
             self.detach_operation(key, operation);
@@ -1643,7 +1693,7 @@ fn observe_execution(
     sketch: &mut ResourceSketch,
     sketch_key: SketchKey,
     report: &ExecutedReport<'_>,
-    reservation: ActionResources,
+    assigned: ActionResources,
     peaks: &mut OperationPeaks,
 ) -> Option<KillCause> {
     let kill = classify_kill(
@@ -1653,27 +1703,30 @@ fn observe_execution(
     );
     let peak_memory_kb = usage_kib(report.usage.peak_memory);
     let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    // The one derivation of an ending, for memory and disk alike. A kill past the reservation
-    // proves the operation needed more than the peak it reached; without a measured peak, more
-    // than its reservation. A kill at or inside the reservation says the pool ran short, not
-    // that this action needed more: like a stop it teaches nothing, since its truncated peak
-    // could only lower the estimate and its reservation would ratchet it.
+    // The one derivation of an ending, for memory and disk alike. The kill is judged against the
+    // reservation the attempt was assigned, not the ledger's, which grows with the working set
+    // the attempt reports. A kill past it proves the operation needed more than the peak it
+    // reached; without a measured peak, more than that reservation. A kill at or inside it says
+    // the pool ran short, not that this action needed more: like a stop it teaches nothing,
+    // since its truncated peak could only lower the estimate and its reservation would ratchet
+    // it. So does an unmeasured kill of an unreserved resource, which proves nothing.
     let ending = match (kill, report.termination) {
         (Some(cause), _) => {
             let resource = cause.resource();
             let (measured, reserved) = match resource {
-                KillResource::Memory => (peak_memory_kb, reservation.memory),
-                KillResource::Disk => (peak_disk_kb, reservation.disk),
+                KillResource::Memory => (peak_memory_kb, assigned.memory),
+                KillResource::Disk => (peak_disk_kb, assigned.disk),
             };
             let reserved_kb = reserved.get().div_ceil(1024);
-            match measured {
-                None => Ending::Killed {
-                    resource,
-                    peak_kb: reserved_kb,
-                },
-                Some(peak_kb) if peak_kb > reserved_kb => Ending::Killed { resource, peak_kb },
-                Some(_) => Ending::Stopped,
-            }
+            let exceeded_kb = match measured {
+                None => NonZeroU64::new(reserved_kb),
+                Some(peak_kb) if peak_kb > reserved_kb => NonZeroU64::new(peak_kb),
+                Some(_) => None,
+            };
+            exceeded_kb.map_or(Ending::Stopped, |exceeded_kb| Ending::Killed {
+                resource,
+                exceeded_kb,
+            })
         }
         (None, Termination::Exited) => Ending::Exited,
         (None, _) => Ending::Stopped,
@@ -2068,7 +2121,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
-                min_cpu_millicores: 25,
+                min_cpu_millicores: NonZeroU64::new(25).expect("nonzero"),
             },
             Budget {
                 target: 8,
@@ -2934,7 +2987,10 @@ mod tests {
     fn learned_cpu(env: &mut TestEnv) -> u64 {
         let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
         let entry = env.sk.lookup(&key, 11).expect("learned entry");
-        env.sk.shape(&entry).cpu_count.unwrap_or(0)
+        env.sk
+            .shape(&entry, LiveUsage::default())
+            .cpu_count
+            .unwrap_or(0)
     }
 
     /// Learned CPU reservation after one executed attempt with the given CPU readings.
@@ -3006,6 +3062,12 @@ mod tests {
         usage: AttemptUsage,
         termination: Termination,
     ) -> ExecutedOutcome {
+        let aid = start_attempt(env, op, (seed, at));
+        execute_attempt(env, (&aid, profile), at + 2, usage, termination)
+    }
+
+    /// Places, dispatches and accepts one attempt of `op`, returning its identifier.
+    fn start_attempt(env: &mut TestEnv, op: OperationKey, (seed, at): (u8, u64)) -> AttemptId {
         let assigned =
             place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
         let aid = AttemptId::from_random_bytes([seed; 16]);
@@ -3019,10 +3081,21 @@ mod tests {
             )
             .expect("dispatch");
         env.attempts.on_accept(&aid, now(at + 1), &env.ops);
+        aid
+    }
+
+    /// Reports the started attempt `aid` executed at `at`, returning its outcome.
+    fn execute_attempt(
+        env: &mut TestEnv,
+        (aid, profile): (&AttemptId, &ActionProfile),
+        at: u64,
+        usage: AttemptUsage,
+        termination: Termination,
+    ) -> ExecutedOutcome {
         env.attempts.on_executed(
             &ExecutedReport {
-                attempt_id: &aid,
-                now: now(at + 2),
+                attempt_id: aid,
+                now: now(at),
                 usage,
                 termination,
                 side_channel_memory_failure: false,
@@ -3120,9 +3193,47 @@ mod tests {
             "nor is the 4 GiB reservation it was killed under"
         );
         assert_eq!(
-            env.sk.shape(&after).memory_kb,
-            env.sk.shape(&before).memory_kb
+            env.sk.shape(&after, LiveUsage::default()).memory_kb,
+            env.sk.shape(&before, LiveUsage::default()).memory_kb
         );
+    }
+
+    #[test]
+    fn a_kill_is_judged_against_the_reservation_its_attempt_was_assigned() {
+        let mut env = setup_env();
+        let (op, profile) = sample_test_op(&mut env);
+        let aid = start_attempt(&mut env, op, (1, 2));
+        // The working set plateaued at 6 GiB, past the 4 GiB assigned, and the ledger followed.
+        let plateau = AttemptUsageUpdate {
+            attempt_id: aid.clone(),
+            cpu_millicores: 0,
+            memory: Bytes::gib(6),
+        };
+        assert_eq!(
+            env.attempts
+                .ratchet_inflight(env.worker, &plateau, &mut env.workers),
+            Some(op)
+        );
+        // Pressure then killed it at that same plateau.
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(6)),
+            ..normal_usage()
+        };
+        let _ = execute_attempt(
+            &mut env,
+            (&aid, &profile),
+            4,
+            usage,
+            Termination::Killed(KillCause::MemoryPressure),
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        let entry = env.sk.lookup(&key, 21).unwrap_or_default();
+        assert_eq!(
+            entry.memory_samples(),
+            1,
+            "a kill past the assigned 4 GiB proves demand, whatever the ledger grew to"
+        );
+        assert_eq!(entry.max_memory_kb(), 6 * GIB_KB + 1);
     }
 
     #[test]
