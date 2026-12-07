@@ -854,8 +854,8 @@ struct Contribution {
     lineage: u64,
 }
 
-/// What a key's running attempts measure now, bounding its reservation until they end. It is
-/// derived from the attempts themselves, so an attempt's contribution ends with it.
+/// What a key's running attempts measure now, bounding its reservation until they end: the
+/// largest of each dimension over them, so an attempt's contribution ends with it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveUsage {
     /// The largest current CPU estimate of a running attempt in millicores, zero when none
@@ -863,17 +863,6 @@ pub struct LiveUsage {
     pub cpu_millicores: u64,
     /// The largest working set a running attempt reached, in `KiB`.
     pub memory_kb: u64,
-}
-
-impl LiveUsage {
-    /// The usage bounding both `self` and `other`.
-    #[must_use]
-    pub fn max(self, other: Self) -> Self {
-        Self {
-            cpu_millicores: self.cpu_millicores.max(other.cpu_millicores),
-            memory_kb: self.memory_kb.max(other.memory_kb),
-        }
-    }
 }
 
 /// A reservation shaped from an [`Entry`]. Zero memory or disk indicates an unstated dimension.

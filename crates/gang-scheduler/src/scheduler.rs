@@ -28,9 +28,9 @@ use crate::admission::{
     admit_action,
 };
 use crate::attempts::{
-    AcceptOutcome, AttemptKey, AttemptPhase, AttemptUsage, Attempts, CompletedOutcome,
-    CompletedReport, CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome,
-    ExecutedReport, PublishEvent, TerminalFailure, Termination,
+    AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
+    CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
+    TerminalFailure, Termination,
 };
 use crate::backfill::{
     Backfill, BackfillKind, BackfillLease, BackfillStop, ProjectedFit, ReleaseSchedules,
@@ -331,17 +331,12 @@ impl Scheduler {
 
     /// The live usage of the running attempts sharing history `key`.
     fn live_usage(&self, key: &SketchKey) -> LiveUsage {
-        live_usage(&self.attempts, &self.history_operations, key)
+        self.attempts.live_usage(key)
     }
 
-    /// The history key of `attempt` while it runs, with the key's live usage now.
-    fn running_key(&self, attempt: AttemptKey) -> Option<(SketchKey, LiveUsage)> {
-        let key = self
-            .attempts
-            .get(attempt)
-            .filter(|attempt| attempt.phase == AttemptPhase::Running)
-            .and_then(|attempt| self.profiles.get(&attempt.operation))
-            .and_then(|profile| profile.history.key())?;
+    /// The history key `attempt` bounds while it runs, with that bound now.
+    fn live_bound(&self, attempt: AttemptKey) -> Option<(SketchKey, LiveUsage)> {
+        let key = self.attempts.live_key(attempt)?;
         Some((key.clone(), self.live_usage(key)))
     }
 
@@ -789,12 +784,12 @@ impl Scheduler {
             capacity: &self.capacity,
             workers: &self.workers,
         };
-        let (attempts, history_operations) = (&self.attempts, &self.history_operations);
+        let attempts = &self.attempts;
         let outcome = admit_action(
             request,
             now,
             &context,
-            |key| live_usage(attempts, history_operations, key),
+            |key| attempts.live_usage(key),
             self.learned.histories_mut().resource_mut(),
             &mut self.operations,
             &mut self.queue,
@@ -1039,16 +1034,17 @@ impl Scheduler {
                     entry.live_load = None;
                 }
                 for update in inflight {
-                    let running = self
+                    let history = self
                         .attempts
                         .lookup_id(&update.attempt_id)
-                        .and_then(|attempt| self.running_key(attempt));
-                    if self
-                        .attempts
-                        .ratchet_inflight(worker, &update, &mut self.workers)
-                        .is_some()
+                        .and_then(|attempt| self.attempts.get(attempt))
+                        .and_then(|attempt| self.profiles.get(&attempt.operation))
+                        .and_then(|profile| profile.history.key());
+                    if let Some(changed) =
+                        self.attempts
+                            .ratchet_inflight(worker, &update, &mut self.workers, history)
                     {
-                        opened |= self.refit_live_changes(running, now);
+                        opened |= self.refit_siblings_of(&changed, now, None);
                     }
                 }
                 let cleared_hold = self
@@ -1109,10 +1105,10 @@ impl Scheduler {
         self.fill_dispatch_slots(disconnected.fleet, None, now, out);
         let mut running: Vec<(SketchKey, LiveUsage)> = Vec::new();
         for &attempt in self.attempts.worker_attempts(worker) {
-            if let Some(key) = self.running_key(attempt)
-                && running.iter().all(|(seen, _)| *seen != key.0)
+            if let Some(bound) = self.live_bound(attempt)
+                && running.iter().all(|(seen, _)| *seen != bound.0)
             {
-                running.push(key);
+                running.push(bound);
             }
         }
         for (operation, attempt) in
@@ -1799,7 +1795,7 @@ impl Scheduler {
         let Some(op_key) = self.attempts.get(attempt_key).map(|a| a.operation) else {
             return;
         };
-        let running = self.running_key(attempt_key);
+        let running = self.live_bound(attempt_key);
         let fallback = fallback_profile();
         let profile = self.profiles.get(&op_key).unwrap_or(&fallback);
         let history_key = profile.history.key().cloned();
@@ -2498,15 +2494,6 @@ const fn fallback_profile() -> ActionProfile {
         matching: FleetSet::EMPTY,
         memory_demand: MemoryDemand { kb: 0 },
     }
-}
-
-/// The live usage of the running attempts of the operations sharing history `key`.
-fn live_usage(
-    attempts: &Attempts,
-    history_operations: &HashMap<SketchKey, BTreeSet<OperationKey>>,
-    key: &SketchKey,
-) -> LiveUsage {
-    attempts.live_usage(history_operations.get(key).into_iter().flatten().copied())
 }
 
 #[cfg(test)]
