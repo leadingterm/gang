@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Select visible lint tests and affected unit tests for PR preflight."""
+"""Select every visible lint test and every visible test affected by the diff for PR preflight.
+
+A changed file that no rule in the Bazel graph lists, or that the graph cannot place, selects every test."""
 
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ VISIBLE_TESTS = (
     'let roots = //... except attr("tags", "(^|, |\\[)manual(, |\\]$)", //...) '
     'in tests($roots)'
 )
+# OpenTofu contracts need only the OpenTofu toolchain, which has its own seed, not the gang binary.
+OPENTOFU_TESTS = 'attr("tags", "(^|, |\\[)opentofu(, |\\]$)", //...)'
 
 
 def query(expression: str) -> set[str]:
@@ -62,14 +66,21 @@ def select(base: str, head: str) -> dict[str, list[str] | bool]:
     paths = [os.fsdecode(path) for path in diff.split(b"\0") if path]
     visible = query(VISIBLE_TESTS)
     lint = sorted(label for label in visible if LINT.search(label))
-    units = {label for label in visible if label.endswith("_unit_test")}
+    tests = {label for label in visible if not LINT.search(label)}
+    opentofu = query(OPENTOFU_TESTS)
+
+    def manifest(selected: set[str], build_binary: bool) -> dict[str, list[str] | bool]:
+        return {"lint": lint, "tests": sorted(selected), "build_binary": build_binary}
+
+    def all_tests() -> dict[str, list[str] | bool]:
+        return manifest(tests, True)
 
     seeds: list[str] = []
     sources: dict[str, str] | None = None
     for path in paths:
         # Even documentation deletions and unsafe paths must not hide graph changes.
         if not PATH.fullmatch(path) or not Path(path).is_file() or graph_input(path):
-            return {"lint": lint, "unit": sorted(units), "build_binary": True}
+            return all_tests()
         if ordinary_doc(path):
             continue
         if sources is None:
@@ -80,13 +91,19 @@ def select(base: str, head: str) -> dict[str, list[str] | bool]:
                 sources[filename] = label
         label = sources.get(path)
         if label is None:
-            return {"lint": lint, "unit": sorted(units), "build_binary": True}
+            return all_tests()
         seeds.append(label)
     if not seeds:
-        return {"lint": lint, "unit": [], "build_binary": False}
-    affected = query(f"rdeps(//..., set({' '.join(sorted(set(seeds)))}))")
-    selected = sorted(units & affected)
-    return {"lint": lint, "unit": selected, "build_binary": bool(selected) or "//:gang" in affected}
+        return manifest(set(), False)
+    seed_set = " ".join(sorted(set(seeds)))
+    # A seed that no rule in the graph lists is consumed outside it: by a repository rule or a module
+    # extension, like modules.lock.json or a patch series. Its tests are unknowable here, so run them all.
+    unconsumed = query(f"let seeds = set({seed_set}) in $seeds except deps(rdeps(//..., $seeds, 1) except $seeds, 1)")
+    if unconsumed:
+        return all_tests()
+    affected = query(f"rdeps(//..., set({seed_set}))")
+    selected = tests & affected
+    return manifest(selected, bool(selected - opentofu) or "//:gang" in affected)
 
 
 def main(argv: list[str] | None = None) -> int:

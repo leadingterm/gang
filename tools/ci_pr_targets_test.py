@@ -47,6 +47,18 @@ class SelectorTest(unittest.TestCase):
         self.put("gang-only.txt", "binary input\n")
         self.put("infra/BUILD.bazel", 'exports_files(["settings.tf"])\n')
         self.put("infra/settings.tf", "infra\n")
+        self.put("bazel/BUILD.bazel", 'exports_files(["modules.lock.json"])\n')
+        self.put("bazel/modules.lock.json", "{}\n")
+        self.put("infra/module/BUILD.bazel", '''load("//:defs.bzl", "fixture_test")
+filegroup(name = "sources", srcs = ["main.tf", "gang.toml.tftpl"], visibility = ["//visibility:public"])
+fixture_test(name = "module_contract", deps = [":sources"], tags = ["opentofu"])
+''')
+        self.put("infra/module/main.tf", "module\n")
+        self.put("infra/module/gang.toml.tftpl", "template\n")
+        self.put("infra/env/BUILD.bazel", '''load("//:defs.bzl", "fixture_test")
+fixture_test(name = "env_contract", deps = ["//infra/module:sources", "env.tftest.hcl"], tags = ["opentofu"])
+''')
+        self.put("infra/env/env.tftest.hcl", "env\n")
         self.put(".bazelversion", (SELECTOR.parent.parent / ".bazelversion").read_text(encoding="utf-8"))
         self.put(".bazelrc", "common --incompatible_autoload_externally=\n")
         self.put("MODULE.bazel", 'module(name = "fixture")\n')
@@ -148,35 +160,55 @@ fixture_test(name = "other_clippy_test")
     def assert_lint(self, manifest):
         self.assertEqual(manifest["lint"], ["//app:app_clippy_test", "//app:app_rustfmt_test", "//other:other_clippy_test"])
 
-    def assert_all_units(self, manifest):
+    ALL_TESTS = [
+        "//app:app_doc_test", "//app:app_integration_test", "//app:app_unit_test", "//app:manual_unit_test",
+        "//infra/env:env_contract", "//infra/module:module_contract", "//other:other_unit_test",
+    ]
+
+    def assert_all_tests(self, manifest):
         self.assert_lint(manifest)
-        self.assertEqual(manifest["unit"], ["//app:app_unit_test", "//app:manual_unit_test", "//other:other_unit_test"])
+        self.assertEqual(manifest["tests"], self.ALL_TESTS)
         self.assertTrue(manifest["build_binary"])
 
-    def test_shared_source_reaches_downstream_units_and_visible_manual_child(self):
+    def test_shared_source_reaches_downstream_tests_of_every_kind_and_visible_manual_child(self):
         self.put("shared/src/lib.rs", "changed\n")
         manifest = self.manifest()
         self.assert_lint(manifest)
-        self.assertEqual(manifest["unit"], ["//app:app_unit_test", "//app:manual_unit_test"])
+        self.assertEqual(manifest["tests"], [
+            "//app:app_doc_test", "//app:app_integration_test", "//app:app_unit_test", "//app:manual_unit_test",
+        ])
         self.assertTrue(manifest["build_binary"])
+
+    def test_template_alone_selects_the_contracts_that_render_it_and_no_binary(self):
+        self.put("infra/module/gang.toml.tftpl", "changed\n")
+        manifest = self.manifest()
+        self.assert_lint(manifest)
+        self.assertEqual(manifest["tests"], ["//infra/env:env_contract", "//infra/module:module_contract"])
+        self.assertFalse(manifest["build_binary"])
+
+    def test_a_test_file_selects_only_its_own_contract(self):
+        self.put("infra/env/env.tftest.hcl", "changed\n")
+        manifest = self.manifest()
+        self.assertEqual(manifest["tests"], ["//infra/env:env_contract"])
+        self.assertFalse(manifest["build_binary"])
 
     def test_nearest_package_source_excludes_unrelated_units(self):
         self.put("other/data.rs", "changed\n")
         manifest = self.manifest()
         self.assert_lint(manifest)
-        self.assertEqual(manifest["unit"], ["//other:other_unit_test"])
+        self.assertEqual(manifest["tests"], ["//other:other_unit_test"])
 
     def test_readme_rust_source_selects_affected_unit(self):
         self.put("other/src/README.rs", "changed\n")
         manifest = self.manifest()
         self.assert_lint(manifest)
-        self.assertEqual(manifest["unit"], ["//other:other_unit_test"])
+        self.assertEqual(manifest["tests"], ["//other:other_unit_test"])
 
     def test_nested_readme_data_selects_affected_unit(self):
         self.put("other/src/README.md", "changed\n")
         manifest = self.manifest()
         self.assert_lint(manifest)
-        self.assertEqual(manifest["unit"], ["//other:other_unit_test"])
+        self.assertEqual(manifest["tests"], ["//other:other_unit_test"])
 
     def test_ordinary_docs_select_only_lint(self):
         self.put("docs/guide.md", "changed\n")
@@ -185,52 +217,60 @@ fixture_test(name = "other_clippy_test")
         self.put("notes/PLAN.md", "changed\n")
         manifest = self.manifest()
         self.assert_lint(manifest)
-        self.assertEqual(manifest["unit"], [])
+        self.assertEqual(manifest["tests"], [])
         self.assertFalse(manifest["build_binary"])
 
     def test_binary_only_source_still_builds_binary(self):
         self.put("gang-only.txt", "changed\n")
         manifest = self.manifest()
-        self.assertEqual(manifest["unit"], [])
+        self.assertEqual(manifest["tests"], [])
         self.assertTrue(manifest["build_binary"])
 
-    def test_unrelated_infra_does_not_build_binary(self):
+    def test_a_file_that_no_rule_lists_selects_all_tests(self):
+        # Its consumer is outside the query graph, so its tests are unknowable.
         self.put("infra/settings.tf", "changed\n")
-        manifest = self.manifest()
-        self.assertEqual(manifest["unit"], [])
-        self.assertFalse(manifest["build_binary"])
+        self.assert_all_tests(self.manifest())
 
-    def test_deleted_source_selects_all_units(self):
+    def test_a_lock_file_read_only_by_a_repository_rule_selects_all_tests(self):
+        self.put("bazel/modules.lock.json", '{"changed": true}\n')
+        self.assert_all_tests(self.manifest())
+
+    def test_a_file_that_a_rule_lists_but_no_test_reaches_selects_no_test(self):
+        # gang-only.txt feeds only the binary filegroup: the graph places it, so nothing else is unknowable.
+        self.put("gang-only.txt", "changed\n")
+        self.assertEqual(self.manifest()["tests"], [])
+
+    def test_deleted_source_selects_all_tests(self):
         (self.root / "shared/src/lib.rs").unlink()
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
-    def test_renamed_source_selects_all_units(self):
+    def test_renamed_source_selects_all_tests(self):
         (self.root / "shared/src/lib.rs").rename(self.root / "shared/src/renamed.rs")
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
-    def test_graph_input_selects_all_units(self):
+    def test_graph_input_selects_all_tests(self):
         self.put("MODULE.bazel", 'module(name = "fixture", version = "1")\n')
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
-    def test_ui_package_manifest_selects_all_units(self):
+    def test_ui_package_manifest_selects_all_tests(self):
         self.put("ui/package.json", '{"name": "fixture"}\n')
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
-    def test_ui_lockfile_selects_all_units(self):
+    def test_ui_lockfile_selects_all_tests(self):
         self.put("ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters: {}\n")
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
-    def test_unknown_file_selects_all_units(self):
+    def test_unknown_file_selects_all_tests(self):
         self.put("app/unowned.rs", "unknown\n")
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
     def test_api_document_is_not_ignored(self):
         self.put("docs/API.md", "changed\n")
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
-    def test_hostile_path_selects_all_units(self):
+    def test_hostile_path_selects_all_tests(self):
         self.put("app/evil) union //....rs", "unknown\n")
-        self.assert_all_units(self.manifest())
+        self.assert_all_tests(self.manifest())
 
     def test_invalid_git_ref_fails_closed(self):
         result = self.select(base="not-a-real-ref")

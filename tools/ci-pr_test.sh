@@ -64,8 +64,8 @@ if FAIL_DARWIN=1 "$script" base head darwin; then
   echo 'a failing Darwin check was accepted' >&2
   exit 1
 fi
-export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"unit":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
-for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures; do
+export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"tests":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
+for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures-1 checks-fixtures-2; do
   : > "$LOG"
   "$script" base head "$phase"
   awk '/^\/\// { print }' "$LOG" > "$scratch/$phase"
@@ -79,7 +79,13 @@ cat > "$scratch/expected-regular" <<'EOF'
 //crates/gang-server:gang_server_clippy_test
 //crates/gang-server:gang_server_unit_test
 EOF
-cmp "$scratch/expected-fixtures" "$scratch/checks-fixtures"
+cat "$scratch/checks-fixtures-"[12] | LC_ALL=C sort > "$scratch/fixtures"
+cmp "$scratch/expected-fixtures" "$scratch/fixtures"
+# The fixture labels are dealt out in sorted order, so neither shard repeats or drops one.
+printf '%s\n' //bazel/opentofu/runner:runner_clippy_test //crates/gang-e2e:local_unit_test > "$scratch/expected-fixtures-1"
+printf '%s\n' //crates/gang-e2e:local_clippy_test > "$scratch/expected-fixtures-2"
+cmp "$scratch/expected-fixtures-1" "$scratch/checks-fixtures-1"
+cmp "$scratch/expected-fixtures-2" "$scratch/checks-fixtures-2"
 cat "$scratch/checks-"[1-4] | LC_ALL=C sort > "$scratch/regular"
 cmp "$scratch/expected-regular" "$scratch/regular"
 printf '//crates/gang-server:gang_server_clippy_test\n' > "$scratch/expected-checks-4"
@@ -87,14 +93,29 @@ printf '//crates/gang-server:gang_server_unit_test\n' > "$scratch/expected-check
 cmp "$scratch/expected-checks-4" "$scratch/checks-4"
 cmp "$scratch/expected-checks-1" "$scratch/checks-1"
 test ! -s "$scratch/checks-5"
-MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"unit":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true}'
+# OpenTofu contracts need the toolchain seed that only the fixtures phases install.
+MANIFEST='{"lint":["//crates/gang-server:gang_server_clippy_test"],"tests":["//infra/terraform/environments/example:example_contract","//infra/terraform/modules/deployment:deployment_contract"],"build_binary":false}'
+for phase in checks-{1..5} checks-fixtures-{1,2}; do
+  : > "$LOG"
+  "$script" base head "$phase"
+  awk '/^\/\/infra\// { print }' "$LOG" > "$scratch/infra-$phase"
+done
+printf '%s\n' //infra/terraform/environments/example:example_contract //infra/terraform/modules/deployment:deployment_contract > "$scratch/expected-infra"
+cat "$scratch/infra-checks-fixtures-"[12] > "$scratch/infra-fixtures"
+cmp "$scratch/expected-infra" "$scratch/infra-fixtures"
+printf '%s\n' //infra/terraform/environments/example:example_contract > "$scratch/expected-infra-1"
+printf '%s\n' //infra/terraform/modules/deployment:deployment_contract > "$scratch/expected-infra-2"
+cmp "$scratch/expected-infra-1" "$scratch/infra-checks-fixtures-1"
+cmp "$scratch/expected-infra-2" "$scratch/infra-checks-fixtures-2"
+for phase in checks-{1..5}; do test ! -s "$scratch/infra-$phase"; done
+MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"tests":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true}'
 : > "$LOG"
-for phase in checks-{1..5} checks-fixtures; do "$script" base head "$phase"; done
+for phase in checks-{1..5} checks-fixtures-{1,2}; do "$script" base head "$phase"; done
 printf '%s\n' '//crates/gang-engine:gang_engine_clippy_test' '//crates/gang-engine:gang_engine_unit_test' > "$scratch/expected-moved"
 awk '/^\/\// { print }' "$LOG" | LC_ALL=C sort > "$scratch/moved"
 cmp "$scratch/expected-moved" "$scratch/moved"
 : > "$LOG"
-export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"unit":["//crate:crate_unit_test"],"build_binary":true}'
+export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"tests":["//crate:crate_unit_test"],"build_binary":true}'
 "$script" base head portable
 "$script" base head binary
 GANG_CI_EXECUTION_LOG="$scratch/build.zst" "$script" base head binary
@@ -122,7 +143,7 @@ selector base head
 EOF
 cmp "$scratch/expected" "$LOG"
 : > "$LOG"
-export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":false}'
+export MANIFEST='{"lint":["//:root_clippy_test"],"tests":[],"build_binary":false}'
 "$script" base head binary
 "$script" base head checks-1
 cat > "$scratch/expected" <<'EOF'
@@ -143,17 +164,17 @@ while IFS= read -r manifest; do
   cmp "$scratch/expected" "$LOG"
 done <<'EOF'
 {}
-{"lint":[],"unit":[],"build_binary":false}
-{"lint":["//pkg:ok"],"unit":[],"extra":[]}
-{"lint":["//pkg:ok"],"lint":["//pkg:ok"],"unit":[],"build_binary":false}
-{"lint":["//pkg:ok"],"unit":["//pkg:bad\n//:injected"],"build_binary":true}
-{"lint":["//pkg:../bad"],"unit":[],"build_binary":false}
-{"lint":[1],"unit":[],"build_binary":false}
-{"lint":["//pkg:ok"],"unit":[],"build_binary":"false"}
-{"lint":["//pkg:ok"],"unit":["//pkg:ok_unit_test"],"build_binary":false}
+{"lint":[],"tests":[],"build_binary":false}
+{"lint":["//pkg:ok"],"tests":[],"extra":[]}
+{"lint":["//pkg:ok"],"lint":["//pkg:ok"],"tests":[],"build_binary":false}
+{"lint":["//pkg:ok"],"tests":["//pkg:bad\n//:injected"],"build_binary":true}
+{"lint":["//pkg:../bad"],"tests":[],"build_binary":false}
+{"lint":[1],"tests":[],"build_binary":false}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":"false"}
+{"lint":["//pkg:ok"],"tests":"//pkg:ok","build_binary":false}
 not json
 EOF
-export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":true}'
+export MANIFEST='{"lint":["//:root_clippy_test"],"tests":[],"build_binary":true}'
 for phase_failure in 'portable FAIL_LINT' 'portable FAIL_PROBE' 'binary FAIL_SELECTOR' 'binary FAIL_BAZEL' 'checks-1 FAIL_BAZEL'; do
   read -r phase failure <<<"$phase_failure"
   : > "$LOG"
