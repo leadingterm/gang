@@ -757,6 +757,9 @@ struct TrackedAttempt {
     cpu_window: CpuWindow,
     observed_cpu_millicores: u64,
     reserved_disk_bytes: u64,
+    /// Working set from the latest sample, falling back to `memory.current` only when none was
+    /// sampled. Ranks pressure victims and feeds the soft ceiling, on the same basis as the
+    /// reservation learned from working sets.
     last_memory_bytes: u64,
     last_disk_bytes: u64,
     usage: AttemptUsage,
@@ -1755,7 +1758,9 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             entry.usage.record_oom_kills(sample.oom_kills);
             let observed = sample
-                .current_memory_bytes
+                .working_set_memory_bytes
+                .filter(|value| *value > 0)
+                .or(sample.current_memory_bytes)
                 .or(sample.peak_memory_bytes)
                 .unwrap_or(0);
             entry.last_memory_bytes = observed;
@@ -1809,6 +1814,8 @@ impl<P: SampleProbe> WorkerSampler<P> {
         }
     }
 
+    /// Kills the attempt chosen by [`pick_pressure_victim`] over each attempt's latest usage. Memory
+    /// usage is the working set, so page cache an attempt can drop never makes it the victim.
     fn kill_pressure_victim(&mut self, resource: PressureResource) -> Option<AttemptId> {
         let selected = {
             let mut state = self.registry.state.lock();
@@ -2742,6 +2749,205 @@ mod tests {
         assert_eq!(usage.peak_memory_bytes, Some(250_000));
         assert_eq!(usage.cpu_time, Some(Duration::from_millis(80)));
         assert!(registry.is_quiescence_settled());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_heavy_attempt_is_not_the_pressure_victim_ahead_of_one_whose_anonymous_memory_grew()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let probe = FakeProbe::default();
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+
+        let cache_heavy = AttemptId::try_new("cache-heavy")?;
+        let anon_grew = AttemptId::try_new("anon-grew")?;
+        let (tx_cache, rx_cache) = kill_channel();
+        let (tx_anon, rx_anon) = kill_channel();
+        let _cache_guard = registry.register(AttemptRegistration {
+            attempt: cache_heavy.clone(),
+            attempt_dir: PathBuf::from("/work/cache-heavy"),
+            side_channel_dir: PathBuf::from("/work/.side_channels/cache-heavy"),
+            reserved_cpu_millicores: 0,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 500_000,
+            reserved_disk_bytes: 0,
+            kill: tx_cache,
+        });
+        let _anon_guard = registry.register(AttemptRegistration {
+            attempt: anon_grew.clone(),
+            attempt_dir: PathBuf::from("/work/anon-grew"),
+            side_channel_dir: PathBuf::from("/work/.side_channels/anon-grew"),
+            reserved_cpu_millicores: 0,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 500_000,
+            reserved_disk_bytes: 0,
+            kill: tx_anon,
+        });
+
+        probe.set_cgroup_path(
+            Path::new("/work/.side_channels/cache-heavy"),
+            PathBuf::from("/cg/cache-heavy"),
+        );
+        probe.set_cgroup_path(
+            Path::new("/work/.side_channels/anon-grew"),
+            PathBuf::from("/cg/anon-grew"),
+        );
+        // Eight times the reservation, all of it reclaimable page cache: the working set stays
+        // within the reservation.
+        probe.set_attempt_cgroup(
+            Path::new("/cg/cache-heavy"),
+            AttemptCgroupSample {
+                current_memory_bytes: Some(4_000_000),
+                working_set_memory_bytes: Some(100_000),
+                peak_memory_bytes: None,
+                cpu_time: Some(Duration::from_millis(10)),
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+        );
+        // Anonymous memory grew past the reservation.
+        probe.set_attempt_cgroup(
+            Path::new("/cg/anon-grew"),
+            AttemptCgroupSample {
+                current_memory_bytes: Some(600_000),
+                working_set_memory_bytes: Some(600_000),
+                peak_memory_bytes: None,
+                cpu_time: Some(Duration::from_millis(10)),
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+        );
+
+        let reserve = base_config().memory.reserve.get().get();
+        probe.set_memory_pool(MemoryPoolSample {
+            psi_total_us: Some(1_000),
+            available_bytes: Some(reserve - 1),
+        });
+        assert_eq!(sampler.poll_memory_pressure(t(0)), None);
+        probe.set_memory_pool(MemoryPoolSample {
+            psi_total_us: Some(21_000),
+            available_bytes: Some(reserve - 1),
+        });
+        assert_eq!(sampler.poll_memory_pressure(t(100)), None);
+        probe.set_memory_pool(MemoryPoolSample {
+            psi_total_us: Some(41_000),
+            available_bytes: Some(reserve - 1),
+        });
+        let victim = sampler.poll_memory_pressure(t(200));
+        assert_eq!(
+            victim,
+            Some(anon_grew),
+            "the attempt whose anonymous memory grew is the victim, not the page-cache one"
+        );
+        assert_eq!(rx_anon.reason(), Some(KillReason::Memory));
+        assert_eq!(rx_cache.reason(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn soft_ceiling_ignores_page_cache_and_kills_on_working_set_breach()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = base_config();
+        config.memory.enforcement = MemoryEnforcement::Soft;
+        config.memory.soft_samples = NonZeroU32::MIN;
+        let probe = FakeProbe::default();
+        let sampler = WorkerSampler::new(config, probe.clone());
+        let registry = sampler.registry();
+
+        let attempt = AttemptId::try_new("soft-cache")?;
+        let (tx, rx) = kill_channel();
+        let _guard = registry.register(AttemptRegistration {
+            attempt: attempt.clone(),
+            attempt_dir: PathBuf::from("/work/soft-cache"),
+            side_channel_dir: PathBuf::from("/work/.side_channels/soft-cache"),
+            reserved_cpu_millicores: 0,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 100_000,
+            reserved_disk_bytes: 0,
+            kill: tx,
+        });
+        probe.set_cgroup_path(
+            Path::new("/work/.side_channels/soft-cache"),
+            PathBuf::from("/cg/soft-cache"),
+        );
+
+        // Soft ceiling is 100_000 * 120% = 120_000. memory.current is above it, the working set
+        // is not, and 150_000 stays under the 200% immediate-kill spike.
+        probe.set_attempt_cgroup(
+            Path::new("/cg/soft-cache"),
+            AttemptCgroupSample {
+                current_memory_bytes: Some(150_000),
+                working_set_memory_bytes: Some(50_000),
+                peak_memory_bytes: None,
+                cpu_time: None,
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+        );
+        for _ in 0..3 {
+            assert!(sampler.sample_memory_attempts().is_empty());
+        }
+        assert_eq!(rx.reason(), None);
+
+        probe.set_attempt_cgroup(
+            Path::new("/cg/soft-cache"),
+            AttemptCgroupSample {
+                current_memory_bytes: Some(150_000),
+                working_set_memory_bytes: Some(130_000),
+                peak_memory_bytes: None,
+                cpu_time: None,
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+        );
+        assert_eq!(sampler.sample_memory_attempts(), vec![attempt]);
+        assert_eq!(rx.reason(), Some(KillReason::Memory));
+        Ok(())
+    }
+
+    #[test]
+    fn soft_ceiling_falls_back_to_memory_current_without_a_working_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = base_config();
+        config.memory.enforcement = MemoryEnforcement::Soft;
+        config.memory.soft_samples = NonZeroU32::MIN;
+        let probe = FakeProbe::default();
+        let sampler = WorkerSampler::new(config, probe.clone());
+        let registry = sampler.registry();
+
+        let attempt = AttemptId::try_new("soft-no-ws")?;
+        let (tx, rx) = kill_channel();
+        let _guard = registry.register(AttemptRegistration {
+            attempt: attempt.clone(),
+            attempt_dir: PathBuf::from("/work/soft-no-ws"),
+            side_channel_dir: PathBuf::from("/work/.side_channels/soft-no-ws"),
+            reserved_cpu_millicores: 0,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 100_000,
+            reserved_disk_bytes: 0,
+            kill: tx,
+        });
+        probe.set_cgroup_path(
+            Path::new("/work/.side_channels/soft-no-ws"),
+            PathBuf::from("/cg/soft-no-ws"),
+        );
+        probe.set_attempt_cgroup(
+            Path::new("/cg/soft-no-ws"),
+            AttemptCgroupSample {
+                current_memory_bytes: Some(150_000),
+                working_set_memory_bytes: None,
+                peak_memory_bytes: None,
+                cpu_time: None,
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+        );
+        assert_eq!(sampler.sample_memory_attempts(), vec![attempt]);
+        assert_eq!(rx.reason(), Some(KillReason::Memory));
         Ok(())
     }
 
