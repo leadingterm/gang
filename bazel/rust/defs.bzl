@@ -141,7 +141,8 @@ def _workspace_rust_integration_tests(
         data,
         deps,
         proc_macro_deps,
-        env):
+        env,
+        tags):
     integration_srcs = native.glob(["tests/*.rs"], allow_empty = True)
     if not integration_srcs:
         return []
@@ -163,7 +164,7 @@ def _workspace_rust_integration_tests(
         deps = deps + external.deps,
         env = env,
         proc_macro_deps = proc_macro_deps + external.proc_macro_deps,
-        tags = ["rust"],
+        tags = ["rust"] + tags,
         **_common()
     )
     return [
@@ -196,8 +197,12 @@ def workspace_rust_library(
         test_env = None,
         test_runtime_data = None,
         test_support = False,
-        test_support_deps = None):
-    """Declares a workspace library using Cargo-derived external metadata."""
+        test_support_deps = None,
+        integration_test_tags = None):
+    """Declares a workspace library using Cargo-derived external metadata.
+
+    `integration_test_tags` apply to every `tests/*.rs` target of the library.
+    """
     _package_sources()
     deps = _unique(deps or [])
     dev_deps = _unique(dev_deps or [])
@@ -244,6 +249,7 @@ def workspace_rust_library(
         deps = _unique([":" + name] + deps + dev_deps),
         proc_macro_deps = _unique(proc_macro_deps or []),
         env = test_env,
+        tags = integration_test_tags or [],
     )
     _workspace_rust_lint_tests(
         name,
