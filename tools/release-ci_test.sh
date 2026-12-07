@@ -13,7 +13,7 @@ yq -er '.jobs.locate.steps[] | select(.name == "Validate release changelog") | .
 workflow="$script_dir/../.github/workflows/release.yml"
 yq -o=json '.jobs' "$workflow" | jq -e '
   . as $jobs
-  | ($jobs.publish.needs == ["locate", "images", "amis", "controller_image"])
+  | ($jobs.publish.needs == ["locate", "macos_release", "images", "amis", "controller_image"])
     and ($jobs.controller_image.needs == "locate")
     and ($jobs.controller_image["runs-on"] == "ubuntu-24.04")
     and ([$jobs.controller_image.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | [.with.name, .with["run-id"]]] == [["gang-aarch64-unknown-linux-musl", "${{ needs.locate.outputs.run-id }}"]])
@@ -40,7 +40,15 @@ yq -o=json '.jobs' "$workflow" | jq -e '
     and ($jobs.images.needs == "locate")
     and ($jobs.images["if"] == "${{ !(github.event_name == '\''workflow_dispatch'\'' && startsWith(github.ref, '\''refs/tags/v'\'')) }}")
     and ($jobs.images.strategy.matrix.include | length == 2)
-    and ($jobs.amis["if"] == "${{ !cancelled() && ((github.event_name == '\''push'\'' && needs.locate.result == '\''success'\'' && needs.images.result == '\''success'\'') || (github.event_name == '\''workflow_dispatch'\'' && startsWith(github.ref, '\''refs/tags/v'\''))) }}")
+    and ($jobs.amis.needs == ["locate", "macos_release", "images"])
+    and ($jobs.macos_release.needs == "locate")
+    and ($jobs.macos_release["runs-on"] == "macos-15")
+    and ($jobs.macos_release["if"] == "${{ !(github.event_name == '\''workflow_dispatch'\'' && startsWith(github.ref, '\''refs/tags/v'\'')) }}")
+    and ([$jobs.macos_release.steps[] | select((.uses // "") | startswith("actions/checkout@")) | .with] == [{"ref":"${{ github.sha }}", "persist-credentials":false}])
+    and ([$jobs.macos_release.steps[] | select(.name == "Build the release binary") | .run | (contains("bazel build --config=release") and contains("//:gang"))] == [true])
+    and ([$jobs.macos_release.steps[] | select(.uses == "./.github/actions/upload-gang") | .with] == [{"target":"aarch64-apple-darwin", "release-config":"true"}])
+    and ([$jobs.publish.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | select(.with.name == "gang-aarch64-apple-darwin") | [.with.path, .with["run-id"]]] == [["dist", null]])
+    and ($jobs.amis["if"] == "${{ !cancelled() && ((github.event_name == '\''push'\'' && needs.locate.result == '\''success'\'' && needs.macos_release.result == '\''success'\'' && needs.images.result == '\''success'\'') || (github.event_name == '\''workflow_dispatch'\'' && startsWith(github.ref, '\''refs/tags/v'\''))) }}")
     and ([$jobs.images.steps[] | select((.uses // "") | startswith("aws-actions/configure-aws-credentials@"))] == [])
     and ($jobs.locate.outputs == {"run-id":"${{ steps.ci.outputs.run-id }}", "release-artifact-ids":"${{ steps.ci.outputs.release-artifact-ids }}"})
     and ($jobs.locate.permissions == {"actions":"read", "contents":"read"})
