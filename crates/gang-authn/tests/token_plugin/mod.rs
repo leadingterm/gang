@@ -704,3 +704,87 @@ async fn a_session_with_less_than_a_whole_second_left_is_refused() {
         "a session with under a second left must not be issued, got {result:?}"
     );
 }
+
+/// A plugin whose providers are `providers`, on the same signer as every other plugin of the
+/// test host: a controller of the same deployment after a rollout changed the provider list.
+fn plugin_trusting(providers: &[&str]) -> Token {
+    let providers = serde_json::to_string(providers).expect("the providers serialize");
+    plugin(&format!(r#"{{"providers": {providers}}}"#))
+}
+
+/// Removing a provider revokes the tokens it minted on every controller that no longer trusts it,
+/// and no other provider's tokens or its own still-configured ones are affected.
+#[tokio::test]
+async fn a_token_of_a_removed_provider_is_refused_on_a_controller_that_no_longer_trusts_it() {
+    let host = host();
+    host.accept_proof("other-idp", "carol-proof", "carol@example.com");
+    let before = plugin_trusting(&[PROVIDER, "other-idp"]);
+    let alice = issue_token(&before, &host, ALICE_PROOF).await;
+    let carol = issue(&before, &host, "other-idp", "carol-proof")
+        .await
+        .expect("carol's proof is accepted")
+        .token
+        .expose()
+        .to_owned();
+    let alice_headers = bearer(&alice);
+    let carol_headers = bearer(&carol);
+    assert!(
+        authenticate(&before, &host, &alice_headers)
+            .await
+            .expect("alice is trusted")
+            .is_some()
+    );
+
+    let after = plugin_trusting(&["other-idp"]);
+
+    let removed = authenticate(&after, &host, &alice_headers).await;
+    assert!(
+        matches!(
+            removed,
+            Err(PortError::Rejected {
+                reason: Rejection::InvalidProof,
+                ..
+            })
+        ),
+        "{removed:?}"
+    );
+    assert_eq!(
+        authenticate(&after, &host, &carol_headers)
+            .await
+            .expect("carol's provider is still trusted")
+            .map(|identity| identity.principal.to_string()),
+        Some("carol@example.com".to_owned())
+    );
+}
+
+/// The refusal also covers a session token, which is verified through the same path.
+#[tokio::test]
+async fn a_session_token_of_a_removed_provider_is_refused() {
+    let host = host();
+    host.accept_proof("other-idp", "carol-proof", "carol@example.com");
+    let before = plugin_trusting(&[PROVIDER, "other-idp"]);
+    let session = issue_session(&before, &host, PROVIDER, ALICE_PROOF)
+        .await
+        .expect("the session is issued")
+        .token
+        .expose()
+        .to_owned();
+    let after = plugin_trusting(&["other-idp"]);
+    let peer = Peer::default();
+    let headers = HeaderMap::new();
+
+    let removed = after
+        .authenticate(&host, &session_evidence(&peer, &headers, &session))
+        .await;
+
+    assert!(
+        matches!(
+            removed,
+            Err(PortError::Rejected {
+                reason: Rejection::InvalidProof,
+                ..
+            })
+        ),
+        "{removed:?}"
+    );
+}
