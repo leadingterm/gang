@@ -1325,7 +1325,9 @@ mod harness {
         /// A hold candidate is an aged action that fits no worker now (EASY: its placement fails
         /// for capacity). A candidate that lost its hold this step while it could still drain
         /// that worker must not rank ahead of a holder of its tier in that fleet whose worker it
-        /// could drain: the hold that gives way is always its tier's youngest. A head that now fits
+        /// could drain: whether its tier gave back a slot it borrowed beyond its weighted share or
+        /// a higher-ranked head of its tier took the slot, the hold that gives way is always its
+        /// tier's youngest. A head that now fits
         /// a worker is left to placement, and one whose own worker no longer fits it lost its hold
         /// as ineligible and takes a new one when its fleet is scanned.
         fn verify_released_heads_keep_rank(&self, context: &str) {
@@ -3518,36 +3520,43 @@ mod harness {
         }
     }
 
-    /// Interactive core-seconds the shard cohort scenario completes by the cohort's two-wave
-    /// window with at most one hold per priority tier, the rule this change replaced (measured at
-    /// 8b73c74; the knob that selected it no longer exists).
-    const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: u64 = 43_200;
-    /// The share of that the shipped rule must keep while Gate holds all but one worker: 16%.
-    /// The scenario has no jitter, so the measured 7,320 core-seconds (16.9%) only moves when the
-    /// policy does; the margin of under one point, rounding down to a whole percent, absorbs
+    /// Interactive core-seconds the shard cohort scenario completes by the end of the first wave
+    /// (1,260 s) and of the second (1,860 s) with at most one hold per priority tier, the rule this
+    /// change replaced (measured at 8b73c74; the knob that selected it no longer exists).
+    const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: [u64; 2] = [15_360, 43_200];
+    /// The shares of those the shipped rule must keep while Gate shards hold most workers: 37% and
+    /// 16%. The scenario has no jitter, so the measured 5,820 (37.9%) and 7,080 (16.4%)
+    /// core-seconds only move when the policy does; rounding down to a whole percent absorbs
     /// tie-break shifts but fails any change that costs Interactive a test.
-    const COHORT_INTERACTIVE_FLOOR_PERCENT: u64 = 16;
+    const COHORT_INTERACTIVE_FLOOR_PERCENT: [u64; 2] = [37, 16];
 
-    /// The Gate shard cohort with the mixed scenario's Interactive rounds queued behind it. While
-    /// Gate holds 12 of the 13 workers, Interactive keeps a measured floor of its throughput under
-    /// one hold per tier through the cohort's two-wave window, and finishes all of its work by
-    /// 3,600 s, as it does under one hold per tier.
+    /// The Gate shard cohort with the mixed scenario's Interactive rounds queued behind it. Hold
+    /// slots follow the tier dispatch weights, so Gate keeps 9 of the 12 and Interactive 3 while
+    /// both have aged blocked heads. Interactive keeps a measured floor of its throughput under one
+    /// hold per tier through each wave and finishes all of its work by 3,600 s, as it does under
+    /// one hold per tier, and the shards still start within two waves.
     #[test]
     fn a_gate_cohort_leaves_interactive_a_floor() {
         let mut fleet = DrainFleet::shard_cohort(true);
         let holds = fleet.workers.len() - 1;
-        let first_wave_ms = filler_ms(drain_order()[holds - 1], DRAIN_FILLERS);
-        let window_end = fleet.started_ms + first_wave_ms + SHARD_MS;
+        let order = drain_order();
+        let first_wave_ms = filler_ms(order[holds - 1], DRAIN_FILLERS);
+        let wave_ends = [first_wave_ms, first_wave_ms + SHARD_MS];
         let all_done_end = fleet.started_ms + 3_600_000;
         fleet.run_until(all_done_end);
         let interactive = fleet.interactive.clone();
-        let in_window = fleet.completed_core_s(&interactive, window_end);
-        assert!(
-            in_window * 100
-                >= ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S * COHORT_INTERACTIVE_FLOOR_PERCENT,
-            "Interactive completed {in_window} core-s by {} s, under {COHORT_INTERACTIVE_FLOOR_PERCENT}% of one hold per tier's {ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S}",
-            (window_end - fleet.started_ms) / 1_000
-        );
+        for ((wave_ms, baseline), floor) in wave_ends
+            .into_iter()
+            .zip(ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S)
+            .zip(COHORT_INTERACTIVE_FLOOR_PERCENT)
+        {
+            let completed = fleet.completed_core_s(&interactive, fleet.started_ms + wave_ms);
+            assert!(
+                completed * 100 >= baseline * floor,
+                "Interactive completed {completed} core-s by {} s, under {floor}% of one hold per tier's {baseline}",
+                wave_ms / 1_000
+            );
+        }
         let total: u64 = interactive
             .iter()
             .map(|(operation, cores)| cores * fleet.runtimes[operation] / 1_000)
@@ -3556,6 +3565,16 @@ mod harness {
             fleet.completed_core_s(&interactive, all_done_end),
             total,
             "all Interactive work completes by 3,600 s"
+        );
+        let last_shard_ms = fleet
+            .heads
+            .iter()
+            .filter_map(|&shard| fleet.head_start(shard))
+            .map(|(_, started_ms)| started_ms - fleet.started_ms)
+            .max();
+        assert!(
+            last_shard_ms.is_some_and(|last| last <= wave_ends[1]),
+            "the last shard started at {last_shard_ms:?} ms, after the two-wave bound"
         );
     }
 

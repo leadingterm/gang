@@ -352,25 +352,116 @@ enum HoldRoom {
     Evict(QueueKey),
 }
 
+/// How many of `limit` hold slots each tier in `demand` gets, by dispatch index: its share by
+/// the weighted fair dispatch weights ([`qos::PriorityTier::dispatch_weight`]), the one fact for
+/// how tiers share a fleet. Each demanding tier gets at least one slot while the limit allows,
+/// the rest follows the weights by largest remainder (ties to the higher tier), and the shares
+/// add up to the limit. With fewer slots than demanding tiers, the higher tiers get one each.
+fn hold_shares(
+    limit: usize,
+    demand: [bool; qos::PriorityTier::DISPATCH_ORDER.len()],
+) -> [usize; qos::PriorityTier::DISPATCH_ORDER.len()] {
+    let mut shares = [0; qos::PriorityTier::DISPATCH_ORDER.len()];
+    let tiers = qos::PriorityTier::DISPATCH_ORDER
+        .into_iter()
+        .filter(|tier| demand[tier.dispatch_index()]);
+    if tiers.clone().count() > limit {
+        for tier in tiers.take(limit) {
+            shares[tier.dispatch_index()] = 1;
+        }
+        return shares;
+    }
+    let weight = |tier: qos::PriorityTier| u64::from(tier.dispatch_weight());
+    let total_weight: u64 = tiers.clone().map(weight).sum();
+    let slots = u64::try_from(limit).unwrap_or(u64::MAX);
+    // Exact shares are `slots * weight / total_weight`; remainders rank who rounds up.
+    let mut remainders = [0_u64; qos::PriorityTier::DISPATCH_ORDER.len()];
+    let mut assigned = 0;
+    for tier in tiers.clone() {
+        let exact = slots * weight(tier);
+        let index = tier.dispatch_index();
+        let floor = usize::try_from(exact / total_weight).unwrap_or(limit);
+        shares[index] = floor.max(1);
+        remainders[index] = if floor == 0 { 0 } else { exact % total_weight };
+        assigned += shares[index];
+    }
+    // Hand out what flooring left, largest remainder first; ties go to the higher tier.
+    while assigned < limit {
+        let Some(tier) = tiers.clone().max_by(|left, right| {
+            remainders[left.dispatch_index()]
+                .cmp(&remainders[right.dispatch_index()])
+                .then_with(|| left.cmp(right))
+        }) else {
+            break;
+        };
+        shares[tier.dispatch_index()] += 1;
+        remainders[tier.dispatch_index()] = 0;
+        assigned += 1;
+    }
+    // Minimums can overshoot: take back from the largest share, the lowest tier on a tie.
+    while assigned > limit {
+        let Some(tier) = tiers
+            .clone()
+            .filter(|tier| shares[tier.dispatch_index()] > 1)
+            .max_by(|left, right| {
+                shares[left.dispatch_index()]
+                    .cmp(&shares[right.dispatch_index()])
+                    .then_with(|| right.cmp(left))
+            })
+        else {
+            break;
+        };
+        shares[tier.dispatch_index()] -= 1;
+        assigned -= 1;
+    }
+    shares
+}
+
+/// The hold that gives way in `fleet` so its holds fit `limit`, given `demand`: the youngest hold
+/// of the lowest tier holding more than its [`hold_shares`] share.
+fn borrowed_hold(
+    fleet: usize,
+    limit: usize,
+    demand: [bool; qos::PriorityTier::DISPATCH_ORDER.len()],
+    queue: &OperationQueue,
+) -> Option<QueueKey> {
+    let held = queue.holds_by_tier(fleet);
+    let shares = hold_shares(limit, demand);
+    queue.last_hold_where(fleet, |holder| {
+        let tier = holder.tier().dispatch_index();
+        held[tier] > shares[tier]
+    })
+}
+
 /// Whether `head` may start a hold in `fleet`.
 ///
-/// Each tier's first hold is guaranteed. At the fleet hold limit the hold that gives way is the
-/// youngest extra hold of the lowest tier, counting `head`'s own: when that is `head`, it gets no
-/// room. Without any extra hold, the lowest hold gives way to a higher tier's first.
+/// Under the fleet hold limit, any head may take a free slot, so slots a tier cannot use pass to
+/// the others. At the limit the slots follow [`hold_shares`] among the tiers that hold or, like
+/// `head`'s, have an aged blocked head: a tier under its share reclaims a slot another tier
+/// borrowed, evicting the youngest hold of the lowest tier over its share, and a tier at its share
+/// replaces only its own youngest hold, when that ranks below `head`.
 fn hold_room(
     fleet: usize,
     head: QueueKey,
     queue: &OperationQueue,
     workers: &WorkerRegistry,
 ) -> Option<HoldRoom> {
-    if queue.headrooms(fleet).count() < fleet_hold_limit(fleet, workers) {
+    let limit = fleet_hold_limit(fleet, workers);
+    let holds = queue.holds_by_tier(fleet);
+    if holds.iter().sum::<usize>() < limit {
         return Some(HoldRoom::Free);
     }
-    if let Some(victim) = queue.yielding_hold(fleet, Some(head)) {
-        return (victim != head).then_some(HoldRoom::Evict(victim));
-    }
-    let (lowest, _) = queue.headrooms(fleet).last()?;
-    (lowest.tier() < head.tier()).then_some(HoldRoom::Evict(lowest))
+    let tier = head.tier().dispatch_index();
+    let mut demand = holds.map(|count| count > 0);
+    demand[tier] = true;
+    let victim = if holds[tier] < hold_shares(limit, demand)[tier] {
+        borrowed_hold(fleet, limit, demand, queue)
+    } else {
+        queue
+            .last_hold_where(fleet, |holder| holder.tier() == head.tier())
+            .filter(|&youngest| youngest > head)
+    };
+    victim.map(HoldRoom::Evict)
 }
 
 /// Whether a Gate `head` may pin a worker that `holder` pins for a lower tier.
@@ -677,15 +768,11 @@ fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers
                 queue.clear_headroom(fleet, head, HeadroomRelease::Ineligible);
             }
         }
-        let excess = queue
-            .headrooms(fleet)
-            .count()
-            .saturating_sub(fleet_hold_limit(fleet, workers));
+        let limit = fleet_hold_limit(fleet, workers);
+        let excess = queue.headrooms(fleet).count().saturating_sub(limit);
         for _ in 0..excess {
-            let Some(head) = queue
-                .yielding_hold(fleet, None)
-                .or_else(|| queue.headrooms(fleet).last().map(|(head, _)| head))
-            else {
+            let demand = queue.holds_by_tier(fleet).map(|count| count > 0);
+            let Some(head) = borrowed_hold(fleet, limit, demand, queue) else {
                 break;
             };
             queue.clear_headroom(fleet, head, HeadroomRelease::Capacity);
@@ -1995,6 +2082,33 @@ mod tests {
             [Some(keys[1]), None],
             "the two-hold limit keeps one Interactive hold, the first-ranked head's"
         );
+    }
+
+    /// Hold slots follow the dispatch weights (Gate 10, Interactive 3, Background 1) among the
+    /// tiers with demand: at least one each while the limit allows, the rest by largest remainder
+    /// with ties to the higher tier, always adding up to the limit.
+    #[test]
+    fn hold_slots_follow_the_dispatch_weights() {
+        let cases: [(usize, [bool; 3], [usize; 3]); 9] = [
+            (12, [true, true, true], [9, 2, 1]),
+            (12, [true, true, false], [9, 3, 0]),
+            (12, [true, false, false], [12, 0, 0]),
+            (12, [false, true, true], [0, 9, 3]),
+            (4, [false, true, true], [0, 3, 1]),
+            (3, [true, true, false], [2, 1, 0]),
+            (3, [true, true, true], [1, 1, 1]),
+            (2, [true, true, true], [1, 1, 0]),
+            (1, [true, true, false], [1, 0, 0]),
+        ];
+        for (limit, demand, expected) in cases {
+            let shares = hold_shares(limit, demand);
+            assert_eq!(shares, expected, "{limit} slots among {demand:?}");
+            assert_eq!(
+                shares.iter().sum::<usize>(),
+                limit,
+                "{limit} slots among {demand:?}"
+            );
+        }
     }
 
     /// EASY: the tier's hold goes to its first aged action that fits no worker, not to its queue

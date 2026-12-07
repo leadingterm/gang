@@ -5,8 +5,9 @@
   saturated fleet it starts when the first suitable worker drains.
 - Several blocked actions of one priority tier can each hold their own worker, up to the fleet's
   hold limit, so they drain in parallel instead of each waiting for the previous one to start;
-  every aged action takes its hold in the same scan. Each tier's first hold is guaranteed on
-  fleets with at least four workers; further holds give way first, youngest of the lowest tier.
+  every aged action that cannot start takes its hold in the same scan. At the limit the hold
+  slots are shared by the tier dispatch weights (Gate 10, Interactive 3, Background 1), so one
+  tier cannot keep every slot while another has aged blocked work.
   Gate actions may take the earliest-draining worker from a lower-tier hold, which moves aside.
 - Holds are re-planned every scheduling step, oldest first: any hold moves to a worker where its
   action starts strictly sooner on firm ground, never onto a guess about a late attempt. Capacity

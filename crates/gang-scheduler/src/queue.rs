@@ -558,27 +558,31 @@ impl OperationQueue {
         pinned.get(position).map(|&(_, head)| head)
     }
 
-    /// The hold that gives way first once `joining` holds too: among the holds that are not
-    /// their tier's first, the youngest of the lowest tier, which may be `joining` itself.
-    pub(crate) fn yielding_hold(
+    /// The youngest hold in `fleet` whose head `matches`, searching the lowest tier first.
+    pub(crate) fn last_hold_where(
         &self,
         fleet: usize,
-        joining: Option<QueueKey>,
+        matches: impl Fn(QueueKey) -> bool,
     ) -> Option<QueueKey> {
-        let holds = &self.by_fleet.get(fleet)?.holds;
-        let split = joining.map_or(holds.len(), |joining| {
-            holds.partition_point(|hold| hold.head < joining)
-        });
-        let head_at = |position: usize| match joining {
-            Some(joining) if position == split => Some(joining),
-            Some(_) if position > split => holds.get(position - 1).map(|hold| hold.head),
-            _ => holds.get(position).map(|hold| hold.head),
-        };
-        let len = holds.len() + usize::from(joining.is_some());
-        (1..len).rev().find_map(|position| {
-            let (previous, head) = (head_at(position - 1)?, head_at(position)?);
-            (previous.tier() == head.tier()).then_some(head)
-        })
+        self.by_fleet
+            .get(fleet)?
+            .holds
+            .iter()
+            .rev()
+            .map(|hold| hold.head)
+            .find(|&head| matches(head))
+    }
+
+    /// How many holds each tier has in `fleet`, by dispatch index.
+    pub(crate) fn holds_by_tier(
+        &self,
+        fleet: usize,
+    ) -> [usize; PriorityTier::DISPATCH_ORDER.len()] {
+        let mut held = [0; PriorityTier::DISPATCH_ORDER.len()];
+        for (head, _) in self.headrooms(fleet) {
+            held[head.tier().dispatch_index()] += 1;
+        }
+        held
     }
 
     fn hold(&self, fleet: usize, head: QueueKey) -> Option<&HeadroomHold> {
