@@ -85,6 +85,8 @@ mod api_docs_tests;
 #[cfg(test)]
 mod api_events_tests;
 #[cfg(test)]
+mod api_handover_tests;
+#[cfg(test)]
 mod api_principals_tests;
 #[cfg(test)]
 mod api_revocation_tests;

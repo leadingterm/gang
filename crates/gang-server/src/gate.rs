@@ -10,7 +10,7 @@ use gang_spi::{
     Admitted, Authenticated, AuthenticationPort, Evidence, GateDecision, Peer, PortError,
     Rejection, RequestGate, RequestScope,
 };
-use gang_wire::routes::{Method as RouteMethod, accepts_cookie};
+use gang_wire::routes::{Method as RouteMethod, accepts_cookie, is_leader_independent};
 use http::header::AUTHORIZATION;
 use http::request::Parts;
 use http::{Extensions, Method};
@@ -122,6 +122,17 @@ impl<K: Stack, P: AuthenticationPort> Gate<K, P> {
         self
     }
 
+    /// Whether `parts` is a request of a route that any controller may serve, such as token
+    /// issuance. Only the public listener has such routes.
+    fn serves_without_leadership(&self, parts: &Parts) -> bool {
+        self.public.is_some()
+            && parts
+                .method
+                .as_str()
+                .parse::<RouteMethod>()
+                .is_ok_and(|method| is_leader_independent(method, parts.uri.path()))
+    }
+
     /// The session cookie a request may authenticate with. Only the public listener reads it, and
     /// only for a `GET` or `HEAD` of a path that accepts it.
     fn session_cookie<'h>(&self, parts: &'h Parts) -> Option<&'h str> {
@@ -169,7 +180,9 @@ impl<K: Stack, P: AuthenticationPort + 'static> RequestGate for Gate<K, P> {
         parts: &mut Parts,
     ) -> Result<GateDecision, PortError> {
         if self.readiness.as_ref().is_some_and(|ready| match scope {
-            RequestScope::Controller => !ready.admitting(),
+            RequestScope::Controller => {
+                !ready.admitting() && !self.serves_without_leadership(parts)
+            }
             RequestScope::WorkerStore => self.public.is_some() || !ready.worker_store_admitting(),
         }) {
             return Ok(GateDecision::NotLeading);
