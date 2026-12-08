@@ -120,10 +120,27 @@ struct Evidence {
     retention: Value,
 }
 
+/// The deployment module's release for one `tofu test` run: the staged source's own, or its successor.
+#[derive(Clone, Copy)]
+enum Release {
+    Staged,
+    Successor,
+}
+
+/// What one `tofu test` run of the upgrade scenario printed.
+struct UpgradeRun {
+    stdout: Vec<u8>,
+    local_config: String,
+}
+
 /// Stages the source release and extracts its mocked deployment plan.
 ///
+/// The scenario runs twice, the second time as the source's successor release, so that a worker
+/// generation which does not follow the release fails here, before a deployment can leave a fleet on
+/// the old one.
+///
 /// # Errors
-/// Returns an error if staging, `OpenTofu`, or strict plan extraction fails.
+/// Returns an error if staging, `OpenTofu`, strict plan extraction, or the release check fails.
 pub fn upgrade_fixture(
     source: &Path,
     test: &Path,
@@ -135,14 +152,35 @@ pub fn upgrade_fixture(
     let test = fs::canonicalize(test)?;
     let tofu = fs::canonicalize(tofu)?;
     let mirror = fs::canonicalize(mirror)?;
+    let run = upgrade_run(&source, &test, &tofu, &mirror, Release::Staged)?;
+    let successor = upgrade_run(&source, &test, &tofu, &mirror, Release::Successor)?;
+    validate_release_moves_worker_generations(
+        &selected_evidence(&run.stdout)?.seed,
+        &selected_evidence(&successor.stdout)?.seed,
+    )?;
+    let fixture = extract(&run.stdout, run.local_config)?;
+    fs::write(output, serde_json::to_vec(&fixture)?)?;
+    Ok(())
+}
+
+fn upgrade_run(
+    source: &Path,
+    test: &Path,
+    tofu: &Path,
+    mirror: &Path,
+    release: Release,
+) -> Result<UpgradeRun> {
     let work = tempfile::tempdir()?;
-    crate::contract::stage(&source, work.path())?;
+    crate::contract::stage(source, work.path())?;
     let root = work.path().join("infra/terraform/modules/deployment");
-    stage_upgrade_test(&root, &test, &work.path().join("Cargo.toml"))?;
+    if matches!(release, Release::Successor) {
+        advance_release(&work.path().join("Cargo.toml"))?;
+    }
+    stage_upgrade_test(&root, test, &work.path().join("Cargo.toml"))?;
     let local = fs::read_to_string(work.path().join("configs/gang.local.toml"))?;
     let _: toml::Value = toml::from_str(&local)?;
     let command = || {
-        let mut cmd = Command::new(&tofu);
+        let mut cmd = Command::new(tofu);
         cmd.current_dir(&root)
             .env_clear()
             .env("HOME", work.path())
@@ -184,9 +222,46 @@ pub fn upgrade_fixture(
         )
         .into());
     }
-    let fixture = extract(&result.stdout, local)?;
-    fs::write(output, serde_json::to_vec(&fixture)?)?;
+    Ok(UpgradeRun {
+        stdout: result.stdout,
+        local_config: local,
+    })
+}
+
+/// Rewrites the staged `[workspace.package]` version to the next patch release: the module's release
+/// tag is that version, so this is the one change that moves the release and nothing else.
+fn advance_release(manifest: &Path) -> Result<()> {
+    let text = fs::read_to_string(manifest)?;
+    fs::write(manifest, advanced_release(&text)?)?;
     Ok(())
+}
+
+fn advanced_release(manifest: &str) -> Result<String> {
+    let table = manifest
+        .find("[workspace.package]")
+        .ok_or("missing [workspace.package]")?;
+    let key = manifest[table..]
+        .find("\nversion = \"")
+        .ok_or("missing workspace package version")?
+        + table
+        + "\nversion = \"".len();
+    let end = manifest[key..]
+        .find('"')
+        .ok_or("unterminated workspace package version")?
+        + key;
+    let mut parts: Vec<&str> = manifest[key..end].split('.').collect();
+    let patch: u64 = parts
+        .pop()
+        .and_then(|patch| patch.parse().ok())
+        .filter(|_| parts.len() == 2)
+        .ok_or("workspace package version is not MAJOR.MINOR.PATCH")?;
+    Ok(format!(
+        "{}{}.{}{}",
+        &manifest[..key],
+        parts.join("."),
+        patch + 1,
+        &manifest[end..]
+    ))
 }
 
 fn stage_upgrade_test(root: &Path, test: &Path, manifest: &Path) -> Result<()> {
@@ -910,6 +985,39 @@ fn validate_pointer_transition(
             return Err(
                 format!("worker pointer for fleet {fleet} did not follow its change").into(),
             );
+        }
+    }
+    Ok(())
+}
+
+/// The `triggers_replace` of every worker generation pointer in `state`, by address.
+fn worker_triggers(state: &Value) -> Result<BTreeMap<&str, &str>> {
+    let mut triggers = BTreeMap::new();
+    for resource in state_resources(state)? {
+        let Some(address) = resource["address"]
+            .as_str()
+            .filter(|address| address.starts_with(POINTER_PREFIX))
+        else {
+            continue;
+        };
+        triggers.insert(address, string(&resource["values"], "triggers_replace")?);
+    }
+    Ok(triggers)
+}
+
+/// A release moves every worker generation. The module derives each pointer's trigger from one
+/// formula that includes the release, so applying the same configuration as the successor release must
+/// change every trigger: a pointer that holds would leave its fleet on the old generation after the
+/// controller moved. The pointers are whatever the module declares, not a list kept here.
+fn validate_release_moves_worker_generations(release: &Value, successor: &Value) -> Result<()> {
+    let before = worker_triggers(release)?;
+    let after = worker_triggers(successor)?;
+    if before.keys().ne(after.keys()) {
+        return Err("the worker generations differ between a release and its successor".into());
+    }
+    for (address, trigger) in &before {
+        if after[address] == *trigger {
+            return Err(format!("{address} does not change with the release").into());
         }
     }
     Ok(())
@@ -2035,6 +2143,75 @@ mod tests {
 
     fn two_fleets() -> String {
         fleets_toml(&[FLEET, OTHER_FLEET])
+    }
+
+    fn triggers_state(triggers: &[(&str, &str)]) -> Value {
+        let resources: Vec<Value> = triggers
+            .iter()
+            .map(|(fleet, trigger)| {
+                json!({"address":pointer_address(fleet).expect("address"),"type":"terraform_data",
+                    "values":{"id":"worker","triggers_replace":trigger}})
+            })
+            .collect();
+        json!({"values":{"root_module":{"resources":resources}}})
+    }
+
+    #[test]
+    fn a_release_moves_every_worker_generation() {
+        let release = triggers_state(&[(FLEET, "a1"), (OTHER_FLEET, "b1")]);
+        let successor = triggers_state(&[(FLEET, "a2"), (OTHER_FLEET, "b2")]);
+        validate_release_moves_worker_generations(&release, &successor).expect("every fleet moved");
+    }
+
+    #[test]
+    fn a_worker_generation_held_across_a_release_fails() {
+        let release = triggers_state(&[(FLEET, "a1"), (OTHER_FLEET, "b1")]);
+        let successor = triggers_state(&[(FLEET, "a2"), (OTHER_FLEET, "b1")]);
+        let error = validate_release_moves_worker_generations(&release, &successor)
+            .expect_err("a held pointer must fail");
+        let held = pointer_address(OTHER_FLEET).expect("address");
+        assert_eq!(
+            error.to_string(),
+            format!("{held} does not change with the release")
+        );
+    }
+
+    #[test]
+    fn a_release_with_no_worker_generations_has_nothing_to_move() {
+        let none = triggers_state(&[]);
+        validate_release_moves_worker_generations(&none, &none).expect("no pointers, no check");
+    }
+
+    #[test]
+    fn a_release_that_changes_the_fleets_fails() {
+        let release = triggers_state(&[(FLEET, "a1")]);
+        let successor = triggers_state(&[(FLEET, "a2"), (OTHER_FLEET, "b2")]);
+        validate_release_moves_worker_generations(&release, &successor)
+            .expect_err("the fleets must be the same");
+    }
+
+    #[test]
+    fn a_worker_generation_without_its_trigger_fails() {
+        let mut release = triggers_state(&[(FLEET, "a1")]);
+        release["values"]["root_module"]["resources"][0]["values"]
+            .as_object_mut()
+            .expect("values")
+            .remove("triggers_replace");
+        let successor = triggers_state(&[(FLEET, "a2")]);
+        validate_release_moves_worker_generations(&release, &successor)
+            .expect_err("a pointer must expose its trigger");
+    }
+
+    #[test]
+    fn the_successor_release_advances_only_the_workspace_package_patch() {
+        let manifest = "[workspace]\nmembers = []\n\n[workspace.package]\nedition = \"2024\"\nversion = \"0.4.12\"\n\n[workspace.dependencies]\nx = { version = \"1.0.0\" }\nversion = \"9.9.9\"\n";
+        assert_eq!(
+            advanced_release(manifest).expect("advanced"),
+            manifest.replace("version = \"0.4.12\"", "version = \"0.4.13\"")
+        );
+        advanced_release("[workspace.package]\nversion = \"0.4\"\n")
+            .expect_err("not MAJOR.MINOR.PATCH");
+        advanced_release("[workspace]\n").expect_err("no package table");
     }
 
     #[test]
