@@ -31,9 +31,26 @@ runs:
           exit 1
         fi
         sudo -n chmod 0666 /dev/kvm
+    # The install action pipes an unverified `curl -s` download into `unzstd`, so one HTTP error page or
+    # truncated response from GitHub fails the job. Fetch the pinned archive here, verified against
+    # nix-archives.sha256 with retries, and hand the install a local directory to unpack from.
+    - name: Fetch the pinned Nix archive
+      id: nix-archive
+      shell: bash
+      env:
+        # The release that nixbuild/nix-quick-install-action (pinned below) publishes its archives under.
+        NIX_RELEASE: v35
+        NIX_VERSION: '2.34.7'
+        ARCHIVES: ${{ runner.temp }}/nix-archives
+      run: |
+        "$GITHUB_ACTION_PATH/fetch-nix-archive.sh" "$GITHUB_ACTION_PATH/nix-archives.sha256" "$NIX_RELEASE" "$NIX_VERSION" "$ARCHIVES"
+        echo "version=$NIX_VERSION" >> "$GITHUB_OUTPUT"
+        echo "url=file://$ARCHIVES" >> "$GITHUB_OUTPUT"
     - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       with:
         enable_kvm: ${{ inputs.kvm }}
+        nix_version: ${{ steps.nix-archive.outputs.version }}
+        nix_archives_url: ${{ steps.nix-archive.outputs.url }}
     # This archive has no hard byte cap. Keep existing trusted stores read-only.
     - name: Find the default-branch Nix cache
       id: trusted-nix
