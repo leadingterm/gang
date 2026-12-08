@@ -326,13 +326,14 @@ mod tests {
                     assert!(steady > without_exporter, "the metrics reader was not live");
                 };
                 let clock = SystemClock::new();
-                let worker = gang_engine::run_worker(
-                    &spec,
-                    stores,
-                    std::future::pending,
-                    &clock,
-                    sample_and_stop,
-                );
+                let worker = async {
+                    let opened = gang_engine::Worker::open(spec, clock, None).await?;
+                    let opened = opened
+                        .run(stores, std::future::pending, sample_and_stop)
+                        .await?;
+                    opened.close().await;
+                    Ok::<_, gang_engine::WorkerError>(())
+                };
                 Ok(
                     tokio::time::timeout(std::time::Duration::from_secs(5), worker)
                         .await

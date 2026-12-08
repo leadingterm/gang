@@ -24,9 +24,9 @@ use gang_spi::{
     Record, RecordBatchSeq, RecordChange, RecordId, RecordKey, RecordKind, RecordVersion,
     RecordedScalingEvent, Rejection, Remove, Renewal, Replace, RequestGate, RevocationEpoch,
     SandboxPrograms, SandboxedAction, ScalingAuditEvent, ScalingEventSeq, SchedulerPort,
-    SchedulerSnapshot, Scheme, ScratchVolumePort, SignatureAlgorithm, StateRepositoryPort,
-    StoreAccess, StoreKind, Subject, Takeover, TokenIssue, WorkerSpec, WorkerStores, WorkerTls,
-    WorkloadCredentialPort, validate_record_changes,
+    SchedulerSnapshot, SchedulerWorker, Scheme, ScratchVolumePort, SignatureAlgorithm,
+    StateRepositoryPort, StoreAccess, StoreKind, Subject, Takeover, TokenIssue, WorkerSpec,
+    WorkerStores, WorkerTls, WorkloadCredentialPort, validate_record_changes,
 };
 use gang_types::{
     ActionResources, AuthenticationSettings, Bytes, CertSerial, Digest, Fleet, FleetName, FleetSet,
@@ -553,7 +553,24 @@ fn controller_endpoints(number: u32) -> Result<ControllerEndpoints, PortError> {
     })
 }
 
+/// Process-lifetime worker stub returned by [`Stub::open_worker`].
+pub struct StubWorker;
+
+impl SchedulerWorker for StubWorker {
+    async fn run<C: ContentStore, Ac: ActionStore>(
+        self,
+        _stores: WorkerStores<C, Ac>,
+        _tls: WorkerTls<'_>,
+        _stop: impl Future<Output = ()> + Send,
+    ) -> Result<Self, PortError> {
+        Ok(self)
+    }
+
+    async fn close(self) {}
+}
+
 impl SchedulerPort for Stub {
+    type Worker = StubWorker;
     async fn operation_attribution(
         &self,
         _id: gang_types::OperationId,
@@ -691,14 +708,12 @@ impl SchedulerPort for Stub {
         Err(PortError::unavailable("scheduler stub is not serving"))
     }
 
-    async fn run_worker<C: ContentStore, Ac: ActionStore>(
+    async fn open_worker(
         &self,
         _spec: &WorkerSpec,
-        _stores: WorkerStores<C, Ac>,
-        _tls: WorkerTls<'_>,
-        _stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError> {
-        Ok(())
+        _fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self::Worker, PortError> {
+        Ok(StubWorker)
     }
 }
 

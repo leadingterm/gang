@@ -79,7 +79,9 @@ pub use controller::{
     ControllerClosed, ControllerExecuteError, ControllerHandle, ControllerRegisterError,
     LearnedSlot, spawn_controller,
 };
-pub use engine::{Engine, EngineControllerSpec, EngineError, TlsSessionConnector, serve_cache};
+pub use engine::{
+    Engine, EngineControllerSpec, EngineError, EngineWorker, TlsSessionConnector, serve_cache,
+};
 pub use gang_spi::{ControllerStores, WorkerStores};
 pub use memory::{MemoryProofError, prove_memory};
 pub use reapi_ac::ActionCacheService;
@@ -95,7 +97,7 @@ pub use vfs_capacity::TaskBudgetError;
 pub use vfs_retirement::StuckHelper;
 #[cfg(target_os = "linux")]
 pub use vfs_supervise::{VFS_SUPERVISOR_TASKS, enter_vfs_mounts, run_vfs_supervisor};
-pub use worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerError, WorkerRuntimeSpec, run_worker};
+pub use worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, Worker, WorkerError, WorkerRuntimeSpec};
 pub use worker_graveyard::{GRAVEYARD_DIR, Graveyard, GraveyardError};
 pub use worker_runner::{
     CPU_WEIGHT_FILE, CapturedOutput, DEFAULT_MAX_OUTPUT_BYTES, ExecutionTimestamps,

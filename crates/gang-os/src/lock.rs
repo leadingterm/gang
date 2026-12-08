@@ -6,11 +6,12 @@
 
 use crate::PathIo;
 use crate::fs::PRIVATE_FILE;
-use rustix::fs::{FlockOperation, OFlags, flock};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use rustix::io::Errno;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 /// An exclusive advisory `flock` on a file, released on drop.
@@ -143,6 +144,81 @@ impl From<FileLock> for Stdio {
     }
 }
 
+/// An exclusive advisory `flock` on a directory's open file description, released on drop.
+///
+/// Creating the directory and taking the lock is non-destructive so a refused second holder leaves
+/// an active owner's files untouched. Call [`Self::into_parts`] to transfer the locked directory
+/// descriptor into a store without releasing the lock.
+#[derive(Debug)]
+#[must_use]
+pub struct DirectoryLock {
+    path: PathBuf,
+    file: File,
+}
+
+impl DirectoryLock {
+    /// Creates `path` (and any missing parents) if absent, opens it as a directory with
+    /// `O_CLOEXEC`, and takes an exclusive non-blocking `flock`.
+    ///
+    /// Returns `Ok(None)` immediately when another open file description holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PathIo`] when `path` cannot be created, opened as a directory, or locked.
+    pub fn try_exclusive(path: &Path) -> Result<Option<Self>, PathIo> {
+        std::fs::create_dir_all(path).map_err(PathIo::at("create directory", path))?;
+        let file = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|errno| PathIo::new("open lock directory", path, errno.into()))?;
+        let Some(lock) = FileLock::try_exclusive_on(file, path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            file: lock.file,
+        }))
+    }
+
+    /// Returns the path of the locked directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reports whether `path` resolves to the same directory inode as this lock's open file
+    /// description.
+    ///
+    /// Equivalent spellings of the same directory (such as symlinks or relative vs canonical
+    /// paths) return `Ok(true)`. A missing, different, or replaced directory returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PathIo`] when metadata cannot be read for this lock's descriptor or for `path`
+    /// (other than [`io::ErrorKind::NotFound`]).
+    pub fn same_directory(&self, path: &Path) -> Result<bool, PathIo> {
+        let locked = self
+            .file
+            .metadata()
+            .map_err(PathIo::at("stat lock directory", &self.path))?;
+        let candidate = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(PathIo::new("stat directory", path, error)),
+        };
+        Ok(locked.dev() == candidate.dev() && locked.ino() == candidate.ino())
+    }
+
+    /// Consumes the lock and returns its path and locked directory descriptor without unlocking.
+    #[must_use]
+    pub fn into_parts(self) -> (PathBuf, File) {
+        (self.path, self.file)
+    }
+}
+
 fn open_lock_file(path: &Path) -> Result<File, PathIo> {
     rustix::fs::open(
         path,
@@ -155,7 +231,7 @@ fn open_lock_file(path: &Path) -> Result<File, PathIo> {
 
 #[cfg(test)]
 mod tests {
-    use super::FileLock;
+    use super::{DirectoryLock, FileLock};
     use gang_testkit::{ChildTest, TestResult, fork_gate};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -359,6 +435,62 @@ mod tests {
         child.kill()?;
         child.wait()?;
         assert!(!FileLock::is_held(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_excludes_second_holder_and_transfers_fd_without_unlocking() -> TestResult {
+        let _guard = fork_gate::lock_user();
+        let dir = tempfile::tempdir()?;
+        let locked_dir = dir.path().join("fast-cas");
+        let lock = DirectoryLock::try_exclusive(&locked_dir)?.ok_or("directory lock was busy")?;
+        assert_eq!(lock.path(), locked_dir);
+        assert!(DirectoryLock::try_exclusive(&locked_dir)?.is_none());
+
+        let (path, file) = lock.into_parts();
+        assert_eq!(path, locked_dir);
+        assert!(
+            DirectoryLock::try_exclusive(&locked_dir)?.is_none(),
+            "transferring the descriptor kept the lock held"
+        );
+        drop(file);
+        let reopened = DirectoryLock::try_exclusive(&locked_dir)?
+            .ok_or("dropping transferred descriptor released lock")?;
+        drop(reopened);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_same_directory_matches_symlink_and_rejects_different_or_replaced()
+    -> TestResult {
+        let _guard = fork_gate::lock_user();
+        let dir = tempfile::tempdir()?;
+        let locked_dir = dir.path().join("fast-cas");
+        let lock = DirectoryLock::try_exclusive(&locked_dir)?.ok_or("directory lock was busy")?;
+
+        let alias = dir.path().join("fast-cas-link");
+        std::os::unix::fs::symlink(&locked_dir, &alias)?;
+        assert!(lock.same_directory(&locked_dir)?);
+        assert!(lock.same_directory(&alias)?);
+        assert!(lock.same_directory(&locked_dir.join("."))?);
+
+        let other_dir = dir.path().join("other-cas");
+        std::fs::create_dir(&other_dir)?;
+        assert!(!lock.same_directory(&other_dir)?);
+
+        // Removing or replacing the directory behind the path changes its inode.
+        let moved_dir = dir.path().join("fast-cas-moved");
+        std::fs::rename(&locked_dir, &moved_dir)?;
+        assert!(
+            !lock.same_directory(&locked_dir)?,
+            "missing directory path must return false"
+        );
+        std::fs::create_dir(&locked_dir)?;
+        assert!(
+            !lock.same_directory(&locked_dir)?,
+            "replaced directory inode must return false"
+        );
+        assert!(lock.same_directory(&moved_dir)?);
         Ok(())
     }
 }

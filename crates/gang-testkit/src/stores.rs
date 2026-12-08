@@ -75,6 +75,7 @@ struct ContentState {
     find_missing_calls: AtomicUsize,
     read_calls: AtomicUsize,
     write_calls: AtomicUsize,
+    shutdown_calls: AtomicUsize,
 }
 
 /// An in-memory [`ContentStore`] satisfying the full store contract.
@@ -247,11 +248,18 @@ impl MemoryContentStore {
         self.state.write_calls.load(Ordering::Relaxed)
     }
 
+    /// Number of [`ContentStore::shutdown`] calls observed.
+    #[must_use]
+    pub fn shutdown_calls(&self) -> usize {
+        self.state.shutdown_calls.load(Ordering::Relaxed)
+    }
+
     /// Resets all observed call counters to zero.
     pub fn reset_calls(&self) {
         self.state.find_missing_calls.store(0, Ordering::Relaxed);
         self.state.read_calls.store(0, Ordering::Relaxed);
         self.state.write_calls.store(0, Ordering::Relaxed);
+        self.state.shutdown_calls.store(0, Ordering::Relaxed);
     }
 }
 
@@ -331,6 +339,10 @@ impl ContentStore for MemoryContentStore {
 
     fn usage(&self) -> Option<EngineStore> {
         *self.state.usage.lock()
+    }
+
+    async fn shutdown(&self) {
+        self.state.shutdown_calls.fetch_add(1, Ordering::Relaxed);
     }
 }
 

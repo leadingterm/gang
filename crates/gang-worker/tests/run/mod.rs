@@ -699,7 +699,9 @@ async fn shutdown_stops_a_running_generation() {
     run.await
         .expect("worker task does not panic")
         .expect("shutdown succeeds");
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
     assert_eq!(harness.scheduler.worker_stops().get(), 1);
+    assert_eq!(harness.scheduler.worker_closes().get(), 1);
 }
 
 #[tokio::test]
@@ -707,6 +709,7 @@ async fn refresh_point_starts_a_new_generation_with_fresh_credentials() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     harness.scheduler.set_behaviour(Behaviour::Pending);
     let run = spawn_run(&harness, harness.settings(), true).await;
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
     assert_eq!(harness.scheduler.specs().len(), 1);
     assert_eq!(harness.enroller.calls(), 1);
 
@@ -715,6 +718,16 @@ async fn refresh_point_starts_a_new_generation_with_fresh_credentials() {
         .run_until(|| harness.scheduler.worker_starts().get() >= 2)
         .await;
     assert_eq!(at, Duration::from_secs(75));
+    assert_eq!(
+        harness.scheduler.worker_opens().get(),
+        1,
+        "certificate renewal reuses the process-lifetime worker without reopening"
+    );
+    assert_eq!(
+        harness.scheduler.worker_closes().get(),
+        0,
+        "process-lifetime worker stays open across generations"
+    );
     assert_eq!(
         harness.scheduler.worker_stops().get(),
         1,
@@ -1443,6 +1456,13 @@ async fn scheduler_failure_is_reported_as_a_worker_stop() {
     .await
     .expect_err("the scheduler failed");
     assert!(matches!(error, WorkerError::Scheduler(_)));
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
+    assert_eq!(harness.scheduler.worker_starts().get(), 1);
+    assert_eq!(
+        harness.scheduler.worker_closes().get(),
+        0,
+        "a failed worker.run consumes and closes the worker itself"
+    );
 }
 
 #[tokio::test]
@@ -1571,6 +1591,13 @@ async fn renewal_failure_is_fatal_once_the_certificate_expires() {
         .expect_err("the next retry would exceed expiry");
     assert!(matches!(error, WorkerError::Enroll(_)));
     assert_eq!(harness.enroller.calls(), 4);
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
+    assert_eq!(harness.scheduler.worker_stops().get(), 1);
+    assert_eq!(
+        harness.scheduler.worker_closes().get(),
+        1,
+        "fatal renewal failure must close the process-lifetime worker"
+    );
 }
 
 #[tokio::test]
@@ -1619,6 +1646,7 @@ async fn failed_workload_credential_is_fatal_once_the_certificate_expires() {
     assert!(matches!(error, WorkerError::Port(_)));
     assert_eq!(harness.provisioner.workload_credential_calls().get(), 4);
     assert_eq!(harness.enroller.calls(), 1);
+    assert_eq!(harness.scheduler.worker_closes().get(), 1);
 }
 
 #[tokio::test]
@@ -1791,4 +1819,185 @@ async fn lifecycle_poll_interval_3s_polls_the_parked_node_every_three_seconds() 
     let at = harness.run_until(|| polls.get() >= 3).await;
     assert_eq!(at, Duration::from_secs(6));
     run.abort();
+}
+
+#[tokio::test]
+async fn locked_cache_directory_stops_the_worker_immediately_with_a_fix() {
+    let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
+    harness
+        .scheduler
+        .fail_open_worker(gang_spi::Rejection::CacheDirectoryLocked);
+    let error = gang_worker::run(
+        harness.parts(false),
+        harness.settings(),
+        harness.build_limits(),
+        harness.build_sandbox(),
+        future::pending(),
+    )
+    .await
+    .expect_err("a locked cache directory must fail immediately");
+    assert!(matches!(
+        error,
+        WorkerError::Scheduler(gang_spi::PortError::Rejected {
+            reason: gang_spi::Rejection::CacheDirectoryLocked,
+            ..
+        })
+    ));
+    let fix = gang_types::Fix::fix(&error).expect("locked cache directory carries a fix");
+    assert!(!fix.is_empty() && !fix.contains('\n'));
+    assert_eq!(harness.scheduler.worker_starts().get(), 0);
+}
+
+#[tokio::test]
+async fn refused_second_worker_preserves_live_scratch_and_skips_prepare() {
+    let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
+    harness.scheduler.set_behaviour(Behaviour::Pending);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let run1 = harness.spawn(gang_worker::run(
+        harness.parts(true),
+        harness.settings(),
+        harness.build_limits(),
+        harness.build_sandbox(),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    harness.settle().await;
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
+    assert_eq!(harness.scheduler.worker_starts().get(), 1);
+    assert_eq!(harness.enroller.calls(), 1);
+
+    let layout = Layout::new(&harness.volume);
+    let work_sentinel = layout.work_directory().join("live-attempt");
+    fs::write(&work_sentinel, b"live-work").expect("work sentinel");
+    let graveyard_dir = layout.work_directory().join(".graveyard");
+    fs::create_dir_all(&graveyard_dir).expect("graveyard dir");
+    let graveyard_sentinel = graveyard_dir.join("live-graveyard");
+    fs::write(&graveyard_sentinel, b"live-graveyard").expect("graveyard sentinel");
+    let trees_dir = layout.trees_directory();
+    fs::create_dir_all(&trees_dir).expect("trees dir");
+    let trees_sentinel = trees_dir.join("live-tree");
+    fs::write(&trees_sentinel, b"live-tree").expect("trees sentinel");
+    let cert_path = harness.volume.join("identity/0/certificate.pem");
+    let live_cert = fs::read(&cert_path).expect("gen0 certificate exists");
+    let live_sandbox = fs::read(layout.sandbox_file()).expect("sandbox file exists");
+
+    // Attempt a second concurrent worker against the same scratch volume: it must fail on the
+    // fast-CAS directory lock before touching scratch, limits, enrollment, or open_worker.
+    let error = gang_worker::run(
+        harness.parts(true),
+        harness.settings(),
+        harness.build_limits(),
+        harness.build_sandbox(),
+        future::pending(),
+    )
+    .await
+    .expect_err("second worker against live scratch must fail immediately");
+    assert!(matches!(
+        error,
+        WorkerError::Scheduler(gang_spi::PortError::Rejected {
+            reason: gang_spi::Rejection::CacheDirectoryLocked,
+            ..
+        })
+    ));
+    let fix = gang_types::Fix::fix(&error).expect("locked cache directory carries a fix");
+    assert!(!fix.is_empty() && !fix.contains('\n'));
+    assert_eq!(
+        harness.enroller.calls(),
+        1,
+        "refused worker must not enroll"
+    );
+    assert_eq!(
+        harness.scheduler.worker_opens().get(),
+        1,
+        "refused worker must not call open_worker"
+    );
+    assert_eq!(
+        harness.limits.observed_at_prepare(),
+        [0],
+        "refused worker must not prepare limits"
+    );
+    assert_eq!(
+        fs::read(&work_sentinel).expect("work sentinel"),
+        b"live-work"
+    );
+    assert_eq!(
+        fs::read(&graveyard_sentinel).expect("graveyard sentinel"),
+        b"live-graveyard"
+    );
+    assert_eq!(
+        fs::read(&trees_sentinel).expect("trees sentinel"),
+        b"live-tree"
+    );
+    assert_eq!(fs::read(&cert_path).expect("gen0 cert"), live_cert);
+    assert_eq!(
+        fs::read(layout.sandbox_file()).expect("sandbox file"),
+        live_sandbox
+    );
+
+    // Stopping worker 1 closes it and releases the exclusive lock so a subsequent start succeeds.
+    shutdown_tx.send(()).expect("worker 1 listening");
+    run1.await
+        .expect("worker 1 does not panic")
+        .expect("worker 1 shuts down cleanly");
+    assert_eq!(harness.scheduler.worker_closes().get(), 1);
+
+    harness.scheduler.set_behaviour(Behaviour::Finish);
+    gang_worker::run(
+        harness.parts(false),
+        harness.settings(),
+        harness.build_limits(),
+        harness.build_sandbox(),
+        future::pending(),
+    )
+    .await
+    .expect("subsequent worker succeeds after live worker closes");
+}
+
+#[tokio::test]
+async fn shutdown_during_renewal_drain_closes_without_starting_next_generation() {
+    let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
+    harness.scheduler.set_behaviour(Behaviour::Pending);
+    let release_drain = harness.scheduler.hold_worker_drain();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let run = harness.spawn(gang_worker::run(
+        harness.parts(true),
+        harness.settings(),
+        harness.build_limits(),
+        harness.build_sandbox(),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    harness.settle().await;
+    assert_eq!(harness.scheduler.worker_starts().get(), 1);
+
+    // Reach the 75 s refresh point: renewal completes and Generation 1 enters its drain hold.
+    let at = harness
+        .run_until(|| harness.scheduler.worker_stops().get() >= 1)
+        .await;
+    assert_eq!(at, Duration::from_secs(75));
+    assert_eq!(harness.scheduler.worker_starts().get(), 1);
+    assert_eq!(harness.scheduler.worker_closes().get(), 0);
+    assert_eq!(harness.enroller.calls(), 2);
+
+    // Shutdown arrives while Generation 1 is still draining.
+    shutdown_tx.send(()).expect("shutdown receiver still alive");
+    let _ = release_drain.send(());
+
+    run.await
+        .expect("worker task does not panic")
+        .expect("shutdown during renewal drain exits cleanly");
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
+    assert_eq!(
+        harness.scheduler.worker_starts().get(),
+        1,
+        "shutdown during drain must not launch Generation N+1"
+    );
+    assert_eq!(harness.scheduler.worker_stops().get(), 1);
+    assert_eq!(harness.scheduler.worker_closes().get(), 1);
+    assert!(
+        !harness.volume.join("identity/0").exists(),
+        "previous generation's credentials are still cleaned up before closing"
+    );
 }

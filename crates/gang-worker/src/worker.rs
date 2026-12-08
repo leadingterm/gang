@@ -1,5 +1,5 @@
-//! The `gang worker` run loop: describes the worker once, then runs it generation by generation
-//! until shutdown, preemption, or the scheduler's worker returns.
+//! The `gang worker` run loop: describes and opens the worker once, then runs it generation by
+//! generation until shutdown, preemption, or the scheduler's worker returns.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use gang_clock::{Clock, Timestamp};
 use gang_config::{InputTrees, PluginSet, SandboxFile, SandboxSelection, WorkerConfig};
+use gang_os::DirectoryLock;
 use gang_spi::{
-    ActionLimitsPort, CacheStorePort, ClientTls, NodeLifecyclePort, PluginContext, PortError,
-    ProvisionerPort, SchedulerPort, ScratchVolumePort, StoreAccess, WorkerEvacuation, WorkerSpec,
-    WorkerStores, WorkerTls, WorkloadCredentialPort,
+    ActionLimitsPort, CacheStorePort, ClientTls, ContentStore, NodeLifecyclePort, PluginContext,
+    PortError, ProvisionerPort, SchedulerPort, SchedulerWorker, ScratchVolumePort, StoreAccess,
+    WorkerEvacuation, WorkerSpec, WorkerStores, WorkerTls, WorkloadCredentialPort,
 };
 use gang_types::{ActionEnvironment, EnvironmentName};
 
@@ -37,11 +38,13 @@ use crate::transport::{ServerCaSource, Transport};
 /// the scheduler's worker returns. Shutdown and preemption end the run at any point after the
 /// node serves, including while the server CA is fetched or the first enrollment is retried.
 ///
-/// The worker is restarted in a new generation when its certificate reaches the refresh
-/// point. The next credentials are obtained while the current worker keeps running, into a
-/// directory of their own; the current worker is stopped only once they are in place. The
-/// previous generation's files are removed after the switch. The running worker's files are
-/// never touched.
+/// The worker is opened once for the lifetime of the process (holding the exclusive fast-CAS
+/// lock, local caches, and graveyard across renewals) and runs one generation per credential set.
+/// When its certificate reaches the refresh point, the next credentials are obtained while the
+/// current generation keeps running, into a directory of their own; the current generation is
+/// stopped and drained only once they are in place, then the next generation starts on the same
+/// opened worker. The previous generation's files are removed after the switch; the running
+/// generation's files are never touched.
 ///
 /// A parked node (see [`NodeLifecyclePort::parked`]) waits and does nothing: nothing is read,
 /// mounted, fetched, enrolled or registered until the provisioner stops parking it. `shutdown` still
@@ -88,16 +91,40 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
         () = requested(shutdown.as_mut()) => return Ok(()),
         () = wait_until_serving(&provisioner, &clock, interval) => {}
     }
-    let (mut plan, _limits) =
+    let (plan, _limits, fast_cas_lock) =
         describe::<D, P>(&provisioner, &cache, settings, build_limits, build_sandbox).await?;
+    let stores = plan.stores.clone();
+    let result = run_described::<D>(
+        &provisioner,
+        &scheduler,
+        &clock,
+        &transport,
+        plan,
+        fast_cas_lock,
+        shutdown,
+    )
+    .await;
+    shutdown_stores(&stores).await;
+    result
+}
+
+async fn run_described<D: WorkerDeployment>(
+    provisioner: &D::Provisioner,
+    scheduler: &D::Scheduler,
+    clock: &D::Clock,
+    transport: &Transport<D::Enroller, D::ServerCa>,
+    mut plan: PreparedPlan<D>,
+    fast_cas_lock: DirectoryLock,
+    mut shutdown: Pin<&mut (impl Future<Output = ()> + Send)>,
+) -> Result<(), WorkerError> {
     let (evacuation, pending_evacuation) = tokio::sync::watch::channel(None);
     plan.spec.evacuation = Some(pending_evacuation);
     let mut generation = tokio::select! {
         biased;
         () = requested(shutdown.as_mut()) => return Ok(()),
-        () = preemption(&provisioner, &clock, &plan, &evacuation) => return Ok(()),
+        () = preemption(provisioner, clock, &plan, &evacuation) => return Ok(()),
         generation = async {
-            match &transport {
+            match transport {
                 Transport::Plain => Ok::<_, WorkerError>(Generation::Plain),
                 Transport::ServerOnly(source) => Ok(Generation::ServerOnly(
                     source
@@ -108,11 +135,15 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
                 )),
                 Transport::Mutual(enroller) => Ok(Generation::Mutual {
                     enroller,
-                    current: first_tls::<D>(&plan, &provisioner, enroller, &clock).await?,
+                    current: first_tls::<D>(&plan, provisioner, enroller, clock).await?,
                 }),
             }
         } => generation?,
     };
+    let mut worker = scheduler
+        .open_worker(&plan.spec, Some(fast_cas_lock))
+        .await
+        .map_err(WorkerError::Scheduler)?;
     loop {
         let tls = match &generation {
             Generation::Plain => WorkerTls::Plain,
@@ -130,33 +161,54 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
             end = Some(tokio::select! {
                 biased;
                 () = requested(shutdown.as_mut()) => End::Shutdown,
-                () = preemption(&provisioner, &clock, &plan, &evacuation) => End::Preempted,
+                () = preemption(provisioner, clock, &plan, &evacuation) => End::Preempted,
                 next = async {
                     match &generation {
                         Generation::Mutual { enroller, current } =>
-                            renew::<D>(&plan, &provisioner, enroller, &clock, current).await,
+                            renew::<D>(&plan, provisioner, enroller, clock, current).await,
                         Generation::Plain | Generation::ServerOnly(_) => std::future::pending().await,
                     }
                 } => End::Renewed(next),
             });
         };
-        scheduler
-            .run_worker(&plan.spec, plan.stores.clone(), tls, stop)
+        worker = worker
+            .run(plan.stores.clone(), tls, stop)
             .await
             .map_err(WorkerError::Scheduler)?;
         match end {
-            None | Some(End::Shutdown | End::Preempted) => return Ok(()),
-            Some(End::Renewed(next)) => {
-                let next = next?;
-                tracing::info!("worker certificate renewed; starting a new generation");
+            None | Some(End::Shutdown | End::Preempted) => {
+                worker.close().await;
+                return Ok(());
+            }
+            Some(End::Renewed(Err(error))) => {
+                worker.close().await;
+                return Err(error);
+            }
+            Some(End::Renewed(Ok(next))) => {
                 if let Generation::Mutual { current, .. } = &mut generation {
                     let previous = std::mem::replace(current, next);
                     if let Err(error) = plan.layout.remove_credentials(&previous.files) {
                         tracing::warn!(error = %gang_types::error_chain(&error), "removing the previous generation's credentials failed");
                     }
                 }
+                let stop_now = tokio::select! {
+                    biased;
+                    () = requested(shutdown.as_mut()) => true,
+                    () = std::future::ready(()) => false,
+                };
+                if stop_now {
+                    worker.close().await;
+                    return Ok(());
+                }
+                tracing::info!("worker certificate renewed; starting a new generation");
             }
         }
+    }
+}
+
+async fn shutdown_stores<C: ContentStore, A>(stores: &WorkerStores<C, A>) {
+    if let WorkerStores::Direct { content, .. } = stores {
+        content.shutdown().await;
     }
 }
 
@@ -219,7 +271,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     settings: WorkerSettings<P>,
     build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<D::Limits, PortError>,
     build_sandbox: impl FnOnce(P::SandboxKey, &mut P::Sandbox) -> Result<SandboxInfo, PortError>,
-) -> Result<(PreparedPlan<D>, Option<D::Limits>), WorkerError> {
+) -> Result<(PreparedPlan<D>, Option<D::Limits>, DirectoryLock), WorkerError> {
     let WorkerSettings {
         fleets,
         actions,
@@ -272,6 +324,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     let text = file
         .to_toml()
         .map_err(|error| WorkerError::Config(error.to_string()))?;
+    let fast_cas_lock = layout.lock_fast_cas()?;
     layout.prepare(&text, &executable)?;
     let volume = provisioner.mount(&identity.instance).await?;
     let fast_cas_budget = fast_cas_budget(
@@ -311,7 +364,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         spec,
         stores,
     };
-    Ok((plan, limits))
+    Ok((plan, limits, fast_cas_lock))
 }
 
 /// The stores the worker reaches: opened itself, or through the controller.
@@ -665,6 +718,7 @@ mod tests {
 
     struct SpyCache {
         access: StoreAccess,
+        content: MemoryContentStore,
         content_calls: AtomicUsize,
         action_calls: AtomicUsize,
     }
@@ -673,6 +727,7 @@ mod tests {
         fn new(access: StoreAccess) -> Self {
             Self {
                 access,
+                content: MemoryContentStore::new(),
                 content_calls: AtomicUsize::new(0),
                 action_calls: AtomicUsize::new(0),
             }
@@ -690,7 +745,7 @@ mod tests {
 
         fn content_store(&self) -> Result<Self::Content, PortError> {
             self.content_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MemoryContentStore::new())
+            Ok(self.content.clone())
         }
 
         fn action_store(
@@ -710,11 +765,27 @@ mod tests {
         }
     }
 
-    struct DummyEnroller;
+    struct DummyEnroller {
+        clock: Arc<TestClock>,
+    }
 
     impl crate::credentials::Enroller for DummyEnroller {
         async fn enroll(&self, _proof: gang_types::Proof) -> Result<Credentials, EnrollError> {
-            unreachable!("plain transport does not enroll")
+            Ok(Credentials {
+                certificate: gang_types::CertificatePem::try_new(
+                    "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----",
+                )
+                .expect("valid cert pem"),
+                private_key: gang_types::PrivateKeyPem::try_new(
+                    "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----",
+                )
+                .expect("valid key pem"),
+                ca_certificate: gang_types::CertificatePem::try_new(
+                    "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----",
+                )
+                .expect("valid ca pem"),
+                not_after: self.clock.wall() + Duration::from_secs(100),
+            })
         }
     }
 
@@ -812,5 +883,137 @@ mod tests {
         let specs = scheduler.specs();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].store_access, StoreAccess::ViaController);
+    }
+
+    #[tokio::test]
+    async fn direct_content_store_shuts_down_once_after_renewal_generations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let volume = dir.path().join("scratch");
+        std::fs::create_dir(&volume).expect("scratch");
+        let cache = Arc::new(SpyCache::new(StoreAccess::Direct));
+        let scheduler = FakeScheduler::new().expect("fake scheduler");
+        scheduler.set_behaviour(Behaviour::Pending);
+        let clock = Arc::new(TestClock::default());
+        let provisioner = FakeProvisioner::new(
+            gang_spi::InstanceIdentity {
+                instance: InstanceId::try_new("i-direct").expect("instance"),
+                instance_type: gang_types::InstanceType::LOCAL,
+                fleet: FleetName::try_new("example-fleet").expect("fleet"),
+                isa: Isa::X86_64,
+            },
+            WorkerLifetime::LongLived,
+            volume,
+            Bytes::new(256 * 1024 * 1024 * 1024),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let parts = WorkerParts::<SpyDeployment> {
+            provisioner,
+            cache: Arc::clone(&cache),
+            scheduler: scheduler.clone(),
+            clock: Arc::clone(&clock),
+            transport: Transport::Mutual(DummyEnroller {
+                clock: Arc::clone(&clock),
+            }),
+        };
+        let handle = tokio::spawn(run(
+            parts,
+            test_settings(dir.path()),
+            |_, _| Ok(RecordingLimits::new(&gang_testkit::CallLog::default())),
+            |_, _| {
+                Ok(SandboxInfo {
+                    environment: "host:test".parse().expect("env"),
+                    supports_tree_cache: false,
+                    supports_lazy_inputs: false,
+                })
+            },
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        scheduler.worker_starts().reached(1).await;
+        assert_eq!(cache.content.shutdown_calls(), 0);
+
+        // Advance past the 75 s refresh point so Generation 1 drains and Generation 2 starts.
+        for _ in 0..80 {
+            clock.advance(Duration::from_secs(1));
+            tokio::task::yield_now().await;
+            if scheduler.worker_starts().get() >= 2 {
+                break;
+            }
+        }
+        assert_eq!(scheduler.worker_starts().get(), 2);
+        assert_eq!(
+            cache.content.shutdown_calls(),
+            0,
+            "direct content store must stay live across certificate renewal generations"
+        );
+
+        shutdown_tx.send(()).expect("worker is listening");
+        let result = handle.await.expect("worker task does not panic");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(scheduler.worker_opens().get(), 1);
+        assert_eq!(scheduler.worker_closes().get(), 1);
+        assert_eq!(
+            cache.content.shutdown_calls(),
+            1,
+            "direct content store must shut down once at process teardown"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_content_store_shuts_down_once_when_open_worker_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let volume = dir.path().join("scratch");
+        std::fs::create_dir(&volume).expect("scratch");
+        let cache = Arc::new(SpyCache::new(StoreAccess::Direct));
+        let scheduler = FakeScheduler::plain().expect("fake scheduler");
+        scheduler.fail_open_worker(gang_spi::Rejection::CacheDirectoryLocked);
+        let provisioner = FakeProvisioner::new(
+            gang_spi::InstanceIdentity {
+                instance: InstanceId::try_new("i-direct-err").expect("instance"),
+                instance_type: gang_types::InstanceType::LOCAL,
+                fleet: FleetName::try_new("example-fleet").expect("fleet"),
+                isa: Isa::X86_64,
+            },
+            WorkerLifetime::LongLived,
+            volume,
+            Bytes::new(256 * 1024 * 1024 * 1024),
+        );
+        let parts = WorkerParts::<SpyDeployment> {
+            provisioner,
+            cache: Arc::clone(&cache),
+            scheduler: scheduler.clone(),
+            clock: Arc::new(TestClock::default()),
+            transport: Transport::Plain,
+        };
+        let error = run(
+            parts,
+            test_settings(dir.path()),
+            |_, _| Ok(RecordingLimits::new(&gang_testkit::CallLog::default())),
+            |_, _| {
+                Ok(SandboxInfo {
+                    environment: "host:test".parse().expect("env"),
+                    supports_tree_cache: false,
+                    supports_lazy_inputs: false,
+                })
+            },
+            std::future::pending(),
+        )
+        .await
+        .expect_err("open_worker failure must surface");
+        assert!(matches!(
+            error,
+            WorkerError::Scheduler(PortError::Rejected {
+                reason: gang_spi::Rejection::CacheDirectoryLocked,
+                ..
+            })
+        ));
+        assert_eq!(scheduler.worker_starts().get(), 0);
+        assert_eq!(
+            cache.content.shutdown_calls(),
+            1,
+            "direct content store must shut down once even when open_worker fails"
+        );
     }
 }

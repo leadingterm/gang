@@ -1,9 +1,10 @@
 //! Inherent native worker runtime (`§6.2`–`§6.5`).
 //!
-//! Composes [`DiskCas`], optional [`TreeCache`], [`Tiered`] (`Direct` or `ViaController`
-//! [`RemoteCas`]), [`DirectoryCache`], [`Graveyard`], [`WorkerSampler`], [`start_orphan_reaper`],
-//! and [`run_session`] into a complete action execution loop ready for `SchedulerPort::run_worker`
-//! wiring.
+//! Composes process-lifetime state ([`DiskCas`], optional [`TreeCache`], [`DirectoryCache`],
+//! [`Graveyard`], [`ScratchLedger`], optional lazy-mount broker, and durable [`WorkerRetirement`])
+//! into [`Worker`], and runs per-generation controller sessions ([`Tiered`], [`WorkerSampler`],
+//! [`run_session`], and attempt tasks) ready for `SchedulerPort::open_worker` and
+//! `SchedulerWorker::run`.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -124,7 +125,7 @@ pub struct WorkerRuntimeSpec {
     pub remote_compression: Compression,
 }
 
-/// Fatal errors returned by [`run_worker`].
+/// Fatal errors returned by [`Worker::open`] or [`Worker::run`].
 #[derive(Debug, thiserror::Error, gang_spi::PortFailure, gang_types::Fix)]
 pub enum WorkerError {
     /// Worker specification or configuration was invalid.
@@ -176,6 +177,7 @@ pub enum WorkerError {
     /// Opening or operating [`DiskCas`] or [`TreeCache`] failed.
     #[error("local cache failure: {0}")]
     #[failure(transparent)]
+    #[fix(source)]
     Cache(#[from] PortError),
     /// The durable retirement marker could not be read or persisted.
     #[error(transparent)]
@@ -461,132 +463,409 @@ impl Drop for RetireOnDrop<'_> {
     }
 }
 
-/// Runs a native worker against a controller session until `stop` completes, a single-use worker
-/// finishes its attempt, or a fatal session error (such as revocation) occurs.
+/// Process-lifetime native worker owning committed, content-addressed, and ledger-owned state
+/// across controller session generations (`§6.2`–`§6.5`).
 ///
-/// # Errors
+/// # Generation-boundary invariant
 ///
-/// Returns [`WorkerError`] if configuration is invalid, `<work>` / `.graveyard` preparation or
-/// drainage fails, [`DiskCas`] / [`TreeCache`] initialization fails, or [`run_session`] fails
-/// fatally.
-pub async fn run_worker<Conn, C, A, K>(
-    spec: &WorkerRuntimeSpec,
-    stores: WorkerStores<C, A>,
-    connector: Conn,
-    clock: &K,
-    stop: impl Future<Output = ()> + Send,
-) -> Result<(), WorkerError>
-where
-    Conn: SessionConnector + 'static,
-    C: ContentStore,
-    A: ActionStore,
-    K: Clock + Clone + 'static,
-{
-    start_orphan_reaper();
-    let prepared = prepare_worker_runtime(spec, stores, clock).await?;
+/// - **Process-scoped state** (held by `Worker` across generations): [`DiskCas`] (and its
+///   exclusive directory lock), optional [`TreeCache`], [`DirectoryCache`], [`Graveyard`],
+///   [`ScratchLedger`], optional lazy-mount [`LeaseTransfers`] broker, and durable
+///   [`WorkerRetirement`] marker. The `<work>` sweep runs once in [`Self::open`] for crash
+///   leftovers only; it is never a per-generation reset.
+/// - **Generation-scoped state** (created in [`Self::run`] and dropped before it returns): the
+///   controller session connector and shared gRPC channel, the generation's [`Tiered`] store and
+///   [`WorkerActionStore`], [`SamplingRegistry`] / [`WorkerSampler`], [`WorkerTelemetry`],
+///   admission watch state, active kill latches, and attempt tasks.
+/// - **Boundary drainage**: before [`Self::run`] returns `Ok(self)` on a clean generation end,
+///   running attempts are stopped and drained, in-flight slow CAS fetches are cancelled and
+///   verified transfers drained, detached tree builds for drained attempts finish or are
+///   cancelled and cleaned, and queued graveyard work finishes.
+/// - **Failure split**: [`Self::run`] consumes `self` by value and returns `Ok(self)` only on a
+///   clean generation end with intact process-scoped state. Any fatal session failure or error
+///   indicating that process-scoped state may be corrupt (such as cgroup cleanup exhaustion,
+///   stuck VFS helpers, or retirement marker persistence failure) closes and drops `self` before
+///   returning `Err`, so an unsafe worker cannot reach a subsequent [`Self::run`].
+pub struct Worker<K = gang_clock::SystemClock> {
+    spec: WorkerRuntimeSpec,
+    clock: K,
+    disk_cas: DiskCas,
+    tree_cache: Option<TreeCache>,
+    dir_cache: DirectoryCache,
+    graveyard: Graveyard,
+    graveyard_pending: Arc<GraveyardPending>,
+    disk_reservations: ScratchLedger,
+    retirement: WorkerRetirement,
     #[cfg(target_os = "linux")]
-    log_vfs_resources(&prepared.runtime, None);
-    run_prepared_worker(spec, prepared, connector, clock, stop).await
+    lazy_transfers: Option<Arc<LeaseTransfers>>,
 }
 
-async fn run_prepared_worker<Conn, C, A, K>(
-    spec: &WorkerRuntimeSpec,
-    prepared: PreparedWorker<C, A, K>,
-    connector: Conn,
-    clock: &K,
-    stop: impl Future<Output = ()> + Send,
-) -> Result<(), WorkerError>
+impl<K> Drop for Worker<K> {
+    fn drop(&mut self) {
+        if let Some(trees) = &self.tree_cache {
+            trees.cancel();
+        }
+    }
+}
+
+impl<K> Worker<K>
 where
-    Conn: SessionConnector + 'static,
-    C: ContentStore,
-    A: ActionStore,
     K: Clock + Clone + 'static,
 {
-    let mut wrapped_connector = ChannelCapturingConnector {
-        inner: connector,
-        shared: Arc::clone(&prepared.runtime.shared_channel),
-    };
+    /// Opens a process-lifetime native worker on the local scratch volume described by `spec`.
+    ///
+    /// Validates `spec` and acquires (or adopts `fast_cas_lock`, verifying its directory inode
+    /// matches `spec.fast_cas_directory`) the exclusive [`DiskCas`] directory lock **first**,
+    /// refusing a second live holder immediately with [`WorkerError::Cache`] carrying
+    /// [`Rejection::CacheDirectoryLocked`] before touching `<work>`, `.graveyard`, or `<trees>`.
+    /// Only after holding the exclusive lock does it start the orphan reaper, load the durable
+    /// retirement marker, sweep pre-existing crash leftovers under `spec.work_directory` once,
+    /// and initialize the graveyard, lazy-mount broker, and input tree and directory caches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError`] if configuration, `fast_cas_lock` directory identity, or host
+    /// task/descriptor limits are invalid, [`DiskCas`] opening fails (including immediate refusal
+    /// on a locked cache directory), loading the durable retirement marker fails, `<work>` /
+    /// `.graveyard` startup preparation fails, or [`TreeCache`] opening fails.
+    pub async fn open(
+        spec: WorkerRuntimeSpec,
+        clock: K,
+        fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self, WorkerError> {
+        verify_input_sandbox(&spec)?;
+        if let Some(lock) = &fast_cas_lock {
+            let same = lock
+                .same_directory(&spec.fast_cas_directory)
+                .map_err(|err| WorkerError::Cache(PortError::backend(err)))?;
+            if !same {
+                return Err(WorkerError::Config(format!(
+                    "cache directory lock `{}` does not match fast_cas_directory `{}`",
+                    lock.path().display(),
+                    spec.fast_cas_directory.display(),
+                )));
+            }
+        }
 
-    let sampler_stop = Arc::new(Notify::new());
-    let sampler_stop_rx = Arc::clone(&sampler_stop);
-    let sampler_clock = clock.clone();
-    let sampler = prepared.sampler;
-    let sampler_task = AbortOnDrop(tokio::spawn(async move {
-        sampler
-            .run(&sampler_clock, sampler_stop_rx.notified())
-            .await;
-    }));
+        let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
+            .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
+        let disk_cas = match fast_cas_lock {
+            Some(lock) => {
+                DiskCas::open_locked(
+                    lock,
+                    spec.fast_cas_budget.get(),
+                    disk_reservations.clone(),
+                    spec.admission_metrics.clone(),
+                )
+                .await?
+            }
+            None => {
+                DiskCas::open_with_admission_metrics(
+                    &spec.fast_cas_directory,
+                    spec.fast_cas_budget.get(),
+                    disk_reservations.clone(),
+                    spec.admission_metrics.clone(),
+                )
+                .await?
+            }
+        };
 
-    #[cfg(target_os = "linux")]
-    let max_inflight = prepared
-        .runtime
-        .lazy_transfers
-        .as_deref()
-        .map_or(0, LeaseTransfers::max_inflight);
-    #[cfg(not(target_os = "linux"))]
-    let max_inflight = 0;
-    let session_config = build_session_config(spec, max_inflight);
-    let (events_tx, events_rx) = mpsc::channel(session_config.event_buffer.get());
-    let session_stop = Arc::new(Notify::new());
-    let session_stop_rx = Arc::clone(&session_stop);
-    let session_clock = clock.clone();
-    let telemetry = prepared.telemetry;
-    let session_task = AbortOnDrop(tokio::spawn(async move {
-        run_session(
-            &session_config,
-            &mut wrapped_connector,
-            &telemetry,
-            &session_clock,
-            events_tx,
-            session_stop_rx.notified(),
+        start_orphan_reaper();
+        let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
+        let work_dir = spec.work_directory.clone();
+        tokio::task::spawn_blocking(move || sweep_work_root(&work_dir))
+            .await
+            .map_err(|err| WorkerError::Config(format!("work cleanup task failed: {err}")))??;
+
+        let graveyard_pending = Arc::new(GraveyardPending::new());
+        let graveyard = Graveyard::open(
+            &spec.work_directory,
+            spec.worker.graveyard_workers,
+            Arc::clone(&graveyard_pending),
+            None,
+            spec.memory_pool
+                .as_ref()
+                .map_or_else(Default::default, |pool| pool.cleanup),
         )
-        .await
-    }));
+        .await?;
 
-    let result = drive_worker_loop(
-        &prepared.runtime,
-        prepared.retirement,
-        prepared.admission,
-        events_rx,
-        &session_stop,
-        session_task,
-        &sampler_stop,
-        sampler_task,
-        stop,
-    )
-    .await;
+        #[cfg(target_os = "linux")]
+        let lazy_transfers = prepare_lazy_mode(&spec, &clock, &graveyard).await?;
 
-    drain_worker_caches(&prepared.runtime).await;
-    #[cfg(target_os = "linux")]
-    if let Some(transfers) = &prepared.runtime.lazy_transfers {
-        let retired = transfers.retirements.settle(transfers.max_inflight()).await;
-        return result.and(retired.map_err(WorkerError::StuckVfsHelper));
+        let tree_cache = open_optional_tree_cache(&spec, &graveyard, &disk_cas).await?;
+        let dir_cache = DirectoryCache::new(spec.worker.directory_cache_budget);
+
+        #[cfg(target_os = "linux")]
+        log_vfs_resources(
+            lazy_transfers.as_deref(),
+            &disk_reservations,
+            &disk_cas,
+            None,
+        );
+
+        Ok(Self {
+            spec,
+            clock,
+            disk_cas,
+            tree_cache,
+            dir_cache,
+            graveyard,
+            graveyard_pending,
+            disk_reservations,
+            retirement,
+            #[cfg(target_os = "linux")]
+            lazy_transfers,
+        })
     }
-    result
+
+    /// Returns the runtime specification this worker was opened with.
+    #[must_use]
+    pub const fn spec(&self) -> &WorkerRuntimeSpec {
+        &self.spec
+    }
+
+    /// Runs one controller session generation until `stop` completes, a single-use worker
+    /// finishes its attempt, or a fatal/corruption error occurs.
+    ///
+    /// Consumes `self` and returns `Ok(self)` only on a clean generation end whose
+    /// process-scoped state remains intact. On `Err`, `self` has already been shut down and
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError`] when the controller session fails fatally (such as certificate
+    /// revocation), retirement persistence fails, action cgroup reclamation exhausts its retry
+    /// budget, or a lazy-mount helper remains stuck past its reap deadline.
+    pub async fn run<Conn, C, A>(
+        self,
+        stores: WorkerStores<C, A>,
+        connector: Conn,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Self, WorkerError>
+    where
+        Conn: SessionConnector + 'static,
+        C: ContentStore,
+        A: ActionStore,
+    {
+        let generation = self.prepare_generation(stores);
+        self.run_generation(generation, connector, stop).await
+    }
+
+    /// Shuts down process-scoped caches, drains pending CAS and graveyard work, and releases the
+    /// cache directory lock.
+    pub async fn close(self) {
+        if let Some(trees) = &self.tree_cache {
+            trees.shutdown().await;
+        }
+        self.disk_cas.drain().await;
+        self.graveyard.drain().await;
+        self.graveyard.set_sampling(None);
+    }
+
+    fn prepare_generation<C, A>(&self, stores: WorkerStores<C, A>) -> GenerationRuntime<C, A, K>
+    where
+        C: ContentStore,
+        A: ActionStore,
+    {
+        let sampling = SamplingRegistry::new(
+            self.spec.actions.cpu,
+            self.spec.actions.memory,
+            self.spec.actions.disk,
+        );
+        self.graveyard.set_sampling(Some(sampling.clone()));
+
+        let shared_channel = Arc::new(Mutex::new(None));
+        let remote_config = RemoteCasConfig {
+            instance_name: self.spec.instance_name.clone(),
+            compression: self.spec.remote_compression,
+            max_batch_bytes: self.spec.worker.batch_blob_max.get().as_usize(),
+            ..RemoteCasConfig::default()
+        };
+        let (slow_content, action_store, via_controller) = match stores {
+            WorkerStores::Direct { content, actions } => (
+                WorkerContentStore::Direct(content),
+                WorkerActionStore::Direct(actions),
+                false,
+            ),
+            WorkerStores::ViaController => {
+                let ctrl = ControllerCas {
+                    channel: Arc::clone(&shared_channel),
+                    config: remote_config,
+                };
+                (
+                    WorkerContentStore::Controller(ctrl.clone()),
+                    WorkerActionStore::Controller(ctrl),
+                    true,
+                )
+            }
+        };
+
+        let memory_capacity = self
+            .spec
+            .memory_pool
+            .as_ref()
+            .map(|pool| pool.capacity.as_u64());
+        let sampler = prepare_sampler(
+            &self.spec,
+            sampling.clone(),
+            Arc::clone(&self.graveyard_pending),
+        );
+        let (admission, admission_rx) = tokio::sync::watch::channel(proto::AdmissionState {
+            retiring: self.retirement.retiring(),
+            evacuating: proto::EvacuationReason::Unspecified as i32,
+        });
+        let telemetry = WorkerTelemetry {
+            disk_cas: self.disk_cas.clone(),
+            memory_capacity,
+            sampling: sampling.clone(),
+            evacuation: self.spec.evacuation.clone(),
+            admission: admission_rx,
+            #[cfg(target_os = "linux")]
+            lazy_transfers: self.lazy_transfers.clone(),
+        };
+
+        let runtime = Arc::new(WorkerRuntime {
+            spec: self.spec.clone(),
+            clock: self.clock.clone(),
+            tiered: Tiered::new(self.disk_cas.clone(), slow_content),
+            action_store,
+            tree_cache: self.tree_cache.clone(),
+            dir_cache: self.dir_cache.clone(),
+            graveyard: self.graveyard.clone(),
+            sampling,
+            disk_reservations: self.disk_reservations.clone(),
+            shared_channel,
+            via_controller,
+            active_kills: Arc::new(Mutex::new(HashMap::new())),
+            executing_attempts: Arc::new(AtomicUsize::new(0)),
+            #[cfg(target_os = "linux")]
+            lazy_transfers: self.lazy_transfers.clone(),
+        });
+
+        GenerationRuntime {
+            runtime,
+            sampler,
+            telemetry,
+            admission,
+        }
+    }
+
+    async fn run_generation<Conn, C, A>(
+        mut self,
+        generation: GenerationRuntime<C, A, K>,
+        connector: Conn,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Self, WorkerError>
+    where
+        Conn: SessionConnector + 'static,
+        C: ContentStore,
+        A: ActionStore,
+    {
+        let mut wrapped_connector = ChannelCapturingConnector {
+            inner: connector,
+            shared: Arc::clone(&generation.runtime.shared_channel),
+        };
+
+        let sampler_stop = Arc::new(Notify::new());
+        let sampler_stop_rx = Arc::clone(&sampler_stop);
+        let sampler_clock = self.clock.clone();
+        let sampler = generation.sampler;
+        let sampler_task = AbortOnDrop(tokio::spawn(async move {
+            sampler
+                .run(&sampler_clock, sampler_stop_rx.notified())
+                .await;
+        }));
+
+        #[cfg(target_os = "linux")]
+        let max_inflight = self
+            .lazy_transfers
+            .as_deref()
+            .map_or(0, LeaseTransfers::max_inflight);
+        #[cfg(not(target_os = "linux"))]
+        let max_inflight = 0;
+        let session_config = build_session_config(&self.spec, max_inflight);
+        let (events_tx, events_rx) = mpsc::channel(session_config.event_buffer.get());
+        let session_stop = Arc::new(Notify::new());
+        let session_stop_rx = Arc::clone(&session_stop);
+        let session_clock = self.clock.clone();
+        let telemetry = generation.telemetry;
+        let session_task = AbortOnDrop(tokio::spawn(async move {
+            run_session(
+                &session_config,
+                &mut wrapped_connector,
+                &telemetry,
+                &session_clock,
+                events_tx,
+                session_stop_rx.notified(),
+            )
+            .await
+        }));
+
+        let result = drive_worker_loop(
+            &generation.runtime,
+            &mut self.retirement,
+            generation.admission,
+            events_rx,
+            &session_stop,
+            session_task,
+            &sampler_stop,
+            sampler_task,
+            stop,
+        )
+        .await;
+
+        drain_generation_caches(&generation.runtime).await;
+        drop(generation.runtime);
+        self.graveyard.set_sampling(None);
+        self.retirement.disconnect();
+
+        #[cfg(target_os = "linux")]
+        let vfs_settled = match &self.lazy_transfers {
+            Some(transfers) => transfers
+                .retirements
+                .settle(transfers.max_inflight())
+                .await
+                .map_err(WorkerError::StuckVfsHelper),
+            None => Ok(()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let vfs_settled: Result<(), WorkerError> = Ok(());
+
+        let cgroup_ok = if self.graveyard.cgroup_cordon_required() {
+            Err(WorkerError::CgroupCleanupExhausted)
+        } else {
+            Ok(())
+        };
+
+        if let Err(error) = result.and(vfs_settled).and(cgroup_ok) {
+            self.close().await;
+            return Err(error);
+        }
+        Ok(self)
+    }
 }
 
-async fn drain_worker_caches<C, A, K>(runtime: &WorkerRuntime<C, A, K>)
+async fn drain_generation_caches<C, A, K>(runtime: &WorkerRuntime<C, A, K>)
 where
     C: ContentStore,
 {
-    // Signal both owners before joining: a tree build may be awaiting a CAS fetch.
-    if let Some(trees) = &runtime.tree_cache {
-        trees.cancel();
-    }
+    // Cancel this generation's slow CAS fetches first (a detached tree build may be awaiting one),
+    // wait for detached tree builds (including cancelled builds whose attempt waiters dropped)
+    // without poisoning the process-scoped TreeCache, join verified CAS transfers, and drain the
+    // graveyard pool.
     runtime.tiered.cancel_inflight();
     if let Some(trees) = &runtime.tree_cache {
-        trees.shutdown().await;
+        trees.drain().await;
     }
     // Direct stores are shared across certificate generations and remain owned by the caller.
     runtime.tiered.shutdown_inflight().await;
     runtime.graveyard.drain().await;
 }
 
-struct PreparedWorker<C, A, K> {
+struct GenerationRuntime<C, A, K> {
     runtime: Arc<WorkerRuntime<C, A, K>>,
     sampler: WorkerSampler<SystemProbe>,
     telemetry: WorkerTelemetry,
-    retirement: WorkerRetirement,
     admission: tokio::sync::watch::Sender<proto::AdmissionState>,
 }
 
@@ -614,120 +893,6 @@ fn prepare_sampler(
         sampling,
         SystemProbe::new(graveyard_pending),
     )
-}
-
-async fn prepare_worker_runtime<C, A, K>(
-    spec: &WorkerRuntimeSpec,
-    stores: WorkerStores<C, A>,
-    clock: &K,
-) -> Result<PreparedWorker<C, A, K>, WorkerError>
-where
-    C: ContentStore,
-    A: ActionStore,
-    K: Clock + Clone + 'static,
-{
-    let work_dir = spec.work_directory.clone();
-    tokio::task::spawn_blocking(move || sweep_work_root(&work_dir))
-        .await
-        .map_err(|err| WorkerError::Config(format!("work cleanup task failed: {err}")))??;
-
-    verify_input_sandbox(spec)?;
-    let graveyard_pending = Arc::new(GraveyardPending::new());
-    let sampling = SamplingRegistry::new(spec.actions.cpu, spec.actions.memory, spec.actions.disk);
-    let graveyard = Graveyard::open(
-        &spec.work_directory,
-        spec.worker.graveyard_workers,
-        Arc::clone(&graveyard_pending),
-        Some(sampling.clone()),
-        spec.memory_pool
-            .as_ref()
-            .map_or_else(Default::default, |pool| pool.cleanup),
-    )
-    .await?;
-
-    #[cfg(target_os = "linux")]
-    let lazy_transfers = prepare_lazy_mode(spec, clock, &graveyard).await?;
-
-    let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
-        .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
-    let disk_cas = DiskCas::open_with_admission_metrics(
-        &spec.fast_cas_directory,
-        spec.fast_cas_budget.get(),
-        disk_reservations.clone(),
-        spec.admission_metrics.clone(),
-    )
-    .await?;
-    let tree_cache = open_optional_tree_cache(spec, &graveyard, &disk_cas).await?;
-
-    let shared_channel = Arc::new(Mutex::new(None));
-    let remote_config = RemoteCasConfig {
-        instance_name: spec.instance_name.clone(),
-        compression: spec.remote_compression,
-        max_batch_bytes: spec.worker.batch_blob_max.get().as_usize(),
-        ..RemoteCasConfig::default()
-    };
-    let (slow_content, action_store, via_controller) = match stores {
-        WorkerStores::Direct { content, actions } => (
-            WorkerContentStore::Direct(content),
-            WorkerActionStore::Direct(actions),
-            false,
-        ),
-        WorkerStores::ViaController => {
-            let ctrl = ControllerCas {
-                channel: Arc::clone(&shared_channel),
-                config: remote_config,
-            };
-            (
-                WorkerContentStore::Controller(ctrl.clone()),
-                WorkerActionStore::Controller(ctrl),
-                true,
-            )
-        }
-    };
-
-    let memory_capacity = spec.memory_pool.as_ref().map(|pool| pool.capacity.as_u64());
-    let sampler = prepare_sampler(spec, sampling.clone(), graveyard_pending);
-
-    let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
-    let (admission, admission_rx) = tokio::sync::watch::channel(proto::AdmissionState {
-        retiring: retirement.retiring(),
-        evacuating: proto::EvacuationReason::Unspecified as i32,
-    });
-    let telemetry = WorkerTelemetry {
-        disk_cas: disk_cas.clone(),
-        memory_capacity,
-        sampling: sampling.clone(),
-        evacuation: spec.evacuation.clone(),
-        admission: admission_rx,
-        #[cfg(target_os = "linux")]
-        lazy_transfers: lazy_transfers.clone(),
-    };
-
-    let runtime = Arc::new(WorkerRuntime {
-        spec: spec.clone(),
-        clock: clock.clone(),
-        tiered: Tiered::new(disk_cas, slow_content),
-        action_store,
-        tree_cache,
-        dir_cache: DirectoryCache::new(spec.worker.directory_cache_budget),
-        graveyard,
-        sampling,
-        disk_reservations,
-        shared_channel,
-        via_controller,
-        active_kills: Arc::new(Mutex::new(HashMap::new())),
-        executing_attempts: Arc::new(AtomicUsize::new(0)),
-        #[cfg(target_os = "linux")]
-        lazy_transfers,
-    });
-
-    Ok(PreparedWorker {
-        runtime,
-        sampler,
-        telemetry,
-        retirement,
-        admission,
-    })
 }
 
 fn verify_input_sandbox(spec: &WorkerRuntimeSpec) -> Result<(), WorkerError> {
@@ -821,7 +986,7 @@ async fn open_optional_tree_cache(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn drive_worker_loop<C, A, K>(
     runtime: &Arc<WorkerRuntime<C, A, K>>,
-    mut retirement: WorkerRetirement,
+    retirement: &mut WorkerRetirement,
     admission: tokio::sync::watch::Sender<proto::AdmissionState>,
     mut events_rx: mpsc::Receiver<SessionEvent>,
     session_stop: &Notify,
@@ -847,7 +1012,7 @@ where
     let mut fatal_error: Option<WorkerError> = None;
     let mut session_finished = false;
 
-    loop {
+    'worker: loop {
         if cleanup_draining.is_none()
             && let Some(error) = cleanup_cordon_reason(runtime)
         {
@@ -949,12 +1114,7 @@ where
                                 biased;
                                 () = &mut stop => {
                                     cancel_all_attempts(&runtime.active_kills);
-                                    drain_attempts(&mut attempt_tasks).await;
-                                    session_stop.notify_one();
-                                    let _ = (&mut session_task.0).await;
-                                    sampler_stop.notify_one();
-                                    let _ = (&mut sampler_task.0).await;
-                                    return Ok(());
+                                    break 'worker;
                                 }
                                 Some(_) = attempt_tasks.join_next() => {}
                             }
@@ -1254,25 +1414,32 @@ fn release_reservation<C: ContentStore, A, K>(
 ) {
     drop(reservation);
     #[cfg(target_os = "linux")]
-    log_vfs_resources(runtime, Some(attempt));
+    log_vfs_resources(
+        runtime.lazy_transfers.as_deref(),
+        &runtime.disk_reservations,
+        runtime.tiered.disk(),
+        Some(attempt),
+    );
     #[cfg(not(target_os = "linux"))]
     let _ = (runtime, attempt);
 }
 
 #[cfg(target_os = "linux")]
-fn log_vfs_resources<C: ContentStore, A, K>(
-    runtime: &WorkerRuntime<C, A, K>,
+fn log_vfs_resources(
+    lazy_transfers: Option<&LeaseTransfers>,
+    disk_reservations: &ScratchLedger,
+    disk_cas: &DiskCas,
     attempt: Option<&AttemptId>,
 ) {
-    let Some(transfers) = &runtime.lazy_transfers else {
+    let Some(transfers) = lazy_transfers else {
         return;
     };
-    let usage = runtime.disk_reservations.live_usage();
+    let usage = disk_reservations.live_usage();
     tracing::info!(target: "gang_engine::vfs_resources",
         phase = if attempt.is_some() { "settled" } else { "start" },
         attempt = attempt.map(AttemptId::as_str),
         leases_outstanding = transfers.outstanding(),
-        resident_pins = runtime.tiered.disk().pinned_objects(),
+        resident_pins = disk_cas.pinned_objects(),
         attempt_promised_bytes = usage.attempt_promised,
         attempt_owned_bytes = usage.attempt_owned,
         store_promised_bytes = usage.store_promised,
@@ -2905,16 +3072,18 @@ pub(crate) mod tests {
         stop_rx: oneshot::Receiver<()>,
     ) -> JoinHandle<Result<(), WorkerError>> {
         tokio::spawn(async move {
-            run_worker(
-                &spec,
-                WorkerStores::Direct { content, actions },
-                endpoint_connector(addr),
-                &SystemClock::new(),
-                async move {
-                    let _ = stop_rx.await;
-                },
-            )
-            .await
+            let worker = Worker::open(spec, SystemClock::new(), None).await?;
+            let worker = worker
+                .run(
+                    WorkerStores::Direct { content, actions },
+                    endpoint_connector(addr),
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                )
+                .await?;
+            worker.close().await;
+            Ok(())
         })
     }
 
@@ -3106,30 +3275,21 @@ pub(crate) mod tests {
         let (controller, mut sessions) = MockController::new();
         let (addr, server) = spawn_mock_server(controller, None).await?;
         let (stop, stop_rx) = oneshot::channel();
-        start_orphan_reaper();
-        let prepared = prepare_worker_runtime(
-            &spec,
-            WorkerStores::Direct {
-                content: Arc::clone(&content),
-                actions: Arc::clone(&actions),
-            },
-            &SystemClock::new(),
-        )
-        .await?;
-        let executing_attempts = Arc::clone(&prepared.runtime.executing_attempts);
-        let active_kills = Arc::clone(&prepared.runtime.active_kills);
-        let worker_spec = spec.clone();
+        let worker_instance = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+        let generation = worker_instance.prepare_generation(WorkerStores::Direct {
+            content: Arc::clone(&content),
+            actions: Arc::clone(&actions),
+        });
+        let executing_attempts = Arc::clone(&generation.runtime.executing_attempts);
+        let active_kills = Arc::clone(&generation.runtime.active_kills);
         let worker = tokio::spawn(async move {
-            run_prepared_worker(
-                &worker_spec,
-                prepared,
-                endpoint_connector(addr),
-                &SystemClock::new(),
-                async move {
+            let worker_instance = worker_instance
+                .run_generation(generation, endpoint_connector(addr), async move {
                     let _ = stop_rx.await;
-                },
-            )
-            .await
+                })
+                .await?;
+            worker_instance.close().await;
+            Ok(())
         });
         let (mut session, _) = expect_register_and_ack(
             &mut sessions,
@@ -3207,18 +3367,14 @@ pub(crate) mod tests {
                 Vec::new(),
             )
             .await?;
-            let prepared = prepare_worker_runtime(
-                &spec,
-                WorkerStores::Direct {
-                    content: Arc::clone(&content),
-                    actions: Arc::new(MemoryActionStore::new()),
-                },
-                &SystemClock::new(),
-            )
-            .await?;
-            let graveyard = prepared.runtime.graveyard.clone();
+            let opened = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+            let generation = opened.prepare_generation(WorkerStores::Direct {
+                content: Arc::clone(&content),
+                actions: Arc::new(MemoryActionStore::new()),
+            });
+            let graveyard = generation.runtime.graveyard.clone();
             let (events, events_rx) = mpsc::channel(8);
-            let worker = tokio::spawn(drive_with_test_sessions(prepared, events_rx));
+            let worker = tokio::spawn(drive_with_test_sessions(opened, generation, events_rx));
             let mut old_rx =
                 register_test_session(&events, "inst-e5-00000000-0000-4000-8000-000000000024")
                     .await?;
@@ -3290,7 +3446,8 @@ pub(crate) mod tests {
     }
 
     async fn drive_with_test_sessions(
-        prepared: PreparedWorker<BlockedOutputStore, MemoryActionStore, SystemClock>,
+        mut worker: Worker<SystemClock>,
+        generation: GenerationRuntime<BlockedOutputStore, MemoryActionStore, SystemClock>,
         events_rx: mpsc::Receiver<SessionEvent>,
     ) -> Result<(), WorkerError> {
         let session_stop = Arc::new(Notify::new());
@@ -3302,10 +3459,10 @@ pub(crate) mod tests {
             Ok(())
         }));
         let sampler = AbortOnDrop(tokio::spawn(async move { sampler_wait.notified().await }));
-        drive_worker_loop(
-            &prepared.runtime,
-            prepared.retirement,
-            prepared.admission,
+        let result = drive_worker_loop(
+            &generation.runtime,
+            &mut worker.retirement,
+            generation.admission,
             events_rx,
             &session_stop,
             session,
@@ -3313,7 +3470,11 @@ pub(crate) mod tests {
             sampler,
             std::future::pending(),
         )
-        .await
+        .await;
+        drain_generation_caches(&generation.runtime).await;
+        drop(generation.runtime);
+        worker.close().await;
+        result
     }
 
     async fn register_test_session(
@@ -3356,15 +3517,11 @@ pub(crate) mod tests {
             WorkerLifetime::LongLived,
             false,
         )?;
-        let prepared = prepare_worker_runtime(
-            &spec,
-            WorkerStores::Direct {
-                content: Arc::new(MemoryContentStore::new()),
-                actions: Arc::new(MemoryActionStore::new()),
-            },
-            &SystemClock::new(),
-        )
-        .await?;
+        let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+        let prepared = worker.prepare_generation(WorkerStores::Direct {
+            content: Arc::new(MemoryContentStore::new()),
+            actions: Arc::new(MemoryActionStore::new()),
+        });
         let assign = proto::Assign {
             attempt: "00000000-0000-4000-8000-000000000891".to_owned(),
             ..Default::default()
@@ -3400,22 +3557,20 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    async fn prepare_gated_tree_worker<C: ContentStore>(
+    async fn open_gated_tree_worker(
         spec: &WorkerRuntimeSpec,
-        stores: WorkerStores<C, MemoryActionStore>,
         entered: Arc<Notify>,
         release: oneshot::Receiver<()>,
-    ) -> TestResult<PreparedWorker<C, MemoryActionStore, SystemClock>> {
-        let mut prepared = prepare_worker_runtime(spec, stores, &SystemClock::new()).await?;
-        let runtime = Arc::get_mut(&mut prepared.runtime).ok_or("runtime already shared")?;
-        let config = *runtime.tree_cache.as_ref().ok_or("tree cache")?.config();
-        let graveyard = runtime.graveyard.clone();
+    ) -> TestResult<Worker<SystemClock>> {
+        let mut worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+        let config = *worker.tree_cache.as_ref().ok_or("tree cache")?.config();
+        let graveyard = worker.graveyard.clone();
         let release = Mutex::new(Some(release));
-        runtime.tree_cache = Some(
+        worker.tree_cache = Some(
             TreeCache::open_with_evict_hook(
                 spec.trees_directory.as_ref().ok_or("trees directory")?,
                 Some(graveyard.dir().to_path_buf()),
-                runtime.tiered.disk().clone(),
+                worker.disk_cas.clone(),
                 config,
                 move |evicted| {
                     let gate = release.lock().take();
@@ -3430,7 +3585,7 @@ pub(crate) mod tests {
             )
             .await?,
         );
-        Ok(prepared)
+        Ok(worker)
     }
 
     fn single_file_directory(
@@ -3577,7 +3732,8 @@ pub(crate) mod tests {
                 content: Arc::clone(&content),
                 actions: Arc::new(MemoryActionStore::new()),
             };
-            let prepared = prepare_worker_runtime(&spec, stores, &SystemClock::new()).await?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+            let prepared = worker.prepare_generation(stores);
             let trees = prepared.runtime.tree_cache.as_ref().ok_or("tree cache")?;
             let a = prepared.runtime.disk_reservations.try_admit(0).map_err(|_| "first admission")?;
             let b = prepared.runtime.disk_reservations.try_admit(0).map_err(|_| "second admission")?;
@@ -3647,6 +3803,7 @@ pub(crate) mod tests {
             drop(lease);
             trees.shutdown().await;
             drop(prepared);
+            worker.close().await;
             assert_eq!(tiered_b.disk().tree_pinned_bytes(), 0);
             assert_eq!(ledger.store_usage().owned, 0);
             Ok(())
@@ -3727,8 +3884,8 @@ pub(crate) mod tests {
             };
             let entered = Arc::new(Notify::new());
             let (release, gate) = oneshot::channel();
-            let prepared =
-                prepare_gated_tree_worker(&spec, stores, Arc::clone(&entered), gate).await?;
+            let worker = open_gated_tree_worker(&spec, Arc::clone(&entered), gate).await?;
+            let prepared = worker.prepare_generation(stores);
             let disk = prepared.runtime.tiered.disk();
             let resident = Bytes::from_static(b"resident-worker-tree");
             let resident_digest = Digest::from_bytes(&resident);
@@ -3766,7 +3923,7 @@ pub(crate) mod tests {
             }
             drop(staging);
 
-            let mut shutdown = Box::pin(drain_worker_caches(&prepared.runtime));
+            let mut shutdown = Box::pin(drain_generation_caches(&prepared.runtime));
             let pending = futures::poll!(shutdown.as_mut()).is_pending();
             let released = release.send(());
             assert!(
@@ -3787,13 +3944,16 @@ pub(crate) mod tests {
             assert_eq!(prepared.runtime.graveyard.in_flight(), 0);
             assert_eq!(prepared.runtime.graveyard.failures(), 0);
             assert_eq!(fs::read_dir(prepared.runtime.graveyard.dir())?.count(), 0);
+            drop(prepared);
+            worker.close().await;
             Ok(())
         })
         .await?
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn renewal_waits_for_cancelled_tree_build_and_its_graveyard_work() -> TestResult {
+    async fn renewal_drains_cancelled_tree_build_and_reuses_warm_worker_across_generations()
+    -> TestResult {
         tokio::time::timeout(Duration::from_secs(10), async {
             let tmp = TempDir::new()?;
             let mut spec = test_spec(&tmp.path().canonicalize()?, WorkerLifetime::LongLived, true)?;
@@ -3805,18 +3965,32 @@ pub(crate) mod tests {
             };
             let entered = Arc::new(Notify::new());
             let (release_tx, release_rx) = oneshot::channel();
-            let prepared =
-                prepare_gated_tree_worker(&spec, stores.clone(), Arc::clone(&entered), release_rx)
-                    .await?;
+            let worker = open_gated_tree_worker(&spec, Arc::clone(&entered), release_rx).await?;
+
+            // A second Worker::open on the live cache directory is refused immediately with a Fix.
+            let second_err = Worker::open(spec.clone(), SystemClock::new(), None)
+                .await
+                .err()
+                .ok_or("live worker cache directory was opened twice")?;
+            assert!(matches!(
+                second_err,
+                WorkerError::Cache(PortError::Rejected {
+                    reason: Rejection::CacheDirectoryLocked,
+                    ..
+                })
+            ));
+            assert!(gang_types::Fix::fix(&second_err).is_some());
+
+            // Generation 1: populate DiskCas, warm old_root, start a cancelled new_root build.
+            let gen1 = worker.prepare_generation(stores.clone());
             let payload = Bytes::from_static(b"renewal-tree-payload");
             let digest = Digest::from_bytes(&payload);
-            prepared
-                .runtime
+            gen1.runtime
                 .tiered
                 .disk()
                 .write(digest, BlobStream::from_bytes(payload.clone()))
                 .await?;
-            let trees = prepared.runtime.tree_cache.as_ref().ok_or("tree cache")?;
+            let trees = gen1.runtime.tree_cache.as_ref().ok_or("tree cache")?;
             let (old_root, old_dirs) = single_file_directory("old", digest)?;
             drop(
                 trees
@@ -3831,44 +4005,425 @@ pub(crate) mod tests {
             drop(staging);
 
             // Eviction has detached the old tree, but its cleanup is not queued until release.
-            assert_eq!(prepared.runtime.graveyard.in_flight(), 0);
-            assert_eq!(fs::read_dir(prepared.runtime.graveyard.dir())?.count(), 1);
-            let mut shutdown = Box::pin(drain_worker_caches(&prepared.runtime));
+            assert_eq!(gen1.runtime.graveyard.in_flight(), 0);
+            assert_eq!(fs::read_dir(gen1.runtime.graveyard.dir())?.count(), 1);
+            let mut drain = Box::pin(drain_generation_caches(&gen1.runtime));
             assert!(
-                futures::poll!(shutdown.as_mut()).is_pending(),
+                futures::poll!(drain.as_mut()).is_pending(),
                 "generation ended while its cancelled staging still owned a tree build"
             );
             release_tx.send(()).map_err(|()| "tree gate closed")?;
-            shutdown.await;
+            drain.await;
             assert!(
                 !trees.contains(new_root),
-                "cancelled tree build published after shutdown"
+                "cancelled tree build published after generation drain"
             );
-            assert_eq!(prepared.runtime.graveyard.failures(), 0);
-            assert_eq!(prepared.runtime.graveyard.in_flight(), 0);
-            assert_eq!(fs::read_dir(prepared.runtime.graveyard.dir())?.count(), 0);
-            drop(prepared);
+            assert_eq!(gen1.runtime.graveyard.failures(), 0);
+            assert_eq!(gen1.runtime.graveyard.in_flight(), 0);
+            assert_eq!(fs::read_dir(gen1.runtime.graveyard.dir())?.count(), 0);
+            drop(gen1);
 
-            let next = prepare_worker_runtime(&spec, stores, &SystemClock::new()).await?;
-            let reopened = next.runtime.tree_cache.as_ref().ok_or("new tree cache")?;
-            assert!(reopened.is_empty());
-            assert_eq!(fs::read_dir(next.runtime.graveyard.dir())?.count(), 0);
-            assert_eq!(next.runtime.graveyard.failures(), 0);
-            let blob = next
+            // Drop a sentinel in `<work>` to prove generation 2 does not re-sweep `<work>`.
+            let sentinel = spec.work_directory.join("keep-across-generation");
+            fs::write(&sentinel, b"still-here")?;
+
+            // Generation 2 reuses the same process-lifetime Worker without re-locking or re-sweeping.
+            let gen2 = worker.prepare_generation(stores);
+            assert!(
+                sentinel.exists(),
+                "generation reuse must not re-sweep <work>; startup sweep is for crash leftovers only"
+            );
+            let warm_trees = gen2.runtime.tree_cache.as_ref().ok_or("warm tree cache")?;
+            assert_eq!(fs::read_dir(gen2.runtime.graveyard.dir())?.count(), 0);
+            assert_eq!(gen2.runtime.graveyard.failures(), 0);
+            let blob = gen2
                 .runtime
                 .tiered
+                .disk()
                 .read(digest, ByteRange::FULL)
                 .await?
-                .ok_or("reopened blob")?;
+                .ok_or("warm blob")?;
             assert_eq!(blob.collect().await?, payload);
-            let tree = reopened
+            let tree = warm_trees
                 .get_or_materialize(new_root, &new_dirs)
                 .await?
-                .ok_or("reopened tree")?;
+                .ok_or("warm tree")?;
             assert_eq!(fs::read(tree.path().join("new"))?, payload.as_ref());
             drop(tree);
-            drain_worker_caches(&next.runtime).await;
-            drop(next);
+            drain_generation_caches(&gen2.runtime).await;
+            drop(gen2);
+            worker.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_worker_drains_cancelled_tree_build_and_its_graveyard_work() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let mut spec = test_spec(&tmp.path().canonicalize()?, WorkerLifetime::LongLived, true)?;
+            spec.worker.tree_cache_min_files = NonZeroUsize::MIN;
+            spec.worker.tree_cache_max_trees = NonZeroUsize::MIN;
+            let entered = Arc::new(Notify::new());
+            let (release_tx, release_rx) = oneshot::channel();
+            let worker = open_gated_tree_worker(&spec, Arc::clone(&entered), release_rx).await?;
+            let graveyard_dir = worker.graveyard.dir().to_path_buf();
+            let payload = Bytes::from_static(b"close-tree-payload");
+            let digest = Digest::from_bytes(&payload);
+            worker
+                .disk_cas
+                .write(digest, BlobStream::from_bytes(payload))
+                .await?;
+            let trees = worker.tree_cache.clone().ok_or("tree cache")?;
+            let (old_root, old_dirs) = single_file_directory("old", digest)?;
+            drop(
+                trees
+                    .get_or_materialize(old_root, &old_dirs)
+                    .await?
+                    .ok_or("old tree")?,
+            );
+            let (new_root, new_dirs) = single_file_directory("new", digest)?;
+            let mut staging = Box::pin(trees.get_or_materialize(new_root, &new_dirs));
+            assert!(futures::poll!(staging.as_mut()).is_pending());
+            entered.notified().await;
+            drop(staging);
+
+            assert_eq!(fs::read_dir(&graveyard_dir)?.count(), 1);
+            let mut closing = Box::pin(worker.close());
+            assert!(
+                futures::poll!(closing.as_mut()).is_pending(),
+                "close returned while cancelled tree build and graveyard work were still in flight"
+            );
+            release_tx.send(()).map_err(|()| "tree gate closed")?;
+            closing.await;
+            assert!(!trees.contains(new_root));
+            assert_eq!(fs::read_dir(&graveyard_dir)?.count(), 0);
+            drop(trees);
+
+            // Closing released the cache directory lock, so a new Worker can open immediately.
+            let reopened = Worker::open(spec, SystemClock::new(), None).await?;
+            reopened.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn corrupt_generation_consumes_worker_and_releases_cache_lock() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+            let action_pool = cordoning_action_pool(&root)?;
+            spec.memory_pool = Some(action_pool.clone());
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+
+            // Poison the graveyard's cgroup cleanup state so the generation exits with corruption.
+            let busy_scope = action_pool.cgroup.join("stuck-scope");
+            fs::create_dir(&busy_scope)?;
+            fs::write(busy_scope.join("cgroup.kill"), "1")?;
+            fs::write(busy_scope.join("occupant"), "still-present")?;
+            {
+                let retirement = worker
+                    .graveyard
+                    .begin_cgroup_retirement(&action_pool, busy_scope.clone());
+                let _ = retirement.finish(&SystemClock::new()).await;
+            }
+            worker.graveyard.drain().await;
+            assert!(worker.graveyard.cgroup_cordon_required());
+
+            let stores = WorkerStores::Direct {
+                content: Arc::new(MemoryContentStore::new()),
+                actions: Arc::new(MemoryActionStore::new()),
+            };
+            let error = worker
+                .run(stores, std::future::pending, std::future::pending())
+                .await
+                .err()
+                .ok_or("corrupt generation returned a reusable Worker")?;
+            assert!(matches!(error, WorkerError::CgroupCleanupExhausted));
+
+            // Because `run` consumed, closed, and dropped the failed Worker, a fresh Worker can
+            // open the cache directory immediately (and the old Worker cannot reach another run).
+            let fresh = Worker::open(spec, SystemClock::new(), None).await?;
+            fresh.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn run_one_action_generation(
+        worker: Worker<SystemClock>,
+        stores: WorkerStores<MemoryContentStore, MemoryActionStore>,
+        addr: std::net::SocketAddr,
+        sessions: &mut mpsc::Receiver<MockSession>,
+        worker_id: &str,
+        attempt: &str,
+        action: (Digest, Bytes, Bytes),
+    ) -> TestResult<Worker<SystemClock>> {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            worker
+                .run(stores, endpoint_connector(addr), async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+        });
+        let (mut session, _) = expect_register_and_ack(sessions, worker_id).await?;
+        session
+            .outbound_tx
+            .send(Ok(assign_frame(
+                attempt,
+                action.0,
+                Some(action.1),
+                Some(action.2),
+                256,
+            )?))
+            .await?;
+        assert!(matches!(
+            next_non_keepalive(&mut session.inbound_rx).await?,
+            WorkerKind::Accept(_)
+        ));
+        assert!(matches!(
+            next_non_keepalive(&mut session.inbound_rx).await?,
+            WorkerKind::Executed(_)
+        ));
+        assert!(matches!(
+            next_non_keepalive(&mut session.inbound_rx).await?,
+            WorkerKind::Completed(_)
+        ));
+        let _ = stop_tx.send(());
+        Ok(handle.await??)
+    }
+
+    #[test]
+    fn two_generations_on_one_worker_keep_cas_warm_without_resweeping() -> TestResult {
+        run_gated(async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+            let content = Arc::new(MemoryContentStore::new());
+            let actions = Arc::new(MemoryActionStore::new());
+            let input_payload = Bytes::from_static(b"warm-across-generations");
+            let input_digest = Digest::from_bytes(&input_payload);
+            let action = seed_action_in_store(
+                &content,
+                WRITE_OUTPUT_CHILD,
+                Vec::new(),
+                vec!["result.txt".to_owned()],
+                vec![("in.txt".to_owned(), input_payload)],
+            )
+            .await?;
+
+            let (controller, mut sessions) = MockController::new();
+            let (addr, server) = spawn_mock_server(controller, None).await?;
+
+            // Generation 1 pulls `input_digest` into `DiskCas` and `input_root_digest` into
+            // `DirectoryCache`.
+            let decoded_action = reapi::Action::decode(action.1.as_ref())?;
+            let input_root_digest = from_proto(
+                decoded_action
+                    .input_root_digest
+                    .as_ref()
+                    .ok_or("action input root digest")?,
+            )?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+            let worker = run_one_action_generation(
+                worker,
+                WorkerStores::Direct { content, actions },
+                addr,
+                &mut sessions,
+                "inst-e5-00000000-0000-4000-8000-000000000501",
+                "00000000-0000-4000-8000-000000000601",
+                action.clone(),
+            )
+            .await?;
+
+            // Leave a sentinel in `<work>` and verify both `DiskCas` and `DirectoryCache` stay warm.
+            let sentinel = spec.work_directory.join("keep-across-gen-run");
+            fs::write(&sentinel, b"ok")?;
+            assert!(worker.disk_cas.pin_attempt(input_digest, false).is_some());
+            assert!(
+                worker.dir_cache.get(&input_root_digest).is_some(),
+                "DirectoryCache must remain warm after generation 1"
+            );
+
+            // Generation 2 reuses the same `Worker` with an empty slow store: it succeeds only
+            // because `DiskCas` and `DirectoryCache` stayed warm without re-locking or re-sweeping.
+            let worker = run_one_action_generation(
+                worker,
+                WorkerStores::Direct {
+                    content: Arc::new(MemoryContentStore::new()),
+                    actions: Arc::new(MemoryActionStore::new()),
+                },
+                addr,
+                &mut sessions,
+                "inst-e5-00000000-0000-4000-8000-000000000502",
+                "00000000-0000-4000-8000-000000000602",
+                action,
+            )
+            .await?;
+            assert!(sentinel.exists(), "generation 2 must not re-sweep <work>");
+            assert!(
+                worker.dir_cache.get(&input_root_digest).is_some(),
+                "DirectoryCache must remain warm after generation 2"
+            );
+            worker.close().await;
+            server.abort();
+            Ok(())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_second_open_preserves_live_work_graveyard_and_trees() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
+            let prelocked = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
+                .ok_or("first lock should succeed")?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), Some(prelocked)).await?;
+
+            // Plant sentinels in every mutable directory that `Worker::open` sweeps or resets.
+            let work_sentinel = spec.work_directory.join("live-attempt");
+            fs::write(&work_sentinel, b"active-work")?;
+            let graveyard_sentinel = worker.graveyard.dir().join("live-graveyard-entry");
+            fs::write(&graveyard_sentinel, b"active-graveyard")?;
+            let trees_dir = spec.trees_directory.as_ref().ok_or("trees directory")?;
+            let trees_sentinel = trees_dir.join("live-tree-entry");
+            fs::write(&trees_sentinel, b"active-tree")?;
+
+            // A second `Worker::open` must fail on the cache lock before touching any directory.
+            let err = Worker::open(spec.clone(), SystemClock::new(), None)
+                .await
+                .err()
+                .ok_or("second Worker::open must be refused while first holds the lock")?;
+            assert!(matches!(
+                err,
+                WorkerError::Cache(PortError::Rejected {
+                    reason: Rejection::CacheDirectoryLocked,
+                    ..
+                })
+            ));
+            assert!(gang_types::Fix::fix(&err).is_some());
+            assert_eq!(fs::read(&work_sentinel)?, b"active-work");
+            assert_eq!(fs::read(&graveyard_sentinel)?, b"active-graveyard");
+            assert_eq!(fs::read(&trees_sentinel)?, b"active-tree");
+
+            worker.close().await;
+
+            // Once the live worker closes, a fresh `Worker::open` succeeds immediately.
+            let reopened = Worker::open(spec, SystemClock::new(), None).await?;
+            reopened.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_accepts_equivalent_lock_path_and_rejects_mismatched_or_replaced_lock()
+    -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+            fs::create_dir_all(&spec.fast_cas_directory)?;
+
+            // An equivalent path (symlink) to the same directory inode is accepted.
+            let cas_alias = root.join("fast-cas-alias");
+            std::os::unix::fs::symlink(&spec.fast_cas_directory, &cas_alias)?;
+            let alias_lock = gang_os::DirectoryLock::try_exclusive(&cas_alias)?
+                .ok_or("alias lock should succeed")?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), Some(alias_lock)).await?;
+            worker.close().await;
+
+            // A lock held on a different directory is rejected as invalid configuration.
+            let other_cas = root.join("other-fast-cas");
+            let other_lock = gang_os::DirectoryLock::try_exclusive(&other_cas)?
+                .ok_or("other lock should succeed")?;
+            let mismatch = Worker::open(spec.clone(), SystemClock::new(), Some(other_lock))
+                .await
+                .err()
+                .ok_or("lock on a different directory must be rejected")?;
+            assert!(matches!(mismatch, WorkerError::Config(_)));
+
+            // A lock whose directory was replaced after locking is also rejected.
+            let stale_lock = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
+                .ok_or("initial lock should succeed")?;
+            let moved_cas = root.join("fast-cas-moved");
+            fs::rename(&spec.fast_cas_directory, &moved_cas)?;
+            fs::create_dir_all(&spec.fast_cas_directory)?;
+            let replaced = Worker::open(spec, SystemClock::new(), Some(stale_lock))
+                .await
+                .err()
+                .ok_or("replaced directory inode must be rejected")?;
+            assert!(matches!(replaced, WorkerError::Config(_)));
+
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renewal_keeps_cached_tree_warm_across_generations() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let mut spec = test_spec(&tmp.path().canonicalize()?, WorkerLifetime::LongLived, true)?;
+            spec.worker.tree_cache_min_files = NonZeroUsize::MIN;
+            spec.worker.tree_cache_max_trees = NonZeroUsize::new(2).ok_or("max trees")?;
+            let stores = WorkerStores::Direct {
+                content: Arc::new(MemoryContentStore::new()),
+                actions: Arc::new(MemoryActionStore::new()),
+            };
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+
+            // Generation 1 materializes a cached tree and drains cleanly.
+            let gen1 = worker.prepare_generation(stores.clone());
+            let payload = Bytes::from_static(b"warm-tree-across-renewal");
+            let digest = Digest::from_bytes(&payload);
+            gen1.runtime
+                .tiered
+                .disk()
+                .write(digest, BlobStream::from_bytes(payload.clone()))
+                .await?;
+            let trees = gen1.runtime.tree_cache.as_ref().ok_or("tree cache")?;
+            let (kept_root, kept_dirs) = single_file_directory("kept", digest)?;
+            let gen1_lease = trees
+                .get_or_materialize(kept_root, &kept_dirs)
+                .await?
+                .ok_or("gen1 tree lease")?;
+            let gen1_tree_path = gen1_lease.path().to_path_buf();
+            drop(gen1_lease);
+            assert!(trees.contains(kept_root));
+            drain_generation_caches(&gen1.runtime).await;
+            drop(gen1);
+
+            // Generation 2 reuses the same process-lifetime `TreeCache`: `kept_root` is already
+            // present and hits without re-materializing even when passed an empty directory map.
+            let gen2 = worker.prepare_generation(stores);
+            let warm_trees = gen2.runtime.tree_cache.as_ref().ok_or("warm tree cache")?;
+            assert!(
+                warm_trees.contains(kept_root),
+                "TreeCache must retain materialized trees across generations"
+            );
+            let empty_dirs = HashMap::new();
+            let gen2_lease = warm_trees
+                .get_or_materialize(kept_root, &empty_dirs)
+                .await?
+                .ok_or("gen2 warm tree hit")?;
+            assert_eq!(gen2_lease.path(), gen1_tree_path);
+            assert_eq!(fs::read(gen2_lease.path().join("kept"))?, payload.as_ref());
+            drop(gen2_lease);
+            drain_generation_caches(&gen2.runtime).await;
+            drop(gen2);
+
+            worker.close().await;
             gang_os::fs::remove_dir_optional(tmp.path())?;
             Ok(())
         })
@@ -4287,14 +4842,16 @@ pub(crate) mod tests {
             let worker_handle = tokio::spawn({
                 let spec = spec.clone();
                 async move {
-                    run_worker::<_, MemoryContentStore, MemoryActionStore, SystemClock>(
-                        &spec,
-                        WorkerStores::ViaController,
-                        endpoint_connector(addr),
-                        &SystemClock::new(),
-                        std::future::pending(),
-                    )
-                    .await
+                    let worker = Worker::open(spec, SystemClock::new(), None).await?;
+                    let worker = worker
+                        .run::<_, MemoryContentStore, MemoryActionStore>(
+                            WorkerStores::ViaController,
+                            endpoint_connector(addr),
+                            std::future::pending(),
+                        )
+                        .await?;
+                    worker.close().await;
+                    Ok::<_, WorkerError>(())
                 }
             });
 
@@ -4911,16 +5468,18 @@ pub(crate) mod tests {
             };
 
             let worker_handle = tokio::spawn(async move {
-                run_worker(
-                    &spec,
-                    WorkerStores::Direct { content, actions },
-                    connector,
-                    &SystemClock::new(),
-                    async move {
-                        let _ = stop_rx.await;
-                    },
-                )
-                .await
+                let worker = Worker::open(spec, SystemClock::new(), None).await?;
+                let worker = worker
+                    .run(
+                        WorkerStores::Direct { content, actions },
+                        connector,
+                        async move {
+                            let _ = stop_rx.await;
+                        },
+                    )
+                    .await?;
+                worker.close().await;
+                Ok::<_, WorkerError>(())
             });
 
             let (first_session, _) = expect_register_and_ack(

@@ -108,7 +108,8 @@ pub use pty::{PtyOutput, run_answering};
 pub use repository::FakeRepository;
 pub use sandbox::{ScriptedSandbox, StartedAction};
 pub use scheduler::{
-    Behaviour, CallCount, Controller, FakeScheduler, Received, RecordedSpec, RecordedTls, Side,
+    Behaviour, CallCount, Controller, FakeScheduler, FakeWorker, Received, RecordedSpec,
+    RecordedTls, Side,
 };
 pub use signer::{
     AUTHORITY_SEED, FailingSigner, GarbageSigner, TestSigner, WrongKeySigner, signing_key,
