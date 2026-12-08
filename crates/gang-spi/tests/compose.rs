@@ -771,7 +771,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         evacuation: None,
     };
     let worker_stores = WorkerStores::<CacheContent, CacheActions>::ViaController;
-    let worker = ready(scheduler.open_worker(&worker_spec))?;
+    let worker = ready(scheduler.open_worker(&worker_spec, None))?;
     let worker = ready(gang_spi::SchedulerWorker::run(
         worker,
         worker_stores,

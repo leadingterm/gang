@@ -708,7 +708,11 @@ impl SchedulerPort for Stub {
         Err(PortError::unavailable("scheduler stub is not serving"))
     }
 
-    async fn open_worker(&self, _spec: &WorkerSpec) -> Result<Self::Worker, PortError> {
+    async fn open_worker(
+        &self,
+        _spec: &WorkerSpec,
+        _fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self::Worker, PortError> {
         Ok(StubWorker)
     }
 }

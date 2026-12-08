@@ -367,6 +367,8 @@ struct SchedulerState {
     drain_hold: Option<Shared<BoxFuture<'static, ()>>>,
     /// Released by the test before the next controller signals readiness.
     ready_hold: Option<oneshot::Receiver<()>>,
+    /// Released by the test before the next pending worker generation finishes draining after `stop`.
+    worker_drain_hold: Option<oneshot::Receiver<()>>,
 }
 
 /// Projects an unexpired physical worker's dispatch stamp once into the drain census.
@@ -615,6 +617,7 @@ impl FakeScheduler {
                 retention_calls: Vec::new(),
                 drain_hold: None,
                 ready_hold: None,
+                worker_drain_hold: None,
             })),
             acquisition: None,
             published: Arc::new(watch::channel::<Option<Controller>>(None).0),
@@ -780,6 +783,14 @@ impl FakeScheduler {
         release
     }
 
+    /// Holds the next pending worker generation after `stop` completes until released or dropped.
+    #[must_use]
+    pub fn hold_worker_drain(&self) -> oneshot::Sender<()> {
+        let (release, hold) = oneshot::channel();
+        self.state.lock().worker_drain_hold = Some(hold);
+        release
+    }
+
     /// The channel `run_controller` forwards every connection to. Call it once, before
     /// `run_controller`; the channel closes when `run_controller` returns.
     #[must_use]
@@ -886,6 +897,7 @@ struct OpenedWorkerSpec {
 pub struct FakeWorker {
     scheduler: FakeScheduler,
     spec: OpenedWorkerSpec,
+    _fast_cas_lock: Option<gang_os::DirectoryLock>,
 }
 
 impl SchedulerWorker for FakeWorker {
@@ -939,6 +951,10 @@ impl SchedulerWorker for FakeWorker {
             Behaviour::Pending => {
                 stop.await;
                 self.scheduler.worker_stops.bump();
+                let hold = self.scheduler.state.lock().worker_drain_hold.take();
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
                 Ok(self)
             }
             Behaviour::Finish => Ok(self),
@@ -1390,7 +1406,11 @@ impl SchedulerPort for FakeScheduler {
         Ok(())
     }
 
-    async fn open_worker(&self, spec: &WorkerSpec) -> Result<Self::Worker, PortError> {
+    async fn open_worker(
+        &self,
+        spec: &WorkerSpec,
+        fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self::Worker, PortError> {
         if let Some(rejection) = self.state.lock().failing.open_worker {
             return Err(PortError::refused(rejection));
         }
@@ -1410,6 +1430,7 @@ impl SchedulerPort for FakeScheduler {
                 trees_directory: spec.trees_directory.clone(),
                 entrypoint: spec.entrypoint.clone(),
             },
+            _fast_cas_lock: fast_cas_lock,
         })
     }
 }
@@ -2085,7 +2106,7 @@ mod tests {
         let spec = fixture.spec();
         scheduler.set_behaviour(Behaviour::Finish);
         let worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         assert!(matches!(
@@ -2111,7 +2132,7 @@ mod tests {
         let scheduler = FakeScheduler::plain()?;
         scheduler.set_behaviour(Behaviour::Finish);
         let worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         assert!(matches!(
@@ -2142,7 +2163,7 @@ mod tests {
         let scheduler = FakeScheduler::plain()?;
         scheduler.set_behaviour(Behaviour::Fail);
         let worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         assert!(matches!(
@@ -2165,7 +2186,7 @@ mod tests {
         let scheduler = FakeScheduler::plain()?;
         scheduler.set_behaviour(Behaviour::Pending);
         let worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         assert!(
@@ -2188,7 +2209,7 @@ mod tests {
         let spec = fixture.spec();
         let scheduler = FakeScheduler::plain()?;
         let worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         let worker = worker
@@ -2213,7 +2234,7 @@ mod tests {
         let spec = fixture.spec();
         let scheduler = FakeScheduler::new()?;
         let worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         assert!(matches!(
@@ -2242,7 +2263,7 @@ mod tests {
         let certificate = Path::new("/cert");
         let private_key = Path::new("/key");
         let mut worker = scheduler
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .now_or_never()
             .ok_or("open_worker parked")??;
         for tls in [

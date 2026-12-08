@@ -1,6 +1,5 @@
 //! Local `NVMe` content-addressed disk store (`DiskCas`) implementing [`ContentStore`].
 
-use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,13 +7,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
+use gang_os::DirectoryLock;
 use gang_spi::EngineStore;
 use gang_spi::StoreKind;
 use gang_spi::WorkerCacheStats;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
-use rustix::fs::{FlockOperation, flock};
-use rustix::io::Errno;
 use vfs_store::{
     BlockingScope, Capacity, ObjectStream, OwnedCharge, Quota, ResidentAdmissionMetrics, Store,
 };
@@ -28,57 +26,6 @@ use crate::tiered::{SharedPortError, map_store_error};
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const READ_CHUNK_SIZE_U64: u64 = 64 * 1024;
-
-/// Opening a [`DiskCas`] failed because another live worker already holds its directory lock.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("cache directory `{}` is already locked by another worker", path.display())]
-pub struct CacheDirectoryLocked {
-    /// Path to the locked cache directory.
-    pub path: PathBuf,
-}
-
-impl gang_types::Fix for CacheDirectoryLocked {
-    fn fix(&self) -> Option<std::borrow::Cow<'static, str>> {
-        Rejection::CacheDirectoryLocked.fix()
-    }
-}
-
-enum LockError {
-    Locked(CacheDirectoryLocked),
-    Io(io::Error),
-}
-
-impl From<io::Error> for LockError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<LockError> for PortError {
-    fn from(error: LockError) -> Self {
-        match error {
-            LockError::Locked(locked) => Self::rejected(Rejection::CacheDirectoryLocked, locked),
-            LockError::Io(io_error) => Self::backend(io_error),
-        }
-    }
-}
-
-/// Takes the exclusive lock on a cache directory without waiting, refusing a second live holder
-/// immediately with [`CacheDirectoryLocked`].
-fn lock_directory(directory: &File, path: &Path) -> Result<(), LockError> {
-    loop {
-        match flock(directory, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(()),
-            Err(Errno::INTR) => {}
-            Err(Errno::WOULDBLOCK) => {
-                return Err(LockError::Locked(CacheDirectoryLocked {
-                    path: path.to_path_buf(),
-                }));
-            }
-            Err(errno) => return Err(LockError::Io(errno.into())),
-        }
-    }
-}
 
 pub(crate) type Charge = Box<dyn vfs_store::QuotaCharge>;
 pub(crate) type VerifiedStore = Store<GangLayout, SharedPortError, Charge>;
@@ -165,25 +112,46 @@ impl DiskCas {
         .await
     }
 
-    /// Opens the cache with process-lifetime admission counters.
+    /// Opens the cache with process-lifetime admission counters, taking the exclusive directory
+    /// lock on `root` without waiting.
     ///
     /// # Errors
     ///
     /// Returns [`PortError::Rejected`] with [`Rejection::CacheDirectoryLocked`] (and source
-    /// [`CacheDirectoryLocked`]) immediately when another live holder owns `root`'s directory
-    /// lock, or [`PortError::Backend`] if `root` cannot be created or scanned.
+    /// [`gang_spi::CacheDirectoryLocked`]) immediately when another live holder owns `root`'s
+    /// directory lock, or [`PortError::Backend`] if `root` cannot be created or scanned.
     pub async fn open_with_admission_metrics(
         root: impl AsRef<Path>,
         budget_bytes: u64,
         ledger: ScratchLedger,
         metrics: ResidentAdmissionMetrics,
     ) -> Result<Self, PortError> {
-        let quota = ledger.store_quota();
         let root_path = root.as_ref().to_path_buf();
+        let lock = tokio::task::spawn_blocking(move || {
+            DirectoryLock::try_exclusive(&root_path)
+                .map_err(PortError::backend)?
+                .ok_or_else(|| PortError::cache_directory_locked(root_path))
+        })
+        .await
+        .map_err(PortError::backend)??;
+        Self::open_locked(lock, budget_bytes, ledger, metrics).await
+    }
+
+    /// Opens the cache by adopting a [`DirectoryLock`] that the caller already holds, without
+    /// releasing or re-acquiring the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if the locked directory cannot be scanned or initialized.
+    pub async fn open_locked(
+        lock: DirectoryLock,
+        budget_bytes: u64,
+        ledger: ScratchLedger,
+        metrics: ResidentAdmissionMetrics,
+    ) -> Result<Self, PortError> {
+        let quota = ledger.store_quota();
         let (root_path, lru, verified) = tokio::task::spawn_blocking(move || {
-            fs::create_dir_all(&root_path)?;
-            let directory = File::open(&root_path)?;
-            lock_directory(&directory, &root_path)?;
+            let (root_path, directory) = lock.into_parts();
             let scan = layout::scan_cas_root(&root_path)?;
             let lru = Arc::new(ShardedLru::new());
             for entry in scan.entries {
@@ -198,10 +166,11 @@ impl DiskCas {
                 ErasedQuota(quota),
                 metrics,
             )?;
-            Ok::<_, LockError>((root_path, lru, verified))
+            Ok::<_, io::Error>((root_path, lru, verified))
         })
         .await
-        .map_err(PortError::backend)??;
+        .map_err(PortError::backend)?
+        .map_err(PortError::backend)?;
 
         let stats = CasStats::new(budget_bytes, Arc::clone(&lru));
 
@@ -224,6 +193,11 @@ impl DiskCas {
                 .map_err(PortError::backend)?;
         }
         Ok(cas)
+    }
+
+    /// Waits for all in-flight verified store filesystem tasks to finish.
+    pub async fn drain(&self) {
+        self.inner.verified.drain().await;
     }
 
     pub(crate) fn verified(&self) -> &VerifiedStore {
@@ -626,14 +600,18 @@ mod tests {
 
     use bytes::Bytes;
     use futures::{StreamExt as _, stream};
+    use gang_os::DirectoryLock;
     use gang_spi::EngineStore;
     use gang_spi::StoreKind;
-    use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
+    use gang_spi::{
+        BlobStream, ByteRange, CacheDirectoryLocked, ContentStore, PortError, Rejection,
+    };
     use gang_testkit::{TestResult, content_store_contract};
     use gang_types::{Digest, Fix as _};
     use rustix::fs::{FlockOperation, flock};
+    use vfs_store::ResidentAdmissionMetrics;
 
-    use super::{CacheDirectoryLocked, DiskCas, WriteOutcome};
+    use super::{DiskCas, WriteOutcome};
     use crate::layout::{DETERMINISTIC_MTIME_SECS, blob_path};
     use crate::lru::{BlobMode, CacheKey};
     use crate::scratch::ScratchLedger;
@@ -715,6 +693,32 @@ mod tests {
         assert!(error.fix().is_some());
         drop(holder);
         let _opened = DiskCas::open(dir.path(), 4, ledger).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_locked_adopts_directory_lock_without_releasing_exclusivity() -> TestResult {
+        let dir = TempDir::new()?;
+        let lock =
+            DirectoryLock::try_exclusive(dir.path())?.ok_or("initial directory lock was busy")?;
+        let ledger = ScratchLedger::new(dir.path().to_path_buf());
+        let live =
+            DiskCas::open_locked(lock, 4, ledger.clone(), ResidentAdmissionMetrics::default())
+                .await?;
+        let second = DiskCas::open(dir.path(), 4, ledger.clone())
+            .await
+            .err()
+            .ok_or("adopted lock failed to exclude second holder")?;
+        assert!(matches!(
+            second,
+            PortError::Rejected {
+                reason: Rejection::CacheDirectoryLocked,
+                ..
+            }
+        ));
+        live.drain().await;
+        drop(live);
+        let _reopened = DiskCas::open(dir.path(), 4, ledger).await?;
         Ok(())
     }
 

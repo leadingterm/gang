@@ -2,12 +2,12 @@ use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
 
 use gang_config::SANDBOX_FILE_NAME;
-use gang_os::PathIo;
 use gang_os::fs::{
     PRIVATE_FILE, PUBLIC_FILE, ensure_private_dir, remove_dir_optional, replace_symlink,
     write_atomic,
 };
-use gang_spi::{EXEC_LINK_NAME, GUARD_LINK_NAME, JOIN_LINK_NAME};
+use gang_os::{DirectoryLock, PathIo};
+use gang_spi::{EXEC_LINK_NAME, GUARD_LINK_NAME, JOIN_LINK_NAME, PortError};
 use gang_types::CertificatePem;
 
 use crate::credentials::Credentials;
@@ -88,6 +88,24 @@ impl Layout {
 
     fn identity_directory(&self) -> PathBuf {
         self.root.join("identity")
+    }
+
+    /// Acquires the exclusive process-lifetime lock on the fast CAS directory before any scratch
+    /// directory is prepared or wiped.
+    ///
+    /// The directory is created non-destructively if missing. Ownership of the returned lock
+    /// transfers to [`gang_spi::SchedulerPort::open_worker`] so the lock stays held without gap
+    /// for the lifetime of the worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError::Scheduler`] with [`gang_spi::Rejection::CacheDirectoryLocked`] when
+    /// another live worker holds the exclusive lock on this directory, or [`WorkerError::Io`] when
+    /// the directory cannot be created or opened.
+    pub fn lock_fast_cas(&self) -> Result<DirectoryLock, WorkerError> {
+        let path = self.fast_cas_directory();
+        DirectoryLock::try_exclusive(&path)?
+            .ok_or_else(|| WorkerError::Scheduler(PortError::cache_directory_locked(path)))
     }
 
     /// Creates the directories, writes the sandbox configuration, and links the multicall entrypoints.

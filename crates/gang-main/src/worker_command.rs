@@ -327,7 +327,7 @@ mod tests {
                 };
                 let clock = SystemClock::new();
                 let worker = async {
-                    let opened = gang_engine::Worker::open(spec, clock).await?;
+                    let opened = gang_engine::Worker::open(spec, clock, None).await?;
                     let opened = opened
                         .run(stores, std::future::pending, sample_and_stop)
                         .await?;

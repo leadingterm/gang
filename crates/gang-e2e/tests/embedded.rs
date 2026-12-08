@@ -826,7 +826,7 @@ fn spawn_worker_with_input(
             retirement_marker: None,
             evacuation: None,
         };
-        let worker = SchedulerPort::open_worker(plugin.as_ref(), &spec).await?;
+        let worker = SchedulerPort::open_worker(plugin.as_ref(), &spec, None).await?;
         let worker = worker
             .run(
                 WorkerStores::<TrackedContentStore, TrackedActionStore>::ViaController,
@@ -1131,7 +1131,7 @@ async fn a_worker_whose_certificate_is_revoked_ends_instead_of_reconnecting() ->
         evacuation: None,
     };
     let stores = memory_stores();
-    let worker = SchedulerPort::open_worker(&plugin, &spec).await?;
+    let worker = SchedulerPort::open_worker(&plugin, &spec, None).await?;
     let result = tokio::time::timeout(
         Duration::from_secs(30),
         worker.run(

@@ -514,26 +514,66 @@ where
 {
     /// Opens a process-lifetime native worker on the local scratch volume described by `spec`.
     ///
-    /// Sweeps pre-existing crash leftovers under `spec.work_directory` once, acquires the
-    /// exclusive [`DiskCas`] directory lock once (refusing a second live holder immediately with
-    /// [`WorkerError::Cache`] carrying [`Rejection::CacheDirectoryLocked`]), and initializes the
-    /// process-scoped caches, graveyard, scratch ledger, lazy-mount broker, and durable
-    /// retirement state.
+    /// Validates `spec` and acquires (or adopts `fast_cas_lock`, verifying its path matches
+    /// `spec.fast_cas_directory`) the exclusive [`DiskCas`] directory lock **first**, refusing a
+    /// second live holder immediately with [`WorkerError::Cache`] carrying
+    /// [`Rejection::CacheDirectoryLocked`] before touching `<work>`, `.graveyard`, or `<trees>`.
+    /// Only after holding the exclusive lock does it start the orphan reaper, load the durable
+    /// retirement marker, sweep pre-existing crash leftovers under `spec.work_directory` once,
+    /// and initialize the graveyard, lazy-mount broker, and input tree and directory caches.
     ///
     /// # Errors
     ///
-    /// Returns [`WorkerError`] if configuration or host task/descriptor limits are invalid,
-    /// `<work>` / `.graveyard` startup preparation fails, [`DiskCas`] or [`TreeCache`] opening
-    /// fails (including immediate refusal on a locked cache directory), or loading the durable
-    /// retirement marker fails.
-    pub async fn open(spec: WorkerRuntimeSpec, clock: K) -> Result<Self, WorkerError> {
+    /// Returns [`WorkerError`] if configuration, `fast_cas_lock` path, or host task/descriptor
+    /// limits are invalid, [`DiskCas`] opening fails (including immediate refusal on a locked
+    /// cache directory), loading the durable retirement marker fails, `<work>` / `.graveyard`
+    /// startup preparation fails, or [`TreeCache`] opening fails.
+    pub async fn open(
+        spec: WorkerRuntimeSpec,
+        clock: K,
+        fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self, WorkerError> {
+        verify_input_sandbox(&spec)?;
+        if let Some(lock) = &fast_cas_lock
+            && lock.path() != spec.fast_cas_directory
+        {
+            return Err(WorkerError::Config(format!(
+                "cache directory lock `{}` does not match fast_cas_directory `{}`",
+                lock.path().display(),
+                spec.fast_cas_directory.display(),
+            )));
+        }
+
+        let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
+            .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
+        let disk_cas = match fast_cas_lock {
+            Some(lock) => {
+                DiskCas::open_locked(
+                    lock,
+                    spec.fast_cas_budget.get(),
+                    disk_reservations.clone(),
+                    spec.admission_metrics.clone(),
+                )
+                .await?
+            }
+            None => {
+                DiskCas::open_with_admission_metrics(
+                    &spec.fast_cas_directory,
+                    spec.fast_cas_budget.get(),
+                    disk_reservations.clone(),
+                    spec.admission_metrics.clone(),
+                )
+                .await?
+            }
+        };
+
         start_orphan_reaper();
+        let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
         let work_dir = spec.work_directory.clone();
         tokio::task::spawn_blocking(move || sweep_work_root(&work_dir))
             .await
             .map_err(|err| WorkerError::Config(format!("work cleanup task failed: {err}")))??;
 
-        verify_input_sandbox(&spec)?;
         let graveyard_pending = Arc::new(GraveyardPending::new());
         let graveyard = Graveyard::open(
             &spec.work_directory,
@@ -549,18 +589,8 @@ where
         #[cfg(target_os = "linux")]
         let lazy_transfers = prepare_lazy_mode(&spec, &clock, &graveyard).await?;
 
-        let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
-            .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
-        let disk_cas = DiskCas::open_with_admission_metrics(
-            &spec.fast_cas_directory,
-            spec.fast_cas_budget.get(),
-            disk_reservations.clone(),
-            spec.admission_metrics.clone(),
-        )
-        .await?;
         let tree_cache = open_optional_tree_cache(&spec, &graveyard, &disk_cas).await?;
         let dir_cache = DirectoryCache::new(spec.worker.directory_cache_budget);
-        let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
 
         #[cfg(target_os = "linux")]
         log_vfs_resources(
@@ -618,12 +648,13 @@ where
         self.run_generation(generation, connector, stop).await
     }
 
-    /// Shuts down process-scoped caches, drains pending graveyard work, and releases the cache
-    /// directory lock.
+    /// Shuts down process-scoped caches, drains pending CAS and graveyard work, and releases the
+    /// cache directory lock.
     pub async fn close(self) {
         if let Some(trees) = &self.tree_cache {
             trees.shutdown().await;
         }
+        self.disk_cas.drain().await;
         self.graveyard.drain().await;
         self.graveyard.set_sampling(None);
     }
@@ -978,7 +1009,7 @@ where
     let mut fatal_error: Option<WorkerError> = None;
     let mut session_finished = false;
 
-    loop {
+    'worker: loop {
         if cleanup_draining.is_none()
             && let Some(error) = cleanup_cordon_reason(runtime)
         {
@@ -1080,12 +1111,7 @@ where
                                 biased;
                                 () = &mut stop => {
                                     cancel_all_attempts(&runtime.active_kills);
-                                    drain_attempts(&mut attempt_tasks).await;
-                                    session_stop.notify_one();
-                                    let _ = (&mut session_task.0).await;
-                                    sampler_stop.notify_one();
-                                    let _ = (&mut sampler_task.0).await;
-                                    return Ok(());
+                                    break 'worker;
                                 }
                                 Some(_) = attempt_tasks.join_next() => {}
                             }
@@ -3022,7 +3048,7 @@ pub(crate) mod tests {
         stop_rx: oneshot::Receiver<()>,
     ) -> JoinHandle<Result<(), WorkerError>> {
         tokio::spawn(async move {
-            let worker = Worker::open(spec, SystemClock::new()).await?;
+            let worker = Worker::open(spec, SystemClock::new(), None).await?;
             let worker = worker
                 .run(
                     WorkerStores::Direct { content, actions },
@@ -3225,7 +3251,7 @@ pub(crate) mod tests {
         let (controller, mut sessions) = MockController::new();
         let (addr, server) = spawn_mock_server(controller, None).await?;
         let (stop, stop_rx) = oneshot::channel();
-        let worker_instance = Worker::open(spec.clone(), SystemClock::new()).await?;
+        let worker_instance = Worker::open(spec.clone(), SystemClock::new(), None).await?;
         let generation = worker_instance.prepare_generation(WorkerStores::Direct {
             content: Arc::clone(&content),
             actions: Arc::clone(&actions),
@@ -3317,7 +3343,7 @@ pub(crate) mod tests {
                 Vec::new(),
             )
             .await?;
-            let opened = Worker::open(spec.clone(), SystemClock::new()).await?;
+            let opened = Worker::open(spec.clone(), SystemClock::new(), None).await?;
             let generation = opened.prepare_generation(WorkerStores::Direct {
                 content: Arc::clone(&content),
                 actions: Arc::new(MemoryActionStore::new()),
@@ -3467,7 +3493,7 @@ pub(crate) mod tests {
             WorkerLifetime::LongLived,
             false,
         )?;
-        let worker = Worker::open(spec.clone(), SystemClock::new()).await?;
+        let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
         let prepared = worker.prepare_generation(WorkerStores::Direct {
             content: Arc::new(MemoryContentStore::new()),
             actions: Arc::new(MemoryActionStore::new()),
@@ -3512,7 +3538,7 @@ pub(crate) mod tests {
         entered: Arc<Notify>,
         release: oneshot::Receiver<()>,
     ) -> TestResult<Worker<SystemClock>> {
-        let mut worker = Worker::open(spec.clone(), SystemClock::new()).await?;
+        let mut worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
         let config = *worker.tree_cache.as_ref().ok_or("tree cache")?.config();
         let graveyard = worker.graveyard.clone();
         let release = Mutex::new(Some(release));
@@ -3682,7 +3708,7 @@ pub(crate) mod tests {
                 content: Arc::clone(&content),
                 actions: Arc::new(MemoryActionStore::new()),
             };
-            let worker = Worker::open(spec.clone(), SystemClock::new()).await?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
             let prepared = worker.prepare_generation(stores);
             let trees = prepared.runtime.tree_cache.as_ref().ok_or("tree cache")?;
             let a = prepared.runtime.disk_reservations.try_admit(0).map_err(|_| "first admission")?;
@@ -3918,7 +3944,7 @@ pub(crate) mod tests {
             let worker = open_gated_tree_worker(&spec, Arc::clone(&entered), release_rx).await?;
 
             // A second Worker::open on the live cache directory is refused immediately with a Fix.
-            let second_err = Worker::open(spec.clone(), SystemClock::new())
+            let second_err = Worker::open(spec.clone(), SystemClock::new(), None)
                 .await
                 .err()
                 .ok_or("live worker cache directory was opened twice")?;
@@ -4053,7 +4079,7 @@ pub(crate) mod tests {
             drop(trees);
 
             // Closing released the cache directory lock, so a new Worker can open immediately.
-            let reopened = Worker::open(spec, SystemClock::new()).await?;
+            let reopened = Worker::open(spec, SystemClock::new(), None).await?;
             reopened.close().await;
             gang_os::fs::remove_dir_optional(tmp.path())?;
             Ok(())
@@ -4069,7 +4095,7 @@ pub(crate) mod tests {
             let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
             let action_pool = cordoning_action_pool(&root)?;
             spec.memory_pool = Some(action_pool.clone());
-            let worker = Worker::open(spec.clone(), SystemClock::new()).await?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
 
             // Poison the graveyard's cgroup cleanup state so the generation exits with corruption.
             let busy_scope = action_pool.cgroup.join("stuck-scope");
@@ -4098,7 +4124,7 @@ pub(crate) mod tests {
 
             // Because `run` consumed, closed, and dropped the failed Worker, a fresh Worker can
             // open the cache directory immediately (and the old Worker cannot reach another run).
-            let fresh = Worker::open(spec, SystemClock::new()).await?;
+            let fresh = Worker::open(spec, SystemClock::new(), None).await?;
             fresh.close().await;
             gang_os::fs::remove_dir_optional(tmp.path())?;
             Ok(())
@@ -4172,8 +4198,16 @@ pub(crate) mod tests {
             let (controller, mut sessions) = MockController::new();
             let (addr, server) = spawn_mock_server(controller, None).await?;
 
-            // Generation 1 pulls `input_digest` into `DiskCas`.
-            let worker = Worker::open(spec.clone(), SystemClock::new()).await?;
+            // Generation 1 pulls `input_digest` into `DiskCas` and `input_root_digest` into
+            // `DirectoryCache`.
+            let decoded_action = reapi::Action::decode(action.1.as_ref())?;
+            let input_root_digest = from_proto(
+                decoded_action
+                    .input_root_digest
+                    .as_ref()
+                    .ok_or("action input root digest")?,
+            )?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
             let worker = run_one_action_generation(
                 worker,
                 WorkerStores::Direct { content, actions },
@@ -4185,10 +4219,14 @@ pub(crate) mod tests {
             )
             .await?;
 
-            // Leave a sentinel in `<work>` and verify `DiskCas` still holds `input_digest` warm.
+            // Leave a sentinel in `<work>` and verify both `DiskCas` and `DirectoryCache` stay warm.
             let sentinel = spec.work_directory.join("keep-across-gen-run");
             fs::write(&sentinel, b"ok")?;
             assert!(worker.disk_cas.pin_attempt(input_digest, false).is_some());
+            assert!(
+                worker.dir_cache.get(&input_root_digest).is_some(),
+                "DirectoryCache must remain warm after generation 1"
+            );
 
             // Generation 2 reuses the same `Worker` with an empty slow store: it succeeds only
             // because `DiskCas` and `DirectoryCache` stayed warm without re-locking or re-sweeping.
@@ -4206,10 +4244,121 @@ pub(crate) mod tests {
             )
             .await?;
             assert!(sentinel.exists(), "generation 2 must not re-sweep <work>");
+            assert!(
+                worker.dir_cache.get(&input_root_digest).is_some(),
+                "DirectoryCache must remain warm after generation 2"
+            );
             worker.close().await;
             server.abort();
             Ok(())
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_second_open_preserves_live_work_graveyard_and_trees() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
+            let prelocked = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
+                .ok_or("first lock should succeed")?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), Some(prelocked)).await?;
+
+            // Plant sentinels in every mutable directory that `Worker::open` sweeps or resets.
+            let work_sentinel = spec.work_directory.join("live-attempt");
+            fs::write(&work_sentinel, b"active-work")?;
+            let graveyard_sentinel = worker.graveyard.dir().join("live-graveyard-entry");
+            fs::write(&graveyard_sentinel, b"active-graveyard")?;
+            let trees_dir = spec.trees_directory.as_ref().ok_or("trees directory")?;
+            let trees_sentinel = trees_dir.join("live-tree-entry");
+            fs::write(&trees_sentinel, b"active-tree")?;
+
+            // A second `Worker::open` must fail on the cache lock before touching any directory.
+            let err = Worker::open(spec.clone(), SystemClock::new(), None)
+                .await
+                .err()
+                .ok_or("second Worker::open must be refused while first holds the lock")?;
+            assert!(matches!(
+                err,
+                WorkerError::Cache(PortError::Rejected {
+                    reason: Rejection::CacheDirectoryLocked,
+                    ..
+                })
+            ));
+            assert!(gang_types::Fix::fix(&err).is_some());
+            assert_eq!(fs::read(&work_sentinel)?, b"active-work");
+            assert_eq!(fs::read(&graveyard_sentinel)?, b"active-graveyard");
+            assert_eq!(fs::read(&trees_sentinel)?, b"active-tree");
+
+            worker.close().await;
+
+            // Once the live worker closes, a fresh `Worker::open` succeeds immediately.
+            let reopened = Worker::open(spec, SystemClock::new(), None).await?;
+            reopened.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renewal_keeps_cached_tree_warm_across_generations() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let mut spec = test_spec(&tmp.path().canonicalize()?, WorkerLifetime::LongLived, true)?;
+            spec.worker.tree_cache_min_files = NonZeroUsize::MIN;
+            spec.worker.tree_cache_max_trees = NonZeroUsize::new(2).ok_or("max trees")?;
+            let stores = WorkerStores::Direct {
+                content: Arc::new(MemoryContentStore::new()),
+                actions: Arc::new(MemoryActionStore::new()),
+            };
+            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+
+            // Generation 1 materializes a cached tree and drains cleanly.
+            let gen1 = worker.prepare_generation(stores.clone());
+            let payload = Bytes::from_static(b"warm-tree-across-renewal");
+            let digest = Digest::from_bytes(&payload);
+            gen1.runtime
+                .tiered
+                .disk()
+                .write(digest, BlobStream::from_bytes(payload.clone()))
+                .await?;
+            let trees = gen1.runtime.tree_cache.as_ref().ok_or("tree cache")?;
+            let (kept_root, kept_dirs) = single_file_directory("kept", digest)?;
+            let gen1_lease = trees
+                .get_or_materialize(kept_root, &kept_dirs)
+                .await?
+                .ok_or("gen1 tree lease")?;
+            let gen1_tree_path = gen1_lease.path().to_path_buf();
+            drop(gen1_lease);
+            assert!(trees.contains(kept_root));
+            drain_generation_caches(&gen1.runtime).await;
+            drop(gen1);
+
+            // Generation 2 reuses the same process-lifetime `TreeCache`: `kept_root` is already
+            // present and hits without re-materializing even when passed an empty directory map.
+            let gen2 = worker.prepare_generation(stores);
+            let warm_trees = gen2.runtime.tree_cache.as_ref().ok_or("warm tree cache")?;
+            assert!(
+                warm_trees.contains(kept_root),
+                "TreeCache must retain materialized trees across generations"
+            );
+            let empty_dirs = HashMap::new();
+            let gen2_lease = warm_trees
+                .get_or_materialize(kept_root, &empty_dirs)
+                .await?
+                .ok_or("gen2 warm tree hit")?;
+            assert_eq!(gen2_lease.path(), gen1_tree_path);
+            assert_eq!(fs::read(gen2_lease.path().join("kept"))?, payload.as_ref());
+            drop(gen2_lease);
+            drain_generation_caches(&gen2.runtime).await;
+            drop(gen2);
+
+            worker.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
     }
 
     #[test]
@@ -4624,7 +4773,7 @@ pub(crate) mod tests {
             let worker_handle = tokio::spawn({
                 let spec = spec.clone();
                 async move {
-                    let worker = Worker::open(spec, SystemClock::new()).await?;
+                    let worker = Worker::open(spec, SystemClock::new(), None).await?;
                     let worker = worker
                         .run::<_, MemoryContentStore, MemoryActionStore>(
                             WorkerStores::ViaController,
@@ -4942,7 +5091,7 @@ pub(crate) mod tests {
             };
 
             let worker_handle = tokio::spawn(async move {
-                let worker = Worker::open(spec, SystemClock::new()).await?;
+                let worker = Worker::open(spec, SystemClock::new(), None).await?;
                 let worker = worker
                     .run(
                         WorkerStores::Direct { content, actions },

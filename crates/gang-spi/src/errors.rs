@@ -1,5 +1,7 @@
 //! The error every port and plugin build returns.
 
+use std::path::PathBuf;
+
 use gang_types::{CertSerial, Digest, Identity, InstanceId, ProviderName, WorkerId};
 
 /// A boxed cause from a backend.
@@ -51,6 +53,15 @@ impl PortError {
             reason,
             source: Some(cause.into()),
         }
+    }
+
+    /// A refusal because another live worker already holds the cache directory lock at `path`.
+    #[must_use]
+    pub fn cache_directory_locked(path: PathBuf) -> Self {
+        Self::rejected(
+            Rejection::CacheDirectoryLocked,
+            CacheDirectoryLocked { path },
+        )
     }
 
     /// A refusal without an underlying explanation.
@@ -147,6 +158,21 @@ pub enum Rejection {
     /// Another live worker already holds the exclusive lock on the cache directory.
     #[error("the cache directory is already locked by another worker")]
     CacheDirectoryLocked,
+}
+
+/// Opening a local cache directory failed because another live worker already holds its exclusive
+/// directory lock.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cache directory `{}` is already locked by another worker", path.display())]
+pub struct CacheDirectoryLocked {
+    /// Path to the locked cache directory.
+    pub path: PathBuf,
+}
+
+impl gang_types::Fix for CacheDirectoryLocked {
+    fn fix(&self) -> Option<std::borrow::Cow<'static, str>> {
+        Rejection::CacheDirectoryLocked.fix()
+    }
 }
 
 impl gang_types::Fix for Rejection {

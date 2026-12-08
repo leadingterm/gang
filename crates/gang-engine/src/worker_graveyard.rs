@@ -542,6 +542,8 @@ impl Graveyard {
     pub async fn drain(&self) {
         loop {
             let notified = self.inner.shared.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.shared.in_flight.load(Ordering::Acquire) == 0 {
                 return;
             }

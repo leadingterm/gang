@@ -71,7 +71,10 @@ pub use cache_port::{CacheFlush, CacheStorePort, MeasuredUsage, checkpoint_cache
 pub use candidate_priority::{CandidatePriority, CandidatePriorityRef};
 pub use completion_rates::{CompletionRates, NonNegativeFinite, ResourceRates};
 pub use credential_port::WorkloadCredentialPort;
-pub use errors::{BoxedError, BuildError, CandidatePriorityError, PortError, Rejection, Subject};
+pub use errors::{
+    BoxedError, BuildError, CacheDirectoryLocked, CandidatePriorityError, PortError, Rejection,
+    Subject,
+};
 pub use expiring_port::{
     ApplyRecords, ExpiringRecordPort, Insert, MAX_RECORD_BODY_BYTES,
     MAX_RECORD_BODY_BYTES_PER_BATCH, MAX_RECORD_CHANGES, Record, RecordBatchError, RecordBatchSeq,

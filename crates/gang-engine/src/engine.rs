@@ -657,18 +657,11 @@ impl SchedulerWorker for EngineWorker {
                 return Err(PortError::from(error));
             }
         };
-        let direct_content = match &stores {
-            WorkerStores::Direct { content, .. } => Some(Arc::clone(content)),
-            WorkerStores::ViaController => None,
-        };
-        let result = worker
+        let worker = worker
             .run(stores, connector, stop)
             .await
-            .map_err(PortError::from);
-        if let Some(content) = direct_content {
-            content.shutdown().await;
-        }
-        result.map(|worker| Self {
+            .map_err(PortError::from)?;
+        Ok(Self {
             worker,
             worker_endpoint,
         })
@@ -682,7 +675,8 @@ impl SchedulerWorker for EngineWorker {
 impl Engine {
     /// Opens one process-lifetime native worker bound to [`Self::endpoints`].
     ///
-    /// Takes the exclusive `DiskCas` directory lock once, sweeps crash leftovers under
+    /// Takes (or adopts `fast_cas_lock`) the exclusive `DiskCas` directory lock once before
+    /// touching `<work>`, `.graveyard`, or `<trees>`, sweeps crash leftovers under
     /// `spec.work_directory` once, and returns an [`EngineWorker`] whose local caches stay warm
     /// across certificate-renewal generations.
     ///
@@ -691,9 +685,13 @@ impl Engine {
     /// Returns [`PortError::Rejected`] with [`gang_spi::Rejection::CacheDirectoryLocked`]
     /// immediately when another live worker holds the cache directory lock, or [`PortError`] if
     /// worker setup fails.
-    pub async fn open_worker(&self, spec: &WorkerRuntimeSpec) -> Result<EngineWorker, PortError> {
+    pub async fn open_worker(
+        &self,
+        spec: &WorkerRuntimeSpec,
+        fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<EngineWorker, PortError> {
         raise_open_file_limit(self.config.max_open_files);
-        let worker = crate::worker::Worker::open(spec.clone(), SystemClock::new())
+        let worker = crate::worker::Worker::open(spec.clone(), SystemClock::new(), fast_cas_lock)
             .await
             .map_err(PortError::from)?;
         Ok(EngineWorker {
@@ -847,7 +845,11 @@ impl SchedulerPort for Engine {
         Self::hand_off(self, into).await
     }
 
-    async fn open_worker(&self, spec: &WorkerSpec) -> Result<Self::Worker, PortError> {
+    async fn open_worker(
+        &self,
+        spec: &WorkerSpec,
+        fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self::Worker, PortError> {
         let runtime_spec = WorkerRuntimeSpec {
             actions: Arc::clone(&spec.actions),
             input_trees: spec.input_trees,
@@ -881,7 +883,7 @@ impl SchedulerPort for Engine {
                 .max(DEFAULT_WORKER_MAX_MESSAGE_SIZE),
             remote_compression: gang_cas::Compression::Zstd,
         };
-        Self::open_worker(self, &runtime_spec).await
+        Self::open_worker(self, &runtime_spec, fast_cas_lock).await
     }
 }
 
@@ -1786,7 +1788,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_worker_validates_tls_scheme_and_pem_files() -> TestResult {
+    async fn worker_run_validates_tls_scheme_and_pem_files() -> TestResult {
         let tmp = TempDir::new()?;
         let root = tmp.path();
         let (_, props) = test_catalog()?;
@@ -1819,7 +1821,7 @@ mod tests {
         // `grpc://` endpoint rejects TLS.
         let plain_engine = Engine::try_new(worker_config_with_endpoint("grpc://127.0.0.1:9100")?)?;
         let err = plain_engine
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .await?
             .run(
                 stores.clone(),
@@ -1834,7 +1836,7 @@ mod tests {
         // `grpcs://` endpoint rejects Plain.
         let tls_engine = Engine::try_new(worker_config_with_endpoint("grpcs://127.0.0.1:9100")?)?;
         let err = tls_engine
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .await?
             .run(stores.clone(), WorkerTls::Plain, pending())
             .await
@@ -1845,7 +1847,7 @@ mod tests {
         // Missing TLS file returns PortError::Config.
         let missing_ca = root.join("missing-ca.pem");
         let err = tls_engine
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .await?
             .run(
                 stores.clone(),
@@ -1863,7 +1865,7 @@ mod tests {
         let bad_pem = root.join("bad.pem");
         fs::write(&bad_pem, "not a pem")?;
         let err = tls_engine
-            .open_worker(&spec)
+            .open_worker(&spec, None)
             .await?
             .run(
                 stores,
@@ -2512,7 +2514,7 @@ mod tests {
         let worker_spec = build_roundtrip_worker_spec(root, props)?;
         let (stop_worker_tx, stop_worker_rx) = oneshot::channel::<()>();
         let worker_task = tokio::spawn(async move {
-            let worker = worker_engine.open_worker(&worker_spec).await?;
+            let worker = worker_engine.open_worker(&worker_spec, None).await?;
             let worker = worker
                 .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,

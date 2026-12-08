@@ -6,11 +6,11 @@
 
 use crate::PathIo;
 use crate::fs::PRIVATE_FILE;
-use rustix::fs::{FlockOperation, OFlags, flock};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use rustix::io::Errno;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 /// An exclusive advisory `flock` on a file, released on drop.
@@ -143,6 +143,58 @@ impl From<FileLock> for Stdio {
     }
 }
 
+/// An exclusive advisory `flock` on a directory's open file description, released on drop.
+///
+/// Creating the directory and taking the lock is non-destructive so a refused second holder leaves
+/// an active owner's files untouched. Call [`Self::into_parts`] to transfer the locked directory
+/// descriptor into a store without releasing the lock.
+#[derive(Debug)]
+#[must_use]
+pub struct DirectoryLock {
+    path: PathBuf,
+    file: File,
+}
+
+impl DirectoryLock {
+    /// Creates `path` (and any missing parents) if absent, opens it as a directory with
+    /// `O_CLOEXEC`, and takes an exclusive non-blocking `flock`.
+    ///
+    /// Returns `Ok(None)` immediately when another open file description holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PathIo`] when `path` cannot be created, opened as a directory, or locked.
+    pub fn try_exclusive(path: &Path) -> Result<Option<Self>, PathIo> {
+        std::fs::create_dir_all(path).map_err(PathIo::at("create directory", path))?;
+        let file = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|errno| PathIo::new("open lock directory", path, errno.into()))?;
+        let Some(lock) = FileLock::try_exclusive_on(file, path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            file: lock.file,
+        }))
+    }
+
+    /// Returns the path of the locked directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Consumes the lock and returns its path and locked directory descriptor without unlocking.
+    #[must_use]
+    pub fn into_parts(self) -> (PathBuf, File) {
+        (self.path, self.file)
+    }
+}
+
 fn open_lock_file(path: &Path) -> Result<File, PathIo> {
     rustix::fs::open(
         path,
@@ -155,7 +207,7 @@ fn open_lock_file(path: &Path) -> Result<File, PathIo> {
 
 #[cfg(test)]
 mod tests {
-    use super::FileLock;
+    use super::{DirectoryLock, FileLock};
     use gang_testkit::{ChildTest, TestResult, fork_gate};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -359,6 +411,28 @@ mod tests {
         child.kill()?;
         child.wait()?;
         assert!(!FileLock::is_held(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_excludes_second_holder_and_transfers_fd_without_unlocking() -> TestResult {
+        let _guard = fork_gate::lock_user();
+        let dir = tempfile::tempdir()?;
+        let locked_dir = dir.path().join("fast-cas");
+        let lock = DirectoryLock::try_exclusive(&locked_dir)?.ok_or("directory lock was busy")?;
+        assert_eq!(lock.path(), locked_dir);
+        assert!(DirectoryLock::try_exclusive(&locked_dir)?.is_none());
+
+        let (path, file) = lock.into_parts();
+        assert_eq!(path, locked_dir);
+        assert!(
+            DirectoryLock::try_exclusive(&locked_dir)?.is_none(),
+            "transferring the descriptor kept the lock held"
+        );
+        drop(file);
+        let reopened = DirectoryLock::try_exclusive(&locked_dir)?
+            .ok_or("dropping transferred descriptor released lock")?;
+        drop(reopened);
         Ok(())
     }
 }

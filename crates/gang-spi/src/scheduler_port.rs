@@ -251,18 +251,26 @@ pub trait SchedulerPort: Send + Sync {
     /// Opens one process-lifetime worker on the local scratch volume described by `spec`.
     ///
     /// Takes the exclusive lock on `spec.fast_cas_directory` once for the lifetime of the
-    /// returned [`Self::Worker`], sweeps pre-existing crash leftovers under `spec.work_directory`
-    /// once, and initializes the process-scoped local caches, graveyard, scratch ledger, and
-    /// durable retirement state. A second live holder of `spec.fast_cas_directory` is refused at
-    /// once with [`PortError::Rejected`] ([`crate::Rejection::CacheDirectoryLocked`]).
+    /// returned [`Self::Worker`] (adopting `fast_cas_lock` when the caller already acquired it
+    /// before preparing the scratch layout), sweeps pre-existing crash leftovers under
+    /// `spec.work_directory` once, and initializes the process-scoped local caches, graveyard,
+    /// scratch ledger, and durable retirement state. A second live holder of
+    /// `spec.fast_cas_directory` is refused at once with [`PortError::Rejected`]
+    /// ([`crate::Rejection::CacheDirectoryLocked`]) without touching `<work>`, `.graveyard`, or
+    /// `<trees>`.
     ///
     /// # Errors
     ///
-    /// [`PortError::Config`] when `spec` cannot form a valid worker;
+    /// [`PortError::Config`] when `spec` cannot form a valid worker or `fast_cas_lock` names a
+    /// different path than `spec.fast_cas_directory`;
     /// [`PortError::Rejected`] with [`crate::Rejection::CacheDirectoryLocked`] when another live
     /// worker holds the cache directory lock; [`PortError`] when local storage or host limits
     /// cannot be prepared.
-    async fn open_worker(&self, spec: &WorkerSpec) -> Result<Self::Worker, PortError>;
+    async fn open_worker(
+        &self,
+        spec: &WorkerSpec,
+        fast_cas_lock: Option<gang_os::DirectoryLock>,
+    ) -> Result<Self::Worker, PortError>;
 }
 
 /// A process-lifetime worker opened by [`SchedulerPort::open_worker`].
@@ -273,8 +281,8 @@ pub trait SchedulerPort: Send + Sync {
 ///   content-addressed, or ledger-owned state — the exclusive local CAS directory lock and
 ///   resident blob store, immutable input tree and directory caches, the graveyard pool, the
 ///   scratch ledger, lazy-mount helper broker, and durable retirement marker. The startup work
-///   sweep runs only in [`SchedulerPort::open_worker`] for crash leftovers; it is never a
-///   per-generation reset.
+///   sweep runs only in [`SchedulerPort::open_worker`] (after acquiring the exclusive lock) for
+///   crash leftovers; it is never a per-generation reset.
 /// - **Generation-scoped state** (created in [`Self::run`] and dropped before it returns):
 ///   everything tied to a controller session or execution attempt — the TLS connector and
 ///   controller channel, the generation's slow-store wiring, resource sampling and telemetry,
@@ -291,7 +299,7 @@ pub trait SchedulerPort: Send + Sync {
 ///   (such as cgroup cleanup exhaustion, stuck VFS helpers, or durable retirement write failure)
 ///   shuts down and drops `self` before returning `Err(PortError)`, making it unrepresentable at
 ///   compile time for an unsafe or failed worker to reach a subsequent [`Self::run`].
-pub trait SchedulerWorker: Send + 'static {
+pub trait SchedulerWorker: Sized + Send + 'static {
     /// Connects to the controller's worker listener using `tls` and runs one session generation
     /// until `stop` completes, a [`WorkerLifetime::SingleUse`] worker finishes its action and
     /// uploads its result, or a fatal error occurs.
@@ -311,12 +319,10 @@ pub trait SchedulerWorker: Send + 'static {
         stores: WorkerStores<C, Ac>,
         tls: WorkerTls<'_>,
         stop: impl Future<Output = ()> + Send,
-    ) -> impl Future<Output = Result<Self, PortError>> + Send
-    where
-        Self: Sized;
+    ) -> impl Future<Output = Result<Self, PortError>> + Send;
 
-    /// Shuts down process-scoped caches, drains pending graveyard work, and releases the cache
-    /// directory lock.
+    /// Shuts down process-scoped caches, drains pending CAS and graveyard work, and releases the
+    /// cache directory lock.
     fn close(self) -> impl Future<Output = ()> + Send;
 }
 

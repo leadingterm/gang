@@ -27,7 +27,7 @@ mod sys;
 
 pub use descendants::DescendantTracker;
 pub use errors::{PathIo, RunError, SpawnError};
-pub use lock::FileLock;
+pub use lock::{DirectoryLock, FileLock};
 pub use process::{
     ParentExit, ProcessGroup, RunOutput, join_parent_group, parent_process_group, run_bounded,
     spawn_logged, spawn_logged_piped, terminate_process,
