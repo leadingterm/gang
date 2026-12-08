@@ -112,6 +112,13 @@ impl StateLayout {
             .join(format!("{}.desired", fleet.as_str()))
     }
 
+    /// Persisted release intent for one fleet, present only while a release is in flight.
+    #[must_use]
+    pub(crate) fn release_path(&self, fleet: &FleetName) -> PathBuf {
+        self.fleets_dir()
+            .join(format!("{}.release.json", fleet.as_str()))
+    }
+
     /// Persisted time of the latest early exit of one fleet, as decimal Unix milliseconds.
     #[must_use]
     pub(crate) fn early_exit_path(&self, fleet: &FleetName) -> PathBuf {
@@ -223,6 +230,10 @@ mod tests {
             PathBuf::from("/state/fleets/gang-workers.desired")
         );
         assert_eq!(
+            layout.release_path(&fleet),
+            PathBuf::from("/state/fleets/gang-workers.release.json")
+        );
+        assert_eq!(
             layout.early_exit_path(&fleet),
             PathBuf::from("/state/fleets/gang-workers.early_exit")
         );
@@ -232,6 +243,7 @@ mod tests {
             layout.mutation_lock_path(),
             layout.record_path(&instance),
             layout.desired_path(&fleet),
+            layout.release_path(&fleet),
             layout.early_exit_path(&fleet),
             layout.counter_path(),
             layout.jwt_key_path(),
