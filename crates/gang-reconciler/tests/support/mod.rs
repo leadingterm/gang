@@ -165,12 +165,8 @@ impl Harness {
     /// Returns an error if `fleet` is out of range or `environment` is not a valid identity.
     pub fn queue_pinned(&mut self, fleet: usize, count: usize, environment: &str) -> TestResult {
         let candidates = FleetSet::try_from_indices([fleet])?;
-        self.queue_demand(
-            candidates,
-            count,
-            ActionResources::default(),
-            Some(&environment.parse()?),
-        );
+        let env: gang_types::ActionEnvironment = environment.parse()?;
+        self.queue_demand(candidates, count, ActionResources::default(), &env);
         Ok(())
     }
 
@@ -180,7 +176,19 @@ impl Harness {
         count: usize,
         resources: ActionResources,
     ) {
-        self.queue_demand(candidates, count, resources, None);
+        let env = candidates
+            .into_iter()
+            .find_map(|index| self.passes.get(index))
+            .map_or_else(
+                || {
+                    let Ok(env) = "host:test".parse() else {
+                        unreachable!("literal host:test is a valid action environment");
+                    };
+                    env
+                },
+                |fleet| fleet.policy.action_environment.clone(),
+            );
+        self.queue_demand(candidates, count, resources, &env);
     }
 
     fn queue_demand(
@@ -188,12 +196,12 @@ impl Harness {
         candidates: FleetSet,
         count: usize,
         resources: ActionResources,
-        environment: Option<&gang_types::ActionEnvironment>,
+        environment: &gang_types::ActionEnvironment,
     ) {
         let queued_since = self.clock.wall();
         for _ in 0..count {
             self.snapshot.queued.push(QueuedDemand {
-                environment: environment.cloned(),
+                environment: environment.clone(),
                 source: None,
                 candidates,
                 resources,

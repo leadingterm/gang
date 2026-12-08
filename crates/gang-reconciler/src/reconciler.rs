@@ -278,15 +278,13 @@ impl Reconciler {
         }
     }
 
-    /// Whether `action` is pinned to a rootfs that none of its candidate fleets launches: it waits
+    /// Whether `action`'s rootfs pin is one that none of its candidate fleets launches: it waits
     /// for workers of that rootfs that are already connected, which no scale-out can add.
     fn awaits_connected_rootfs(fleets: &[FleetPass], action: &gang_spi::QueuedDemand) -> bool {
-        action.environment.as_ref().is_some_and(|pin| {
-            action.candidates.into_iter().all(|fleet| {
-                fleets
-                    .get(fleet)
-                    .is_none_or(|pass| *pin != pass.policy.action_environment)
-            })
+        action.candidates.into_iter().all(|fleet| {
+            fleets
+                .get(fleet)
+                .is_none_or(|pass| action.environment != pass.policy.action_environment)
         })
     }
 
@@ -327,7 +325,7 @@ impl Reconciler {
             {
                 fleet.outlook.demand.add_queued(action.resources);
                 fleet.outlook.queued = fleet.outlook.queued.saturating_add(1);
-                if action.environment.as_ref() == Some(&fleet.policy.action_environment) {
+                if action.environment == fleet.policy.action_environment {
                     self.pinned_demand[index].add_queued(action.resources);
                 }
             }
@@ -341,12 +339,9 @@ impl Reconciler {
         self.pinned.fill(false);
         self.pinned_demand.fill(crate::Demand::default());
         for action in &snapshot.queued {
-            let Some(pin) = &action.environment else {
-                continue;
-            };
             for fleet in action.candidates {
                 if let (Some(pinned), Some(pass)) = (self.pinned.get_mut(fleet), fleets.get(fleet))
-                    && *pin == pass.policy.action_environment
+                    && action.environment == pass.policy.action_environment
                 {
                     *pinned = true;
                 }
@@ -921,10 +916,10 @@ impl Reconciler {
     /// supply the demand rules count cannot run it: the instances a connected worker shows to run
     /// another rootfs, or none, that the pinned demand is not already covered without.
     ///
-    /// Those instances still serve unpinned work, so the demand rules count them as supply; this
-    /// is the only purchase pinning adds. Instances that run the rootfs or will once they boot
-    /// need nothing here, so pinned work is bought for exactly as unpinned work is, at the bounded
-    /// pace the demand rules set.
+    /// Those instances still serve work pinned to their own rootfs, so the demand rules count them
+    /// as supply; this is the only purchase the pin adds. Instances that run the rootfs or will
+    /// once they boot need nothing here, so work is bought for at the bounded pace the demand
+    /// rules set.
     fn pinned_deficit(&self, view: &FleetView<'_>) -> u32 {
         let census = &self.census[view.index];
         let other: u32 = self.serving[census.serving.clone()]
@@ -1769,7 +1764,7 @@ mod tests {
             let mut snapshot = observed_snapshot(
                 vec![observed(0, None, lowered)?, observed(9, None, lowered)?],
                 vec![gang_spi::QueuedDemand {
-                    environment: None,
+                    environment: policies[0].action_environment.clone(),
                     source: None,
                     candidates: FleetSet::prefix(1)?,
                     resources,
@@ -1863,7 +1858,7 @@ mod tests {
         let mut snapshot = observed_snapshot(
             rows,
             vec![gang_spi::QueuedDemand {
-                environment: None,
+                environment: policies[0].action_environment.clone(),
                 source: None,
                 candidates: FleetSet::prefix(1)?,
                 resources: ActionResources {

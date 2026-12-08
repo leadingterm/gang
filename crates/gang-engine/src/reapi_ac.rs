@@ -13,7 +13,6 @@ use gang_reapi::build::bazel::remote::execution::v2::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
 };
 use gang_spi::{ActionStore, ContentStore, PortError};
-use gang_types::ActionPin;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
@@ -175,22 +174,13 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
         if self.guard_pins {
-            match crate::reapi_execution::action_pin(self.content.as_ref(), digest).await? {
-                ActionPin::Absent | ActionPin::Legacy => {}
-                ActionPin::Pinned(_) => {
-                    return Err(Status::permission_denied(
-                        "results of actions pinned to a worker rootfs are written by workers \
-                         only; build with --noremote_upload_local_results",
-                    ));
-                }
-                ActionPin::Malformed(requested) => {
-                    let refusal = gang_types::Refusal::InvalidEnvironment { requested };
-                    return Err(crate::reapi_execution::refusal_status(
-                        &refusal.to_string(),
-                        &refusal,
-                    ));
-                }
-            }
+            // Every action is pinned, so a client may never write a result: workers do. An
+            // action without a valid pin is refused as at admission.
+            crate::reapi_execution::action_pin(self.content.as_ref(), digest).await?;
+            return Err(Status::permission_denied(
+                "results of actions pinned to a worker rootfs are written by workers \
+                 only; build with --noremote_upload_local_results",
+            ));
         }
 
         let size = action_result.encoded_len() as u64;

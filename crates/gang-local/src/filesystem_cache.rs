@@ -20,7 +20,7 @@ use gang_spi::{
     ActionRead, ActionStore, BlobStream, ByteRange, CacheStorePort, ContentStore, EngineStore,
     MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess, StoreKind,
 };
-use gang_types::{AbsolutePathBuf, Bytes, Digest, EnvironmentName, MemorySettings, Percent};
+use gang_types::{AbsolutePathBuf, Bytes, Digest, MemorySettings, Percent};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
@@ -105,7 +105,7 @@ pub struct FilesystemCache {
     action_percent: Percent,
     budgets: OnceLock<(Bytes, Bytes)>,
     content_store: OnceLock<FilesystemContentStore>,
-    action_stores: Mutex<HashMap<String, FilesystemActionStore>>,
+    action_store: Mutex<Option<FilesystemActionStore>>,
 }
 
 impl MemorySettings for FilesystemCacheConfig {
@@ -127,7 +127,7 @@ impl Plugin for FilesystemCache {
             action_percent: config.action_store_percent,
             budgets: OnceLock::new(),
             content_store: OnceLock::new(),
-            action_stores: Mutex::new(HashMap::new()),
+            action_store: Mutex::new(None),
         })
     }
 }
@@ -171,32 +171,23 @@ impl FilesystemCache {
         Ok(self.content_store.get_or_init(|| store).clone())
     }
 
-    /// Returns the environment-scoped [`FilesystemActionStore`] under `path`, preparing its
-    /// directories, scanning any existing entries, and caching the store handle on first call.
+    /// Returns the [`FilesystemActionStore`] under `path`, preparing its directories, scanning any
+    /// existing entries, and caching the store handle on first call.
     ///
     /// # Errors
     ///
-    /// Returns [`PortError`] if the cache root is not private, the environment's action
-    /// directories cannot be created or scanned, or filesystem capacity cannot be queried.
-    pub fn open_action_store(
-        &self,
-        environment: &EnvironmentName,
-    ) -> Result<FilesystemActionStore, PortError> {
+    /// Returns [`PortError`] if the cache root is not private, the action directories cannot be
+    /// created or scanned, or filesystem capacity cannot be queried.
+    pub fn open_action_store(&self) -> Result<FilesystemActionStore, PortError> {
         let (_, budget) = self.prepare().map_err(PortError::from)?;
-        let mut stores = self.action_stores.lock();
-        if let Some(store) = stores.get(environment.as_str()) {
+        let mut slot = self.action_store.lock();
+        if let Some(store) = slot.as_ref() {
             return Ok(store.clone());
         }
-        let env_root = environment
-            .cache_namespace()
-            .map(|name| self.path.join("environments").join(name));
-        let env_root = env_root.as_deref().unwrap_or(&self.path);
-        let content_path = action_dir(env_root);
-        let temp_path = action_temp_dir(env_root);
-        ensure_private_dir(&content_path).map_err(LocalError::from)?;
-        ensure_private_dir(&temp_path).map_err(LocalError::from)?;
+        let content_path = action_dir(&self.path);
+        let temp_path = action_temp_dir(&self.path);
         let store = FilesystemActionStore::open(content_path, temp_path, budget.get())?;
-        stores.insert(environment.as_str().to_owned(), store.clone());
+        *slot = Some(store.clone());
         Ok(store)
     }
 }
@@ -934,11 +925,8 @@ impl CacheStorePort for FilesystemCache {
         self.open_content_store()
     }
 
-    fn action_store(
-        &self,
-        environment: &gang_types::EnvironmentName,
-    ) -> Result<Self::Actions, PortError> {
-        self.open_action_store(environment)
+    fn action_store(&self) -> Result<Self::Actions, PortError> {
+        self.open_action_store()
     }
 
     /// The filesystem stores are single-process, so only the controller opens them.
@@ -1049,30 +1037,11 @@ mod tests {
         let cache =
             FilesystemCache::build(config(&root), &plugin_context()).expect("valid cache config");
 
-        cache
-            .action_store(&gang_types::EnvironmentName::default())
-            .expect("action store");
+        let store = cache.action_store().expect("action store");
 
+        assert_eq!(store.root(), root.join("ac/content"));
         assert!(root.join("ac").join("content").is_dir());
         assert!(root.join("ac").join("tmp").is_dir());
-    }
-
-    #[test]
-    fn environment_versions_isolate_actions_but_keep_the_initial_layout() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("cache");
-        let cache = FilesystemCache::build(config(&root), &plugin_context())?;
-        let initial = cache.action_store(&gang_types::EnvironmentName::default())?;
-        assert_eq!(initial.root(), root.join("ac/content"));
-        let bumped = gang_types::EnvironmentName::try_from("debian-13/2".to_owned())?;
-        let store = cache.action_store(&bumped)?;
-        assert_eq!(
-            store.root(),
-            root.join("environments/debian-13/2/ac/content")
-        );
-        assert!(root.join("environments/debian-13/2/ac/content").is_dir());
-        assert_eq!(cache.content_store()?.root(), root.join("cas/content"));
-        Ok(())
     }
 
     #[test]
@@ -1198,7 +1167,7 @@ mod tests {
         let root = dir.path().join("cache");
         let cache = FilesystemCache::build(config(&root), &plugin_context())?;
 
-        let actions = cache.open_action_store(&EnvironmentName::default())?;
+        let actions = cache.open_action_store()?;
         gang_testkit::action_store_contract(&actions).await?;
 
         let capacity = space(&root)?.total;
@@ -1235,50 +1204,12 @@ mod tests {
             .ok_or("blob written via cas_a must be visible via cas_b")?;
         assert_eq!(read_back.collect().await?, blob);
 
-        let env = EnvironmentName::default();
-        let ac_a = cache.open_action_store(&env)?;
-        let ac_b = cache.open_action_store(&env)?;
+        let ac_a = cache.open_action_store()?;
+        let ac_b = cache.open_action_store()?;
         let action = Digest::from_bytes(b"cached-action-handle");
         let result = bytes::Bytes::from_static(b"cached-action-result");
         ac_a.put(action, result.clone()).await?;
         assert_eq!(ac_b.get(action).await?, Some(result));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn open_action_store_isolates_environments_and_matches_layout() -> gang_testkit::TestResult
-    {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("cache");
-        let cache = FilesystemCache::build(config(&root), &plugin_context())?;
-
-        let initial_env = EnvironmentName::default();
-        let bumped_env = EnvironmentName::try_from("debian-13/2".to_owned())?;
-        let initial_ac = cache.open_action_store(&initial_env)?;
-        let bumped_ac = cache.open_action_store(&bumped_env)?;
-
-        assert_eq!(initial_ac.root(), root.join("ac/content"));
-        assert_eq!(
-            bumped_ac.root(),
-            root.join("environments/debian-13/2/ac/content")
-        );
-
-        let action = Digest::from_bytes(b"shared-action-digest");
-        let result_v1 = bytes::Bytes::from_static(b"result-v1");
-        let result_v2 = bytes::Bytes::from_static(b"result-v2");
-
-        initial_ac.put(action, result_v1.clone()).await?;
-        assert_eq!(bumped_ac.get(action).await?, None);
-
-        bumped_ac.put(action, result_v2.clone()).await?;
-        assert_eq!(initial_ac.get(action).await?, Some(result_v1));
-        assert_eq!(bumped_ac.get(action).await?, Some(result_v2));
-
-        let expected_v1_file = action_entry_path(&root.join("ac/content"), action);
-        let expected_v2_file =
-            action_entry_path(&root.join("environments/debian-13/2/ac/content"), action);
-        assert!(expected_v1_file.is_file());
-        assert!(expected_v2_file.is_file());
         Ok(())
     }
 
@@ -1492,7 +1423,7 @@ mod tests {
             Err(PortError::Config(_))
         ));
         assert!(matches!(
-            cache.open_action_store(&EnvironmentName::default()),
+            cache.open_action_store(),
             Err(PortError::Config(_))
         ));
         assert!(!root.join("cas").exists());

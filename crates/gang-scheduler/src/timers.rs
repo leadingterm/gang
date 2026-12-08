@@ -584,7 +584,7 @@ mod tests {
                 },
                 max_inflight: None,
                 single_use: false,
-                environment: None,
+                environment: Some("host:test".parse().expect("identity")),
                 uuid_bytes: [seed; 16],
             },
         )
@@ -609,7 +609,7 @@ mod tests {
                 target: None,
                 mnemonic: None,
                 candidates: FleetSet::try_from_indices([0]).expect("candidates"),
-                environment: None,
+                environment: "host:test".parse().expect("identity"),
                 priority: 100,
                 has_explicit_cpu_floor: false,
                 reservation: ActionResources {

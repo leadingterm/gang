@@ -15,7 +15,6 @@
     "actions.disk.pressure_poll_interval",
     "actions.disk.sample_interval",
     "actions.disk.soft_samples",
-    "actions.environment",
     "actions.kill_grace",
     "actions.memory.enforcement",
     "actions.memory.headroom_percent",

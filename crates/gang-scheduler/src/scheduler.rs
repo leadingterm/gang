@@ -421,11 +421,7 @@ impl Scheduler {
         else {
             return FleetSet::EMPTY;
         };
-        profile.admitted(
-            self.capacity.current(),
-            op.environment.as_ref(),
-            &self.workers,
-        )
+        profile.admitted(self.capacity.current(), &op.environment, &self.workers)
     }
 
     /// The fleets `operation` is fitted to: those it is admitted to, or, while no fleet serves
@@ -1228,11 +1224,7 @@ impl Scheduler {
             self.hold_grace(identity, earliest);
         }
         for key in requeued {
-            let Some(identity) = self
-                .operations
-                .get(key)
-                .and_then(|op| op.environment.clone())
-            else {
+            let Some(identity) = self.operations.get(key).map(|op| op.environment.clone()) else {
                 continue;
             };
             if scanned.contains(&identity) {
@@ -3383,27 +3375,35 @@ mod tests {
     }
 
     #[test]
-    fn the_legacy_label_is_no_pin_and_a_malformed_pin_is_invalid() {
+    fn an_unpinned_request_and_the_retired_legacy_label_are_refused() {
         let (mut scheduler, _, _) = rollout_scheduler();
         let mut effects = Effects::new();
-        scheduler
-            .execute(
-                now(1),
-                pinned_req("operations/legacy", property::LEGACY_ACTION_ENVIRONMENT),
-                &mut effects,
-            )
-            .expect("the previous release's label keeps working");
-        let refused = scheduler
-            .execute(
-                now(2),
-                pinned_req("operations/bad", "nonsense"),
-                &mut effects,
-            )
-            .expect_err("malformed");
+        let mut unpinned_req = exec_req("operations/unpinned", b"unpinned", 100);
+        unpinned_req
+            .platform_properties
+            .remove(property::ACTION_ENVIRONMENT);
+        let unpinned = scheduler
+            .execute(now(1), unpinned_req, &mut effects)
+            .expect_err("unpinned requests are refused");
         assert!(matches!(
-            refused,
-            ExecuteError::Admission(AdmissionError::Refused(Refusal::InvalidEnvironment { .. }))
+            unpinned,
+            ExecuteError::Admission(AdmissionError::Refused(Refusal::Unpinned))
         ));
+        for malformed in ["identity-roots-v1", "nonsense"] {
+            let refused = scheduler
+                .execute(
+                    now(2),
+                    pinned_req(&format!("operations/{malformed}"), malformed),
+                    &mut effects,
+                )
+                .expect_err("malformed");
+            assert!(matches!(
+                refused,
+                ExecuteError::Admission(AdmissionError::Refused(
+                    Refusal::InvalidEnvironment { .. }
+                ))
+            ));
+        }
     }
 
     #[test]
@@ -3604,9 +3604,15 @@ mod tests {
             name: OperationName::try_new(name).expect("op"),
             action_digest: Digest::from_bytes(digest_seed),
             command_digest: format!("cmd-{name}"),
-            platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-                .into_iter()
-                .collect(),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (
+                    property::ACTION_ENVIRONMENT.to_owned(),
+                    "host:test".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("local:alice"),
@@ -5888,9 +5894,9 @@ mod tests {
     /// An `//app:bin` request that only an aarch64 fleet admits.
     fn arm_request(name: &str) -> AdmissionRequest {
         let mut request = exec_req(name, name.as_bytes(), 100);
-        request.platform_properties = [(property::ISA.to_owned(), "aarch64".to_owned())]
-            .into_iter()
-            .collect();
+        request
+            .platform_properties
+            .insert(property::ISA.to_owned(), "aarch64".to_owned());
         request
     }
 

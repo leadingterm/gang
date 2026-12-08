@@ -98,15 +98,12 @@ pub trait CacheStorePort: Send + Sync {
         Ok(CacheFlush::Complete)
     }
 
-    /// Opens the action-result store for the server-owned environment version.
+    /// Opens the action-result store.
     ///
     /// # Errors
     ///
     /// The cache's own error when the store cannot be opened.
-    fn action_store(
-        &self,
-        environment: &gang_types::EnvironmentName,
-    ) -> Result<Self::Actions, PortError>;
+    fn action_store(&self) -> Result<Self::Actions, PortError>;
 
     /// How workers reach the two stores: opened directly, or through the controller when only the controller can open them.
     fn worker_access(&self) -> StoreAccess;

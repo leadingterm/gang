@@ -292,8 +292,8 @@ pub struct NewOperation {
     pub mnemonic: Option<Mnemonic>,
     /// Candidate fleet indices in preference order.
     pub candidates: FleetSet,
-    /// The worker rootfs identity the request pins, if it carried one.
-    pub environment: Option<ActionEnvironment>,
+    /// The worker rootfs identity the request pins.
+    pub environment: ActionEnvironment,
     /// Initial `ExecutionPolicy.priority`.
     pub priority: i32,
     /// Whether the client supplied an explicit CPU floor.
@@ -330,8 +330,8 @@ pub struct Operation {
     /// Candidate fleets in preference order.
     pub candidates: FleetSet,
     /// The worker rootfs identity the request pins; only workers reporting exactly it may run
-    /// the action. `None` runs anywhere the candidate fleets allow.
-    pub environment: Option<ActionEnvironment>,
+    /// the action.
+    pub environment: ActionEnvironment,
     /// Current effective priority (never lowered by deduplication).
     pub priority: i32,
     /// Whether the client supplied an explicit CPU floor.
@@ -511,7 +511,7 @@ impl Operations {
         if let Some(pin) = self
             .slab
             .get(key.index, key.generation)
-            .and_then(|op| op.environment.clone())
+            .map(|op| op.environment.clone())
         {
             self.queued_pins.entry(pin).or_default().insert(key);
         }
@@ -522,9 +522,8 @@ impl Operations {
             return;
         };
         op.unserved_since = None;
-        if let Some(pin) = &op.environment
-            && let Some(keys) = self.queued_pins.get_mut(pin)
-        {
+        let pin = &op.environment;
+        if let Some(keys) = self.queued_pins.get_mut(pin) {
             keys.remove(&key);
             if keys.is_empty() {
                 self.queued_pins.remove(pin);
@@ -842,9 +841,7 @@ impl Operations {
         op.queued_at = now;
         op.reported_reason = None;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
-        if op.environment.is_some() {
-            self.requeued_pins.push(key);
-        }
+        self.requeued_pins.push(key);
         self.index_pin(key);
         true
     }
@@ -1101,7 +1098,7 @@ mod tests {
             target: None,
             mnemonic: None,
             candidates: FleetSet::try_from_indices([0]).expect("valid fleet"),
-            environment: None,
+            environment: "host:test".parse().expect("identity"),
             priority,
             has_explicit_cpu_floor: false,
             reservation: ActionResources::default(),

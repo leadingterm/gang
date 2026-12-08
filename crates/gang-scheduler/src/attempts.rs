@@ -1172,9 +1172,13 @@ impl Attempts {
             KillResource::Memory => usage_kib(report.usage.peak_memory),
             KillResource::Disk => usage_kib(report.usage.peak_disk),
         };
-        let pin = operations
-            .get(operation)
-            .and_then(|op| op.environment.as_ref());
+        let Some(pin) = operations.get(operation).map(|op| &op.environment) else {
+            return ExecutedOutcome::ReleasedComputeOnly {
+                attempt_key: key,
+                operation,
+                worker,
+            };
+        };
         let input = EscalationInput {
             action: &action_name,
             cause,
@@ -1959,7 +1963,7 @@ fn scratch_completion(
         current_reservation: attempt.reservation,
         cpu_before_memory_fit: profile.cpu_before_memory_fit,
         floors: profile.floors,
-        candidates: profile.admitted(capacity.current(), op.environment.as_ref(), workers),
+        candidates: profile.admitted(capacity.current(), &op.environment, workers),
         retry_counts: op.retry_counts,
     };
     apply_scratch_escalation(
@@ -2180,7 +2184,7 @@ mod tests {
                 },
                 max_inflight: None,
                 single_use: false,
-                environment: None,
+                environment: Some("host:test".parse().expect("identity")),
                 uuid_bytes: [seed; 16],
             },
         )
@@ -2206,7 +2210,7 @@ mod tests {
                 target: Some(TargetLabel::try_new("//pkg:target").expect("target")),
                 mnemonic: Some(Mnemonic::try_new("Rustc").expect("mnemonic")),
                 candidates: gang_types::FleetSet::try_from_indices([0]).expect("candidates"),
-                environment: None,
+                environment: "host:test".parse().expect("identity"),
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation,
@@ -3863,7 +3867,7 @@ mod tests {
                         target: None,
                         mnemonic: None,
                         candidates: gang_types::FleetSet::try_from_indices([0]).expect("c"),
-                        environment: None,
+                        environment: "host:test".parse().expect("identity"),
                         priority: 200,
                         has_explicit_cpu_floor: false,
                         reservation: res,

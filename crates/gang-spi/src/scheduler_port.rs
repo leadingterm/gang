@@ -587,9 +587,8 @@ pub struct QueuedDemand {
     /// Learned mean slot time, or `None` when no history is available.
     pub expected: Option<Duration>,
     /// The worker rootfs identity the request pins. Only workers reporting exactly it can run
-    /// the action, so supply counts only those workers; `None` runs on any worker of a candidate
-    /// fleet.
-    pub environment: Option<ActionEnvironment>,
+    /// the action, so supply counts only those workers.
+    pub environment: ActionEnvironment,
 }
 
 /// An action executing on a connected worker.

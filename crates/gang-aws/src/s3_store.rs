@@ -26,7 +26,7 @@ use gang_spi::{
     ActionRead, ActionStore, BlobStream, ByteRange, CacheFlush, ContentStore, EngineStore,
     PortError, Rejection,
 };
-use gang_types::{Digest, EnvironmentName};
+use gang_types::Digest;
 use lru::LruCache;
 use parking_lot::Mutex;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -618,13 +618,10 @@ pub(crate) fn cas_key_prefix(config: &S3CacheConfig) -> String {
     format!("{}{CONTENT_PREFIX}", config.key_prefix.as_str())
 }
 
-/// Computes the AC S3 key prefix (`<key_prefix>ac/[<name>/<version>/]`), matching `v0.3.9`.
+/// Computes the AC S3 key prefix (`<key_prefix>ac/`), matching `v0.3.9`.
 #[must_use]
-pub(crate) fn action_key_prefix(config: &S3CacheConfig, environment: &EnvironmentName) -> String {
-    match environment.cache_namespace() {
-        Some(namespace) => format!("{}{ACTION_PREFIX}{namespace}/", config.key_prefix.as_str()),
-        None => format!("{}{ACTION_PREFIX}", config.key_prefix.as_str()),
-    }
+pub(crate) fn action_key_prefix(config: &S3CacheConfig) -> String {
+    format!("{}{ACTION_PREFIX}", config.key_prefix.as_str())
 }
 
 /// Formats an object key under `prefix` using the v0.3.9-compatible `{hex}-{size}` digest layout.
@@ -2376,7 +2373,7 @@ fn raw_read_stream(body: ByteStream) -> BoxStream<'static, Result<Bytes, PortErr
     ))
 }
 
-/// S3-backed [`ActionStore`] implementation scoped to one [`EnvironmentName`].
+/// S3-backed [`ActionStore`] implementation.
 #[derive(Debug, Clone)]
 pub struct S3ActionStore {
     backend: Arc<S3Backend>,
@@ -2384,8 +2381,8 @@ pub struct S3ActionStore {
 }
 
 impl S3ActionStore {
-    pub(crate) fn new(backend: Arc<S3Backend>, environment: &EnvironmentName) -> Self {
-        let prefix = action_key_prefix(&backend.config, environment);
+    pub(crate) fn new(backend: Arc<S3Backend>) -> Self {
+        let prefix = action_key_prefix(&backend.config);
         Self { backend, prefix }
     }
 
@@ -4901,8 +4898,6 @@ mod tests {
 
     #[test]
     fn key_layout_matches_v039_nativelink_keys() -> TestResult {
-        let default_env = EnvironmentName::default();
-        let bumped_env = EnvironmentName::try_from("debian-13/2".to_owned())?;
         let digest = Digest::from_bytes(b"key-parity-payload");
         let nativelink_digest_key = {
             let mut s = String::with_capacity(64 + 1 + 20);
@@ -4927,16 +4922,11 @@ mod tests {
                 format!("{prefix}cas/{nativelink_digest_key}")
             );
 
-            for (env, expected_ac_prefix) in [
-                (&default_env, format!("{prefix}ac/")),
-                (&bumped_env, format!("{prefix}ac/debian-13/2/")),
-            ] {
-                let ac_store = cache.action_store(env)?;
-                assert_eq!(
-                    ac_store.key(digest),
-                    format!("{expected_ac_prefix}{nativelink_digest_key}")
-                );
-            }
+            let ac_store = cache.action_store()?;
+            assert_eq!(
+                ac_store.key(digest),
+                format!("{prefix}ac/{nativelink_digest_key}")
+            );
         }
         Ok(())
     }
@@ -5355,28 +5345,9 @@ mod tests {
         assert!(content.usage().is_none());
         content_store_contract(&content).await?;
 
-        let default_ac = cache.s3_action_store(&EnvironmentName::default());
-        assert!(default_ac.usage().is_none());
-        action_store_contract(&default_ac).await?;
-
-        let bumped_env = EnvironmentName::try_from("debian-13/2".to_owned())?;
-        let bumped_ac = cache.s3_action_store(&bumped_env);
-        let probe = Digest::from_bytes(b"env-isolation-probe");
-        default_ac
-            .put(probe, Bytes::from_static(b"default-val"))
-            .await?;
-        assert_eq!(bumped_ac.get(probe).await?, None);
-        bumped_ac
-            .put(probe, Bytes::from_static(b"bumped-val"))
-            .await?;
-        assert_eq!(
-            default_ac.get(probe).await?,
-            Some(Bytes::from_static(b"default-val"))
-        );
-        assert_eq!(
-            bumped_ac.get(probe).await?,
-            Some(Bytes::from_static(b"bumped-val"))
-        );
+        let ac = cache.s3_action_store();
+        assert!(ac.usage().is_none());
+        action_store_contract(&ac).await?;
         Ok(())
     }
 
@@ -7019,7 +6990,7 @@ mod tests {
         )
         .await?;
         let content = cache.s3_content_store();
-        let actions = cache.s3_action_store(&EnvironmentName::default());
+        let actions = cache.s3_action_store();
 
         let blob = Bytes::from_static(b"expiring-cas-blob");
         let blob_digest = Digest::from_bytes(&blob);
@@ -7249,7 +7220,7 @@ mod tests {
         }))?;
         let cache = S3Cache::with_s3_client(config.clone(), Arc::clone(&clock), client.clone());
         let content = cache.controller_content_store()?;
-        let actions = cache.s3_action_store(&EnvironmentName::default());
+        let actions = cache.s3_action_store();
 
         let small = Bytes::from_static(b"too-short-lifecycle");
         let small_digest = Digest::from_bytes(&small);

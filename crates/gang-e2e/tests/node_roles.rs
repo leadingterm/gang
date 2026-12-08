@@ -280,11 +280,29 @@ async fn assert_cache_proxy_cas_and_ac(
         .into_inner();
     assert_eq!(read.responses[0].data, payload);
     assert_cache_proxy_bytestream(channel.clone(), &digest, &payload, token).await?;
-    // A client may write a result only for an action it has uploaded, which proves it unpinned.
+    assert_cache_proxy_ac(channel, &mut cas, token).await?;
+    Ok(missing)
+}
+
+async fn assert_cache_proxy_ac(
+    channel: tonic::transport::Channel,
+    cas: &mut ContentAddressableStorageClient<tonic::transport::Channel>,
+    token: &str,
+) -> TestResult {
+    // Every action is pinned, so the public cache proxy refuses client ActionCache writes and
+    // serves authenticated reads.
     let command = Command::default().encode_to_vec();
     let command_digest = gang_reapi::to_proto(&Digest::from_bytes(&command))?;
     let action = Action {
         command_digest: Some(command_digest.clone()),
+        platform: Some(gang_reapi::build::bazel::remote::execution::v2::Platform {
+            properties: vec![
+                gang_reapi::build::bazel::remote::execution::v2::platform::Property {
+                    name: gang_types::property::ACTION_ENVIRONMENT.to_owned(),
+                    value: "host:test".to_owned(),
+                },
+            ],
+        }),
         ..Default::default()
     }
     .encode_to_vec();
@@ -305,32 +323,35 @@ async fn assert_cache_proxy_cas_and_ac(
     )?)
     .await?;
     let mut ac = ActionCacheClient::new(channel);
-    ac.update_action_result(authorized(
-        UpdateActionResultRequest {
-            action_digest: Some(action_digest.clone()),
-            action_result: Some(ActionResult {
-                exit_code: 19,
+    let denied = ac
+        .update_action_result(authorized(
+            UpdateActionResultRequest {
+                action_digest: Some(action_digest.clone()),
+                action_result: Some(ActionResult {
+                    exit_code: 19,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        },
-        token,
-    )?)
-    .await?;
-    assert_eq!(
-        ac.get_action_result(authorized(
+            },
+            token,
+        )?)
+        .await
+        .err()
+        .ok_or("clients cannot write results for pinned actions")?;
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let miss = ac
+        .get_action_result(authorized(
             GetActionResultRequest {
                 action_digest: Some(action_digest),
                 ..Default::default()
             },
-            token
+            token,
         )?)
-        .await?
-        .into_inner()
-        .exit_code,
-        19
-    );
-    Ok(missing)
+        .await
+        .err()
+        .ok_or("unwritten action result is absent")?;
+    assert_eq!(miss.code(), tonic::Code::NotFound);
+    Ok(())
 }
 
 async fn assert_cache_proxy_bytestream(

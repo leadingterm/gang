@@ -1219,11 +1219,7 @@ impl<D: Deployment> Server<D> {
                 .controller_content_store()
                 .map_err(ServerError::Cache)?,
         );
-        let actions = Arc::new(
-            self.cache
-                .action_store(&self.actions.environment)
-                .map_err(ServerError::Cache)?,
-        );
+        let actions = Arc::new(self.cache.action_store().map_err(ServerError::Cache)?);
         let uploads = Arc::new(
             self.cache
                 .upload_session_store()
@@ -1780,10 +1776,7 @@ mod tests {
             Ok(gang_testkit::MemoryContentStore::new())
         }
 
-        fn action_store(
-            &self,
-            _: &gang_types::EnvironmentName,
-        ) -> Result<Self::Actions, gang_spi::PortError> {
+        fn action_store(&self) -> Result<Self::Actions, gang_spi::PortError> {
             Ok(gang_testkit::MemoryActionStore::new())
         }
 

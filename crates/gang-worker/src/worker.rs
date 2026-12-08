@@ -14,7 +14,7 @@ use gang_spi::{
     PortError, ProvisionerPort, SchedulerPort, SchedulerWorker, ScratchVolumePort, StoreAccess,
     WorkerEvacuation, WorkerSpec, WorkerStores, WorkerTls, WorkloadCredentialPort,
 };
-use gang_types::{ActionEnvironment, EnvironmentName};
+use gang_types::ActionEnvironment;
 
 /// Local sandbox identity and read-only tree capability produced by `build_sandbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,7 +341,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     let mut properties = fleet.properties.clone();
     properties.set_action_environment(&sandbox_info.environment);
     properties.set_memory_capacity(capacity);
-    let stores = worker_stores(cache, &actions.environment)?;
+    let stores = worker_stores(cache)?;
     let spec = WorkerSpec {
         actions,
         input_trees: file.execution.input_trees,
@@ -370,12 +370,11 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
 /// The stores the worker reaches: opened itself, or through the controller.
 fn worker_stores<C: CacheStorePort>(
     cache: &C,
-    environment: &EnvironmentName,
 ) -> Result<WorkerStores<C::Content, C::Actions>, WorkerError> {
     Ok(match cache.worker_access() {
         StoreAccess::Direct => WorkerStores::Direct {
             content: Arc::new(cache.content_store()?),
-            actions: Arc::new(cache.action_store(environment)?),
+            actions: Arc::new(cache.action_store()?),
         },
         StoreAccess::ViaController => WorkerStores::ViaController,
     })
@@ -748,10 +747,7 @@ mod tests {
             Ok(self.content.clone())
         }
 
-        fn action_store(
-            &self,
-            _environment: &gang_types::EnvironmentName,
-        ) -> Result<Self::Actions, PortError> {
+        fn action_store(&self) -> Result<Self::Actions, PortError> {
             self.action_calls.fetch_add(1, Ordering::SeqCst);
             Ok(MemoryActionStore::new())
         }

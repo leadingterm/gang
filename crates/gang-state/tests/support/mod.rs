@@ -122,8 +122,11 @@ pub fn worker_state(
 
 /// A queued action since `since` milliseconds, with no resource request and priority zero.
 pub fn queued(since: u64, candidates: FleetSet) -> QueuedDemand {
+    let Ok(environment) = "host:test".parse() else {
+        unreachable!("literal host:test is a valid action environment");
+    };
     QueuedDemand {
-        environment: None,
+        environment,
         source: None,
         candidates,
         resources: ActionResources::default(),

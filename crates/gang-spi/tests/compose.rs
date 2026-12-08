@@ -520,15 +520,10 @@ fn cache_port_reaches_the_selected_plugin_and_delegates_stores() -> Result<(), B
         .ok_or("cloud store should hold cloud_digest")?;
     assert_eq!(ready(read_cloud.collect())?, cloud_payload);
 
-    let env = gang_types::EnvironmentName::try_from("debian-13/2".to_owned())?;
-    let disk_actions: CacheActions = disk_cache.action_store(&env)?;
-    let cloud_actions: CacheActions = cloud_cache.action_store(&env)?;
-    assert!(
-        matches!(&disk_actions, CacheActions::Disk(store) if store.number() == 10 && store.environment() == "debian-13/2")
-    );
-    assert!(
-        matches!(&cloud_actions, CacheActions::Cloud(store) if store.number() == 20 && store.environment() == "debian-13/2")
-    );
+    let disk_actions: CacheActions = disk_cache.action_store()?;
+    let cloud_actions: CacheActions = cloud_cache.action_store()?;
+    assert!(matches!(&disk_actions, CacheActions::Disk(store) if store.number() == 10));
+    assert!(matches!(&cloud_actions, CacheActions::Cloud(store) if store.number() == 20));
     assert_eq!(
         disk_actions.usage().map(|u| (u.store, u.used)),
         Some((StoreKind::Action, 10))
@@ -696,7 +691,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
     let controller_stores = ControllerStores {
         uploads: Arc::new(cache.upload_session_store()?),
         content: Arc::new(cache.content_store()?),
-        actions: Arc::new(cache.action_store(&gang_types::EnvironmentName::default())?),
+        actions: Arc::new(cache.action_store()?),
     };
 
     let name = FleetName::try_new("workers")?;

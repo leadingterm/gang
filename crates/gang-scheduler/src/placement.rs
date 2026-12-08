@@ -229,16 +229,12 @@ fn select_fleet_worker(
     best.map(|(key, _, _)| key).ok_or(blocked)
 }
 
-/// Whether `worker` may run `op`: its fleet is a candidate and, when the request pins a rootfs
-/// identity, the worker reports exactly that identity. A worker of a candidate fleet that a
-/// release left on an older rootfs keeps serving unpinned work but never receives a pinned
-/// action, so no result is keyed under a rootfs that did not produce it.
+/// Whether `worker` may run `op`: its fleet is a candidate and the worker reports exactly the
+/// rootfs identity the action pins. A worker of a candidate fleet that a release left on an older
+/// rootfs never receives an action pinned to the new one, so no result is keyed under a rootfs
+/// that did not produce it.
 fn serves_operation(worker: &Worker, op: &Operation) -> bool {
-    op.candidates.contains(worker.fleet)
-        && op
-            .environment
-            .as_ref()
-            .is_none_or(|pin| worker.environment() == Some(pin))
+    op.candidates.contains(worker.fleet) && worker.environment() == Some(&op.environment)
 }
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
@@ -1528,7 +1524,7 @@ mod tests {
                 },
                 max_inflight: None,
                 single_use: false,
-                environment: None,
+                environment: Some("host:test".parse().expect("identity")),
                 uuid_bytes: [seed; 16],
             },
         )
@@ -1591,7 +1587,7 @@ mod tests {
             mnemonic: None,
             candidates: FleetSet::try_from_indices(candidates.iter().copied()).expect("candidates"),
             priority,
-            environment: None,
+            environment: "host:test".parse().expect("identity"),
             has_explicit_cpu_floor: false,
             reservation: ActionResources {
                 cpu_millicores,
@@ -3525,7 +3521,7 @@ mod tests {
     fn a_hold_yield_never_hands_the_worker_to_a_pin_it_does_not_serve() {
         let mut fleet = HeldSingleton::new(0);
         let mut new = new_operation("operations/pinned-background", &[0], 0, 1_000, 1);
-        new.environment = Some("host:new".parse().expect("identity"));
+        new.environment = "host:new".parse().expect("identity");
         let pinned = admit_new(&mut fleet.operations, &mut fleet.queue, new);
         fleet.spend_holder_credit();
         assert!(
@@ -5414,10 +5410,10 @@ mod tests {
         ops: &mut Operations,
         queue: &mut OperationQueue,
         name: &str,
-        environment: Option<&str>,
+        environment: &str,
     ) -> OperationKey {
         let mut new = new_operation(name, &[0], 100, 1_000, 1);
-        new.environment = environment.map(|identity| identity.parse().expect("identity"));
+        new.environment = environment.parse().expect("identity");
         admit_new(ops, queue, new)
     }
 
@@ -5440,7 +5436,7 @@ mod tests {
         let old = worker_on(&mut workers, 1, "host:old");
         let new = worker_on(&mut workers, 2, "host:new");
 
-        let pinned = pinned_op(&mut ops, &mut queue, "operations/pinned", Some("host:new"));
+        let pinned = pinned_op(&mut ops, &mut queue, "operations/pinned", "host:new");
         let record = ops.get(pinned).expect("operation");
         assert!(!is_eligible(workers.get(old).expect("old"), record));
         assert!(is_eligible(workers.get(new).expect("new"), record));
@@ -5449,14 +5445,6 @@ mod tests {
             placed.worker, new,
             "the older rootfs never takes pinned work"
         );
-
-        let unpinned = pinned_op(&mut ops, &mut queue, "operations/unpinned", None);
-        let record = ops.get(unpinned).expect("operation");
-        assert!(
-            is_eligible(workers.get(old).expect("old"), record),
-            "an older worker keeps serving unpinned work through the rollout"
-        );
-        assert!(is_eligible(workers.get(new).expect("new"), record));
     }
 
     #[test]
@@ -5467,7 +5455,7 @@ mod tests {
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
         worker_on(&mut workers, 1, "host:old");
 
-        let pinned = pinned_op(&mut ops, &mut queue, "operations/pinned", Some("host:new"));
+        let pinned = pinned_op(&mut ops, &mut queue, "operations/pinned", "host:new");
         assert!(place_operation(pinned, &mut ops, &mut queue, &mut workers).is_none());
         assert_eq!(
             ops.get(pinned).expect("operation").stage,
@@ -5501,7 +5489,7 @@ mod tests {
             ceilings: ActionResources::default(),
             max_inflight: Some(NonZeroU32::MIN),
             single_use: false,
-            environment: None,
+            environment: Some("host:test".parse().expect("identity")),
             uuid_bytes: [2; 16],
         };
         let good = workers

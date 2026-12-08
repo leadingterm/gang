@@ -5,7 +5,7 @@ use std::fmt::{self, Display, Formatter};
 
 use crate::Fix;
 
-/// Operator guidance for a rootfs pin that no fleet serves or that is malformed.
+/// Operator guidance for a rootfs pin that is missing, that no fleet serves or that is malformed.
 const ENVIRONMENT_FIX: &str =
     "run `gang setup` to pin the current rootfs, or update the pin your workspace carries";
 
@@ -60,6 +60,8 @@ pub enum Refusal {
         /// Distinct fleet values, sorted in ascending order.
         offered: Vec<String>,
     },
+    /// A request does not pin a worker rootfs: its workspace was not set up for this server.
+    Unpinned,
     /// A request pins a worker rootfs that no eligible fleet runs: the client's pin is stale or
     /// not Gang's.
     Environment {
@@ -75,6 +77,25 @@ pub enum Refusal {
     },
     /// Every key holds on some fleet, but no single fleet holds them all.
     Combination,
+}
+
+impl Refusal {
+    /// The bounded, typed reason a refusal is counted under.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Unknown { .. } => "unknown_property",
+            Self::InvalidCapability { .. } => "invalid_capability",
+            Self::Incompatible { .. } => "incompatible",
+            Self::Minimum { .. } => "minimum",
+            Self::InvalidMinimum { .. } => "invalid_minimum",
+            Self::Exact { .. } => "exact",
+            Self::Unpinned => "unpinned",
+            Self::Environment { .. } => "unknown_identity",
+            Self::InvalidEnvironment { .. } => "invalid_identity",
+            Self::Combination => "combination",
+        }
+    }
 }
 
 impl Display for Refusal {
@@ -128,6 +149,11 @@ impl Display for Refusal {
                 }
                 f.write_str(")")
             }
+            Self::Unpinned => write!(
+                f,
+                "{} is required: every action pins the worker rootfs it runs on",
+                crate::property::ACTION_ENVIRONMENT,
+            ),
             Self::Environment { requested, offered } => write!(
                 f,
                 "{} {requested} matches no fleet that serves it (serving {})",
@@ -147,7 +173,7 @@ impl Display for Refusal {
 impl Fix for Refusal {
     fn fix(&self) -> Option<Cow<'static, str>> {
         match self {
-            Self::Environment { .. } | Self::InvalidEnvironment { .. } => {
+            Self::Unpinned | Self::Environment { .. } | Self::InvalidEnvironment { .. } => {
                 Some(Cow::Borrowed(ENVIRONMENT_FIX))
             }
             Self::Unknown { .. }
@@ -175,6 +201,16 @@ mod tests {
             refusal.to_string(),
             "gang_action_environment host:old matches no fleet that serves it (serving host:a, host:b)"
         );
+    }
+
+    #[test]
+    fn unpinned_names_the_property_and_the_fix() {
+        assert_eq!(
+            Refusal::Unpinned.to_string(),
+            "gang_action_environment is required: every action pins the worker rootfs it runs on"
+        );
+        assert_eq!(Refusal::Unpinned.fix().as_deref(), Some(ENVIRONMENT_FIX));
+        assert_eq!(Refusal::Unpinned.reason(), "unpinned");
     }
 
     #[test]

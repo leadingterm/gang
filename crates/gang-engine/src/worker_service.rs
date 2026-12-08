@@ -1587,6 +1587,12 @@ mod tests {
         let action = reapi::Action {
             command_digest: Some(gang_reapi::to_proto(&command_digest)?),
             input_root_digest: Some(gang_reapi::to_proto(&root)?),
+            platform: Some(reapi::Platform {
+                properties: vec![reapi::platform::Property {
+                    name: gang_types::property::ACTION_ENVIRONMENT.to_owned(),
+                    value: "host:test".to_owned(),
+                }],
+            }),
             ..Default::default()
         };
         let action_digest = content.inner.insert(RawBytes::from(action.encode_to_vec()));
@@ -2074,9 +2080,15 @@ mod tests {
             name: crate::actor::test_operation_name(name),
             action_digest: Digest::from_bytes(seed),
             command_digest: format!("cmd-{name}"),
-            platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-                .into_iter()
-                .collect(),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (
+                    property::ACTION_ENVIRONMENT.to_owned(),
+                    "host:test".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("github-actions:alice"),

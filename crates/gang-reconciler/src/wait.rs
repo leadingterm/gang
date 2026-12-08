@@ -441,10 +441,7 @@ impl Dispatch {
                 }
                 if !worker.enabled
                     || !candidates.contains(worker.fleet)
-                    || action
-                        .environment
-                        .as_ref()
-                        .is_some_and(|pin| worker.offered(snapshot, fleets) != Some(pin))
+                    || worker.offered(snapshot, fleets) != Some(&action.environment)
                 {
                     continue;
                 }
@@ -649,27 +646,35 @@ impl WorkPlanner {
             for (position, instance) in fleet.supply.instances.iter().enumerate() {
                 let mut connected = false;
                 let mut active = false;
-                let mut offered = Offered::Nothing;
+                let mut active_offered = Offered::Nothing;
+                let mut draining_offered = Offered::Nothing;
                 for worker_index in hosted.workers_on(&fleet.policy.name, &instance.id) {
                     let worker = &snapshot.workers[worker_index];
                     connected = true;
-                    active |= !worker.draining;
-                    if worker.draining {
-                        continue;
-                    }
-                    offered = offered.max(match &worker.environment {
+                    let worker_offered = match &worker.environment {
                         Some(identity) if *identity == fleet.policy.action_environment => {
                             Offered::Fleet
                         }
                         Some(_) => Offered::Worker(worker_index),
                         None => Offered::Nothing,
-                    });
+                    };
+                    if worker.draining {
+                        draining_offered = draining_offered.max(worker_offered);
+                    } else {
+                        active = true;
+                        active_offered = active_offered.max(worker_offered);
+                    }
                 }
-                if !connected {
-                    offered = Offered::Fleet;
-                }
-                // An instance on another rootfs still runs unpinned work, so it stays capacity;
-                // the reconciler adds supply for pinned work separately (`pinned_deficit`).
+                let offered = if !connected {
+                    Offered::Fleet
+                } else if active {
+                    active_offered
+                } else {
+                    draining_offered
+                };
+                // An instance on another rootfs still runs work pinned to that rootfs, so it stays
+                // capacity; the reconciler adds supply for work pinned to the fleet's rootfs
+                // separately (`pinned_deficit`).
                 let usable = self.usable[position];
                 let serving = usable && active;
                 let cap = if usable && (!connected || active) {
@@ -983,7 +988,7 @@ mod tests {
 
     fn queued(candidates: &[usize], expected: Option<Duration>) -> QueuedDemand {
         QueuedDemand {
-            environment: None,
+            environment: "host:test".parse().expect("valid test action environment"),
             source: None,
             candidates: FleetSet::try_from_indices(candidates.iter().copied())
                 .expect("valid fleets"),

@@ -1,130 +1,9 @@
 //! Validated identity of the environment in which an action executes.
 
-use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-use crate::{ActionEnvironmentError, EnvironmentNameError};
-
-const INITIAL_ENVIRONMENT: &str = "default/1";
-
-/// A server-owned, deliberately versioned action environment name.
-///
-/// Names have exactly two components, `<name>/<version>`, for example `debian-13/1`.
-/// Each component is 1–64 ASCII letters, digits, `.`, `_` or `-`, but not `.` or `..`.
-/// Security-only image rebuilds preserve the name. The initial `default/1` name
-/// deliberately retains the existing unprefixed action cache.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct EnvironmentName(String);
-
-impl EnvironmentName {
-    /// The action-cache subdirectory, absent for the initial warm-cache environment.
-    #[must_use]
-    pub fn cache_namespace(&self) -> Option<&str> {
-        (self.0 != INITIAL_ENVIRONMENT).then_some(self.0.as_str())
-    }
-
-    /// The configured environment version.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Default for EnvironmentName {
-    fn default() -> Self {
-        Self(INITIAL_ENVIRONMENT.to_owned())
-    }
-}
-
-impl TryFrom<String> for EnvironmentName {
-    type Error = EnvironmentNameError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let Some((name, version)) = value.split_once('/') else {
-            return Err(EnvironmentNameError);
-        };
-        if ![name, version].into_iter().all(|part| {
-            (1..=64).contains(&part.len())
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        }) {
-            return Err(EnvironmentNameError);
-        }
-        Ok(Self(value))
-    }
-}
-
-impl From<EnvironmentName> for String {
-    fn from(value: EnvironmentName) -> Self {
-        value.0
-    }
-}
-
-#[cfg(test)]
-mod environment_name_tests {
-    use super::EnvironmentName;
-
-    #[test]
-    fn initial_environment_is_warm_and_reviewed_bumps_are_isolated() {
-        let initial = EnvironmentName::default();
-        assert_eq!(initial.as_str(), "default/1");
-        assert_eq!(initial.cache_namespace(), None);
-        let bumped = EnvironmentName::try_from("debian-13/2".to_owned()).expect("versioned name");
-        assert_eq!(bumped.cache_namespace(), Some("debian-13/2"));
-        assert_eq!(
-            serde_json::to_string(&bumped).expect("serialize"),
-            "\"debian-13/2\""
-        );
-        assert_eq!(
-            serde_json::from_str::<EnvironmentName>("\"debian-13/2\"").expect("deserialize"),
-            bumped
-        );
-    }
-
-    #[test]
-    fn environment_names_cannot_escape_the_cache_namespace() {
-        for value in [
-            "",
-            "unversioned",
-            "/1",
-            "../1",
-            "./1",
-            "debian/.",
-            "debian/..",
-            "debian/1/ac/content",
-            "debian/1/2",
-            "debian/../1",
-            "debian//1",
-            "debian/1/",
-            "debian/",
-            "debian\\1",
-        ] {
-            assert!(
-                EnvironmentName::try_from(value.to_owned()).is_err(),
-                "{value}"
-            );
-        }
-    }
-
-    #[test]
-    fn environment_components_have_bounded_ascii_lengths() {
-        for value in [
-            format!("{}/1", "a".repeat(65)),
-            format!("debian/{}", "1".repeat(65)),
-            "débian/1".to_owned(),
-            "debian/一".to_owned(),
-        ] {
-            assert!(EnvironmentName::try_from(value.clone()).is_err(), "{value}");
-        }
-        let longest = format!("{}/{}", "A._-".repeat(16), "Z09_".repeat(16));
-        assert!(EnvironmentName::try_from(longest).is_ok());
-    }
-}
+use crate::{ActionEnvironmentError, Refusal};
 
 /// A rootfs digest or an explicit host environment assertion.
 ///
@@ -145,6 +24,21 @@ impl ActionEnvironment {
     pub fn is_rootfs(&self) -> bool {
         !self.0.starts_with("host:")
     }
+
+    /// The rootfs an action is pinned to, from the value of its
+    /// [`property::ACTION_ENVIRONMENT`](crate::property::ACTION_ENVIRONMENT) property: decided
+    /// once for admission and the action-cache write guard.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unpinned`] when the action does not set the property, and
+    /// [`Refusal::InvalidEnvironment`] when the value is not an identity.
+    pub fn pinned(value: Option<&str>) -> Result<Self, Refusal> {
+        let text = value.ok_or(Refusal::Unpinned)?;
+        text.parse().map_err(|_| Refusal::InvalidEnvironment {
+            requested: text.to_owned(),
+        })
+    }
 }
 
 impl AsRef<str> for ActionEnvironment {
@@ -156,43 +50,6 @@ impl AsRef<str> for ActionEnvironment {
 impl fmt::Display for ActionEnvironment {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
-    }
-}
-
-/// What an action's [`property::ACTION_ENVIRONMENT`](crate::property::ACTION_ENVIRONMENT) value
-/// means, decided once for admission, dispatch and the action-cache write guard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActionPin {
-    /// The action does not set the property.
-    Absent,
-    /// The previous release's cache label: no pin, exactly as if the property were absent.
-    Legacy,
-    /// The action is pinned to this rootfs.
-    Pinned(ActionEnvironment),
-    /// The value is neither the legacy label nor a valid identity.
-    Malformed(String),
-}
-
-impl ActionPin {
-    /// Classifies the value of the property, if the action set it.
-    #[must_use]
-    pub fn classify(value: Option<&str>) -> Self {
-        match value {
-            None => Self::Absent,
-            Some(crate::property::LEGACY_ACTION_ENVIRONMENT) => Self::Legacy,
-            Some(text) => text
-                .parse()
-                .map_or_else(|_| Self::Malformed(text.to_owned()), Self::Pinned),
-        }
-    }
-
-    /// The rootfs the action is pinned to, if it is.
-    #[must_use]
-    pub fn environment(&self) -> Option<&ActionEnvironment> {
-        match self {
-            Self::Pinned(environment) => Some(environment),
-            Self::Absent | Self::Legacy | Self::Malformed(_) => None,
-        }
     }
 }
 
@@ -266,37 +123,35 @@ impl<'de> serde::Deserialize<'de> for ActionEnvironment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::property;
 
     #[test]
-    fn a_pin_is_classified_once_as_absent_legacy_pinned_or_malformed() {
+    fn a_pin_is_decided_once_as_unpinned_pinned_or_invalid() {
         let digest = "9".repeat(64);
-        assert_eq!(ActionPin::classify(None), ActionPin::Absent);
+        assert_eq!(ActionEnvironment::pinned(None), Err(Refusal::Unpinned));
         assert_eq!(
-            ActionPin::classify(Some(property::LEGACY_ACTION_ENVIRONMENT)),
-            ActionPin::Legacy
+            ActionEnvironment::pinned(Some("host:test")).map(|pin| pin.to_string()),
+            Ok("host:test".to_owned())
         );
         assert_eq!(
-            ActionPin::classify(Some("host:test"))
-                .environment()
-                .map(ToString::to_string),
-            Some("host:test".to_owned())
+            ActionEnvironment::pinned(Some(&digest)).map(|pin| pin.to_string()),
+            Ok(digest)
         );
-        assert_eq!(
-            ActionPin::classify(Some(&digest))
-                .environment()
-                .map(ToString::to_string),
-            Some(digest)
-        );
-        for malformed in ["", "HOST:x", "host:", "abc", "identity-roots-v2"] {
+        for malformed in [
+            "",
+            "HOST:x",
+            "host:",
+            "abc",
+            "identity-roots-v1",
+            "identity-roots-v2",
+        ] {
             assert_eq!(
-                ActionPin::classify(Some(malformed)),
-                ActionPin::Malformed(malformed.to_owned()),
+                ActionEnvironment::pinned(Some(malformed)),
+                Err(Refusal::InvalidEnvironment {
+                    requested: malformed.to_owned()
+                }),
                 "{malformed:?}"
             );
         }
-        assert!(ActionPin::Absent.environment().is_none());
-        assert!(ActionPin::Legacy.environment().is_none());
     }
 
     #[test]
