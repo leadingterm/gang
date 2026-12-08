@@ -565,6 +565,7 @@ fn run_memory_step_simulation(half_life_hours: u64) -> Bytes {
                     cpu_time: Some(Duration::from_secs(1)),
                     wall_time: Duration::from_secs(1),
                     oom_kills: 0,
+                    cpu_pressure: None,
                 },
                 termination: Termination::Exited,
                 side_channel_memory_failure: false,
