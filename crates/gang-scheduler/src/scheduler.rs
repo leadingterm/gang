@@ -712,6 +712,15 @@ impl Scheduler {
         &self.queue
     }
 
+    /// Partitions the unreserved (idle) CPU, memory, and empty-worker counts of `fleet` into
+    /// genuinely free, held-for-drain, and draining workers.
+    #[must_use]
+    pub fn fleet_idle_capacity(&self, fleet: usize) -> crate::FleetIdleCapacity {
+        self.workers.fleet_idle_capacity(fleet, |worker| {
+            self.queue.holder_of(fleet, worker).is_some()
+        })
+    }
+
     /// Makes the oldest queued ticks that are not known exact again. It walks the queue.
     pub fn repair_pending_oldest(&mut self) {
         self.queue.repair_pending_oldest(&self.operations);

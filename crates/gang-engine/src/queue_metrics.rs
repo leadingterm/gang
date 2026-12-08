@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gang_scheduler::{FleetCpu, PriorityTier, Scheduler};
+use gang_scheduler::{FleetCpu, IdleKind, PriorityTier, Scheduler};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Gauge, Histogram, Meter};
 
@@ -28,6 +28,8 @@ struct FleetLabels {
     fleet: [KeyValue; 1],
     /// Indexed by [`PriorityTier::dispatch_index`].
     tiers: [[KeyValue; 2]; PriorityTier::DISPATCH_ORDER.len()],
+    /// Indexed by position in [`IdleKind::ALL`].
+    idle: [[KeyValue; 2]; IdleKind::ALL.len()],
 }
 
 impl FleetLabels {
@@ -37,6 +39,7 @@ impl FleetLabels {
         Self {
             tiers: PriorityTier::DISPATCH_ORDER
                 .map(|tier| [fleet.clone(), KeyValue::new("tier", tier.as_str())]),
+            idle: IdleKind::ALL.map(|kind| [fleet.clone(), KeyValue::new("kind", kind.as_str())]),
             fleet: [fleet],
         }
     }
@@ -49,6 +52,9 @@ pub(crate) struct QueueMetrics {
     cpu_reserved: Gauge<u64>,
     cpu_observed: Gauge<u64>,
     cpu_capacity: Gauge<u64>,
+    cpu_idle: Gauge<u64>,
+    memory_idle: Gauge<u64>,
+    workers_idle: Gauge<u64>,
 }
 
 impl QueueMetrics {
@@ -80,6 +86,25 @@ impl QueueMetrics {
                 .u64_gauge("gang.scheduler.cpu.capacity")
                 .with_description("Physical CPU millicores of the fleet's connected workers")
                 .build(),
+            cpu_idle: meter
+                .u64_gauge("gang.scheduler.cpu.idle")
+                .with_description(
+                    "Unreserved CPU millicores across connected workers, split into free, held, and draining",
+                )
+                .build(),
+            memory_idle: meter
+                .u64_gauge("gang.scheduler.memory.idle")
+                .with_unit("By")
+                .with_description(
+                    "Unreserved memory bytes across connected workers, split into free, held, and draining",
+                )
+                .build(),
+            workers_idle: meter
+                .u64_gauge("gang.scheduler.workers.idle")
+                .with_description(
+                    "Connected workers with zero inflight attempts, split into free, held, and draining",
+                )
+                .build(),
         }
     }
 
@@ -110,6 +135,14 @@ impl QueueMetrics {
             self.cpu_reserved.record(reserved, &labels.fleet);
             self.cpu_observed.record(observed, &labels.fleet);
             self.cpu_capacity.record(capacity, &labels.fleet);
+            let idle = scheduler.fleet_idle_capacity(index);
+            for (kind_index, kind) in IdleKind::ALL.into_iter().enumerate() {
+                let slice = idle.slice(kind);
+                let attrs = &labels.idle[kind_index];
+                self.cpu_idle.record(slice.cpu_millicores, attrs);
+                self.memory_idle.record(slice.memory_bytes, attrs);
+                self.workers_idle.record(slice.idle_workers, attrs);
+            }
         }
     }
 }
@@ -299,6 +332,9 @@ mod emf {
         let labels = &metrics.labels[0];
         metrics.depth.record(0, &labels.tiers[0]);
         metrics.cpu_capacity.record(16_000, &labels.fleet);
+        metrics.cpu_idle.record(6_000, &labels.idle[1]);
+        metrics.memory_idle.record(4_294_967_296, &labels.idle[1]);
+        metrics.workers_idle.record(1, &labels.idle[1]);
         for seconds in [0.25, 15.0, 20.0] {
             metrics.record_wait(0, PriorityTier::Gate, Duration::from_secs_f64(seconds));
         }
@@ -333,6 +369,30 @@ mod emf {
         let capacity = find("gang.scheduler.cpu.capacity");
         assert_eq!(metric(capacity)["Dimensions"], json!([["fleet"]]));
         assert_eq!(capacity["gang.scheduler.cpu.capacity"], 16_000);
+
+        let cpu_idle = find("gang.scheduler.cpu.idle");
+        assert_eq!(metric(cpu_idle)["Dimensions"], json!([["fleet", "kind"]]));
+        assert_eq!(metric(cpu_idle)["Metrics"][0]["Unit"], "Count");
+        assert_eq!(cpu_idle["kind"], "held");
+        assert_eq!(cpu_idle["gang.scheduler.cpu.idle"], 6_000);
+
+        let memory_idle = find("gang.scheduler.memory.idle");
+        assert_eq!(
+            metric(memory_idle)["Dimensions"],
+            json!([["fleet", "kind"]])
+        );
+        assert_eq!(metric(memory_idle)["Metrics"][0]["Unit"], "Bytes");
+        assert_eq!(memory_idle["kind"], "held");
+        assert_eq!(memory_idle["gang.scheduler.memory.idle"], 4_294_967_296_u64);
+
+        let workers_idle = find("gang.scheduler.workers.idle");
+        assert_eq!(
+            metric(workers_idle)["Dimensions"],
+            json!([["fleet", "kind"]])
+        );
+        assert_eq!(metric(workers_idle)["Metrics"][0]["Unit"], "Count");
+        assert_eq!(workers_idle["kind"], "held");
+        assert_eq!(workers_idle["gang.scheduler.workers.idle"], 1);
 
         let wait = find("gang.scheduler.queue.wait");
         assert_eq!(wait["aggregation"], "histogram");
