@@ -1,5 +1,5 @@
 {
-  "checksum": "5d1e881a9ff0d4fb017c2204ca3faa81f4b475d43912778cfbaa31e52d847c97",
+  "checksum": "05a3f3cee74a830437edec5bd494a87fe51dafd67968f327234c4dbd58195967",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -12341,6 +12341,12 @@
         "compile_data_glob": [
           "**"
         ],
+        "crate_features": {
+          "common": [
+            "test-support"
+          ],
+          "selects": {}
+        },
         "deps": {
           "common": [
             {

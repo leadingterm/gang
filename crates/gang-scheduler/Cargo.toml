@@ -21,4 +21,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 gang-reconciler = { workspace = true }
+gang-scheduler = { path = ".", features = ["test-support"] }
 gang-testkit = { workspace = true }
