@@ -68,6 +68,9 @@ const CPU_PRESSURE_FILE: &str = "cpu.pressure";
 pub struct AttemptUsage {
     /// Cumulative `CPU` time consumed by the attempt, when measured.
     pub cpu_time: Option<Duration>,
+    /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), when measured.
+    /// `None` when `cpu.pressure` is absent or unreadable; never fabricated as zero.
+    pub cpu_pressure: Option<Duration>,
     /// The `[actions.cpu] window_quantile` quantile of the attempt's mean CPU burn in millicores
     /// over each full trailing `[actions.cpu] sustained_window`, so the load the attempt spent
     /// most of its time at rather than its peak; `None` until the attempt has run for at least
@@ -118,6 +121,15 @@ impl AttemptUsage {
         self.cpu_time = Some(self.cpu_time.map_or(cpu_time, |prev| prev.max(cpu_time)));
     }
 
+    /// Records cumulative CPU pressure stall time (`cpu.pressure` `some` total), retaining the
+    /// maximum monotonic reading.
+    pub fn record_cpu_pressure(&mut self, cpu_pressure: Duration) {
+        self.cpu_pressure = Some(
+            self.cpu_pressure
+                .map_or(cpu_pressure, |prev| prev.max(cpu_pressure)),
+        );
+    }
+
     /// Records hierarchical `OOM` kills, retaining the maximum monotonic count.
     pub fn record_oom_kills(&mut self, oom_kills: u64) {
         self.oom_kills = self.oom_kills.max(oom_kills);
@@ -129,6 +141,7 @@ impl AttemptUsage {
         proto::ResourceUsage {
             cpu_time: self.cpu_time.map(duration_to_proto),
             window_quantile_cpu_millicores: self.window_quantile_cpu_millicores,
+            cpu_pressure: self.cpu_pressure.map(duration_to_proto),
             peak_memory_bytes: self.peak_memory_bytes,
             peak_disk_bytes: self.peak_disk_bytes,
             oom_kills: self.oom_kills,
@@ -305,6 +318,7 @@ impl AttemptCgroupSample {
             || self.working_set_memory_bytes.is_some()
             || self.peak_memory_bytes.is_some()
             || self.cpu_time.is_some()
+            || self.cpu_psi_total_usec.is_some()
             || self.oom_kills > 0
     }
 }
@@ -1472,6 +1486,11 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             entry.cgroup = Some(cgroup);
             entry.usage.record_oom_kills(sample.oom_kills);
+            if let Some(cpu_psi_total_usec) = sample.cpu_psi_total_usec {
+                entry
+                    .usage
+                    .record_cpu_pressure(Duration::from_micros(cpu_psi_total_usec));
+            }
             let pressure = sample.cpu_psi_total_usec.map(|total| (now, total));
             let previous_pressure = std::mem::replace(&mut entry.cpu_psi_previous, pressure);
             entry.cpu_psi_percent =
@@ -1759,6 +1778,11 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             if let Some(cpu_time) = sample.cpu_time {
                 entry.usage.record_cpu_time(cpu_time);
+            }
+            if let Some(cpu_psi_total_usec) = sample.cpu_psi_total_usec {
+                entry
+                    .usage
+                    .record_cpu_pressure(Duration::from_micros(cpu_psi_total_usec));
             }
             entry.usage.record_oom_kills(sample.oom_kills);
             let observed = sample
@@ -3512,6 +3536,62 @@ mod tests {
         std::fs::write(process.join("status"), "VmRSS: 999999 kB\n")?;
         std::fs::write(process.join("smaps_rollup"), "Rss: 999999 kB\n")?;
         assert_eq!(read_process_tree_pss_from(proc.path(), 42, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_pressure_round_trips_present_zero_and_absent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let with_psi = tempfile::tempdir()?;
+        std::fs::write(
+            with_psi.path().join(CPU_PRESSURE_FILE),
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=42000\n",
+        )?;
+        assert_eq!(
+            read_cgroup_sample(with_psi.path()).cpu_psi_total_usec,
+            Some(42_000)
+        );
+
+        let with_zero = tempfile::tempdir()?;
+        std::fs::write(
+            with_zero.path().join(CPU_PRESSURE_FILE),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )?;
+        assert_eq!(
+            read_cgroup_sample(with_zero.path()).cpu_psi_total_usec,
+            Some(0)
+        );
+
+        let without_psi = tempfile::tempdir()?;
+        assert_eq!(
+            read_cgroup_sample(without_psi.path()).cpu_psi_total_usec,
+            None
+        );
+
+        let present = AttemptUsage {
+            cpu_pressure: Some(Duration::from_millis(42)),
+            ..AttemptUsage::default()
+        };
+        assert_eq!(
+            present.to_proto().cpu_pressure,
+            Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 42_000_000,
+            })
+        );
+        let zero = AttemptUsage {
+            cpu_pressure: Some(Duration::ZERO),
+            ..AttemptUsage::default()
+        };
+        assert_eq!(
+            zero.to_proto().cpu_pressure,
+            Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            })
+        );
+        let absent = AttemptUsage::default();
+        assert_eq!(absent.to_proto().cpu_pressure, None);
         Ok(())
     }
 }

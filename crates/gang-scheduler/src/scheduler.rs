@@ -3642,6 +3642,7 @@ mod tests {
     fn ok_usage() -> AttemptUsage {
         AttemptUsage {
             window_quantile_cpu_millicores: None,
+            cpu_pressure: None,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
             cpu_time: Some(Duration::from_secs(2)),
@@ -8210,6 +8211,7 @@ mod tests {
             cpu_time: Some(Duration::from_secs(5)),
             wall_time: Duration::from_secs(10),
             window_quantile_cpu_millicores: Some(3_000),
+            cpu_pressure: None,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
             oom_kills: 0,
@@ -8322,6 +8324,7 @@ mod tests {
                     cpu_time: Some(Duration::from_secs(13)),
                     wall_time: Duration::from_secs(8),
                     window_quantile_cpu_millicores: None,
+                    cpu_pressure: None,
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),
                     oom_kills: 0,

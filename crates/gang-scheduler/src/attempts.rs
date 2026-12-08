@@ -215,6 +215,9 @@ pub struct AttemptUsage {
     /// millicores over each full trailing sustained window; `None` for attempts shorter than the
     /// window. Learned alongside the lifetime average, whichever is larger.
     pub window_quantile_cpu_millicores: Option<u64>,
+    /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), or `None` when the
+    /// kernel did not expose PSI or the worker did not report it. Never fabricated as zero.
+    pub cpu_pressure: Option<Duration>,
     /// Wall-clock execution duration on the worker.
     pub wall_time: Duration,
     /// Kernel `cgroup` `oom_kill` counter observed on the action's scope.
@@ -370,6 +373,9 @@ pub struct Attempt {
     cpu_time: Option<Duration>,
     /// What the worker reported measuring when the attempt executed, if it did.
     reported: Option<AttemptUsage>,
+    /// Peak count of other `Running` attempts on the same worker while this attempt ran;
+    /// `None` until this attempt runs.
+    peak_coresident: Option<u32>,
     /// What this attempt reported measuring while running, and the history key it bounds, from
     /// its first report until it leaves `Running`: at `Executed` or the loss of its worker, the
     /// ends every path observes.
@@ -411,9 +417,17 @@ impl Attempt {
             peak_disk: usage.peak_disk,
             cpu_time: usage.cpu_time,
             window_quantile_cpu_millicores: usage.window_quantile_cpu_millicores,
+            cpu_pressure: usage.cpu_pressure,
             wall_time: usage.wall_time,
             oom_kills: usage.oom_kills,
         })
+    }
+
+    /// Peak number of other attempts that ran concurrently on the same worker while this attempt
+    /// ran, or `None` if this attempt never ran.
+    #[must_use]
+    pub const fn coresident_attempts(&self) -> Option<u32> {
+        self.peak_coresident
     }
 
     /// Fills the queue and whole-attempt phases of `times` from this attempt's own queue entry.
@@ -734,6 +748,7 @@ impl Attempts {
                 input_fetch: None,
                 assigned: attempt.assigned,
                 measured: attempt.measurement(),
+                coresident_attempts: attempt.coresident_attempts(),
             },
         ))
     }
@@ -929,6 +944,7 @@ impl Attempts {
             backfill_cleanup_deadline: None,
             cpu_time: None,
             reported: None,
+            peak_coresident: None,
             live: None,
         };
         let (index, generation) = self.slab.insert(attempt)?;
@@ -960,6 +976,7 @@ impl Attempts {
         }
         attempt.phase = AttemptPhase::Running;
         attempt.accepted_at = Some(now);
+        let worker = attempt.worker;
 
         let publish = if attempt.owns_operation
             && !attempt.backfill_preempted()
@@ -970,15 +987,44 @@ impl Attempts {
             Some(PublishEvent::Executing {
                 operation: attempt.operation,
                 attempt_id: attempt.id.clone(),
-                worker: attempt.worker,
+                worker,
             })
         } else {
             None
         };
+        self.record_coresidency(worker);
 
         AcceptOutcome::Accepted {
             attempt_key: key,
             publish,
+        }
+    }
+
+    /// Updates `peak_coresident` for every `Running` attempt on `worker` from the count of
+    /// other `Running` attempts currently sharing `worker`.
+    fn record_coresidency(&mut self, worker: WorkerKey) {
+        let Some(keys) = self.by_worker.get(&worker) else {
+            return;
+        };
+        let running = keys
+            .iter()
+            .filter(|&&key| {
+                self.slab
+                    .get(key.index, key.generation)
+                    .is_some_and(|attempt| attempt.phase == AttemptPhase::Running)
+            })
+            .count();
+        let others = u32::try_from(running.saturating_sub(1)).unwrap_or(u32::MAX);
+        for &key in keys {
+            if let Some(attempt) = self.slab.get_mut(key.index, key.generation)
+                && attempt.phase == AttemptPhase::Running
+            {
+                attempt.peak_coresident = Some(
+                    attempt
+                        .peak_coresident
+                        .map_or(others, |prev| prev.max(others)),
+                );
+            }
         }
     }
 
@@ -1152,10 +1198,20 @@ impl Attempts {
         u64,
         bool,
     )> {
-        let attempt = self.slab.get_mut(key.index, key.generation)?;
-        if attempt.phase == AttemptPhase::Executed {
-            return None;
+        let (was_offered, worker) = {
+            let attempt = self.slab.get(key.index, key.generation)?;
+            if attempt.phase == AttemptPhase::Executed {
+                return None;
+            }
+            (attempt.phase == AttemptPhase::Offered, attempt.worker)
+        };
+        if was_offered {
+            if let Some(attempt) = self.slab.get_mut(key.index, key.generation) {
+                attempt.phase = AttemptPhase::Running;
+            }
+            self.record_coresidency(worker);
         }
+        let attempt = self.slab.get_mut(key.index, key.generation)?;
         end_live(&mut self.live, key, attempt);
         attempt.phase = AttemptPhase::Executed;
         attempt.cpu_time = usage.cpu_time;
@@ -2244,6 +2300,7 @@ mod tests {
     fn normal_usage() -> AttemptUsage {
         AttemptUsage {
             window_quantile_cpu_millicores: None,
+            cpu_pressure: None,
             peak_memory: Some(Bytes::gib(2)),
             peak_disk: Some(Bytes::gib(1)),
             cpu_time: Some(Duration::from_secs(12)),
@@ -3548,6 +3605,7 @@ mod tests {
                 now: now(5),
                 usage: AttemptUsage {
                     window_quantile_cpu_millicores: None,
+                    cpu_pressure: None,
                     peak_memory: Some(Bytes::gib(4)),
                     peak_disk: None,
                     cpu_time: Some(Duration::from_secs(2)),
@@ -3700,5 +3758,107 @@ mod tests {
                 assert_eq!(ops.get(op).expect("op").stage, OperationStage::Completed);
             }
         }
+    }
+
+    #[test]
+    fn coresident_attempts_tracks_peak_concurrent_running_attempts_on_same_worker() {
+        let cat = catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let mut attempts = Attempts::new();
+
+        let worker_a = register_worker(&mut workers, "i-co-a", 1);
+        let worker_b = register_worker(&mut workers, "i-co-b", 2);
+        let res = ActionResources {
+            cpu_millicores: 1_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        let (op1, _) = admit_test_op(&mut ops, &mut queue, "operations/co-1", 100, res);
+        let (op2, _) = admit_test_op(&mut ops, &mut queue, "operations/co-2", 100, res);
+        let (op3, _) = admit_test_op(&mut ops, &mut queue, "operations/co-3", 100, res);
+        let (op_declined, _) = admit_test_op(&mut ops, &mut queue, "operations/co-dec", 100, res);
+
+        let assign_on = |op, worker, seq| PlacedAssignment {
+            operation: op,
+            worker,
+            reservation: res,
+            priority: 100,
+            cpu_weight: CpuWeight::INTERACTIVE,
+            guaranteed: true,
+            assign_seq: seq,
+            queued_at: now(1),
+            backfill: None,
+            segment: crate::placement::ScanSegment::Head,
+            backfill_head_timing: None,
+        };
+        let aid1 = AttemptId::from_random_bytes([41; 16]);
+        let aid2 = AttemptId::from_random_bytes([42; 16]);
+        let aid3 = AttemptId::from_random_bytes([43; 16]);
+        let aid_dec = AttemptId::from_random_bytes([44; 16]);
+
+        let k1 = attempts
+            .dispatch(
+                assign_on(op1, worker_a, 1),
+                aid1.clone(),
+                now(1),
+                Duration::from_secs(10),
+                Duration::from_mins(5),
+            )
+            .expect("dispatch 1");
+        let k2 = attempts
+            .dispatch(
+                assign_on(op2, worker_a, 2),
+                aid2.clone(),
+                now(2),
+                Duration::from_secs(10),
+                Duration::from_mins(5),
+            )
+            .expect("dispatch 2");
+        let k3 = attempts
+            .dispatch(
+                assign_on(op3, worker_b, 1),
+                aid3.clone(),
+                now(2),
+                Duration::from_secs(10),
+                Duration::from_mins(5),
+            )
+            .expect("dispatch 3");
+        let k_dec = attempts
+            .dispatch(
+                assign_on(op_declined, worker_a, 3),
+                aid_dec.clone(),
+                now(2),
+                Duration::from_secs(10),
+                Duration::from_mins(5),
+            )
+            .expect("dispatch declined");
+
+        // Before Accept, none have run.
+        assert_eq!(attempts.get(k1).expect("k1").coresident_attempts(), None);
+        assert_eq!(
+            attempts.get(k_dec).expect("k_dec").coresident_attempts(),
+            None
+        );
+
+        // Accept k1 alone on worker_a -> 0 co-residents.
+        let _ = attempts.on_accept(&aid1, now(3), &ops);
+        assert_eq!(attempts.get(k1).expect("k1").coresident_attempts(), Some(0));
+
+        // Accept k3 on worker_b -> does not affect worker_a.
+        let _ = attempts.on_accept(&aid3, now(4), &ops);
+        assert_eq!(attempts.get(k3).expect("k3").coresident_attempts(), Some(0));
+        assert_eq!(attempts.get(k1).expect("k1").coresident_attempts(), Some(0));
+
+        // Accept k2 on worker_a while k1 is Running -> both observe 1 co-resident.
+        let _ = attempts.on_accept(&aid2, now(5), &ops);
+        assert_eq!(attempts.get(k1).expect("k1").coresident_attempts(), Some(1));
+        assert_eq!(attempts.get(k2).expect("k2").coresident_attempts(), Some(1));
+        // Declined attempt was never accepted -> stays None.
+        assert_eq!(
+            attempts.get(k_dec).expect("k_dec").coresident_attempts(),
+            None
+        );
     }
 }

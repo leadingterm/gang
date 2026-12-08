@@ -318,6 +318,7 @@ fn record_term1_sample(sim: &mut Sim, worker: WorkerKey, target: TargetLabel, mn
             attempt_id: att1.clone(),
             usage: AttemptUsage {
                 window_quantile_cpu_millicores: None,
+                cpu_pressure: None,
                 peak_memory: Some(Bytes::gib(10)),
                 peak_disk: Some(Bytes::gib(12)),
                 cpu_time: Some(Duration::from_secs(14)),
