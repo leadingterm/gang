@@ -20,6 +20,7 @@ const DEFAULT_DISPATCH_ACK_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs
 
 /// Default maximum non-fitting queued entries skipped per worker-driven dispatch scan (`256`).
 const DEFAULT_DISPATCH_SCAN_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+const DEFAULT_DISPATCH_CLASS_LIMIT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 
 /// Default total bytes of CAS blobs allowed in flight simultaneously (`1 GiB`).
 const DEFAULT_MAX_INFLIGHT_BLOB_BYTES: NonZeroBytes = NonZeroBytes::gib(1);
@@ -115,6 +116,8 @@ pub struct EngineConfig {
     pub dispatch_ack_timeout: NonZeroDuration,
     /// Maximum non-fitting queued jobs skipped per worker-driven dispatch scan.
     pub dispatch_scan_limit: NonZeroUsize,
+    /// Entry classes one dispatch scan remembers a blocked verdict for.
+    pub dispatch_class_limit: NonZeroUsize,
     /// Maximum combined `Action` + `Command` bytes inlined in `worker.v1::Assign`.
     pub assign_inline_max: Bytes,
     /// Total bytes of CAS blobs allowed in flight simultaneously across listeners.
@@ -148,6 +151,7 @@ impl Default for EngineConfig {
             worker_outbound_depth: DEFAULT_WORKER_OUTBOUND_DEPTH,
             dispatch_ack_timeout: DEFAULT_DISPATCH_ACK_TIMEOUT,
             dispatch_scan_limit: DEFAULT_DISPATCH_SCAN_LIMIT,
+            dispatch_class_limit: DEFAULT_DISPATCH_CLASS_LIMIT,
             assign_inline_max: DEFAULT_ASSIGN_INLINE_MAX,
             max_inflight_blob_bytes: DEFAULT_MAX_INFLIGHT_BLOB_BYTES,
             read_chunk: DEFAULT_READ_CHUNK,
@@ -198,6 +202,7 @@ impl EngineConfig {
             worker_outbound_depth: server.worker_outbound_depth,
             dispatch_ack_timeout: server.dispatch_ack_timeout,
             dispatch_scan_limit: server.dispatch_scan_limit,
+            dispatch_class_limit: server.dispatch_class_limit,
             assign_inline_max: server.assign_inline_max,
             max_inflight_blob_bytes: server.max_inflight_blob_bytes,
             read_chunk: server.read_chunk,
@@ -290,6 +295,7 @@ mod tests {
         assert_eq!(config.worker_outbound_depth.get(), 256);
         assert_eq!(config.dispatch_ack_timeout, NonZeroDuration::from_secs(10));
         assert_eq!(config.dispatch_scan_limit.get(), 256);
+        assert_eq!(config.dispatch_class_limit.get(), 64);
         assert_eq!(config.assign_inline_max, Bytes::kib(64));
         assert_eq!(config.max_inflight_blob_bytes, NonZeroBytes::gib(1));
         assert_eq!(config.read_chunk, NonZeroBytes::kib(64));
@@ -374,6 +380,7 @@ mod tests {
         server.worker_outbound_depth = NonZeroUsize::new(512).ok_or("nonzero")?;
         server.dispatch_ack_timeout = NonZeroDuration::from_secs(25);
         server.dispatch_scan_limit = NonZeroUsize::new(1024).ok_or("nonzero")?;
+        server.dispatch_class_limit = NonZeroUsize::new(128).ok_or("nonzero")?;
         server.assign_inline_max = Bytes::new(0);
         server.max_inflight_blob_bytes = NonZeroBytes::gib(2);
         server.cache_admission.max_unary_rpcs = NonZeroUsize::MIN.saturating_add(6);
@@ -392,6 +399,7 @@ mod tests {
         assert_eq!(config.worker_outbound_depth, server.worker_outbound_depth);
         assert_eq!(config.dispatch_ack_timeout, server.dispatch_ack_timeout);
         assert_eq!(config.dispatch_scan_limit, server.dispatch_scan_limit);
+        assert_eq!(config.dispatch_class_limit, server.dispatch_class_limit);
         assert_eq!(config.assign_inline_max, server.assign_inline_max);
         assert_eq!(
             config.max_inflight_blob_bytes,

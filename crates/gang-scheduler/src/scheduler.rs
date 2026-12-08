@@ -43,7 +43,7 @@ use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
 use crate::listing::fill_actions;
 use crate::operations::{Now, OperationKey, OperationStage, Operations};
-use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
+use crate::placement::{PlacedAssignment, ScanLimits, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::{OperationQueue, QueueKey};
 use crate::servable::Servable;
 use crate::sketch::{LiveUsage, MemoryDemand, SketchError, SketchKey};
@@ -65,6 +65,10 @@ pub struct SchedulerPolicy {
     pub dispatch_ack_timeout: Duration,
     /// Maximum non-fitting queued entries skipped per dispatch scan.
     pub dispatch_scan_limit: usize,
+    /// How many entry classes (entries that differ in nothing a placement reads) one scan
+    /// remembers a blocked verdict for. The server configuration requires at least one; `0`
+    /// evaluates every entry, which the simulation uses to check the cache against.
+    pub dispatch_class_limit: usize,
     /// Silence timeout before a connected worker is dropped.
     pub worker_timeout: Duration,
     /// Timeout before a zero-watcher non-terminal operation is dropped or cancelled.
@@ -86,6 +90,7 @@ impl Default for SchedulerPolicy {
             expected_gang_version: env!("CARGO_PKG_VERSION").to_owned(),
             dispatch_ack_timeout: Duration::from_secs(10),
             dispatch_scan_limit: 256,
+            dispatch_class_limit: crate::DEFAULT_CLASSES,
             worker_timeout: Duration::from_secs(10),
             client_action_timeout: Duration::from_mins(10),
             attempt_budget: Duration::from_mins(20),
@@ -1443,6 +1448,16 @@ impl Scheduler {
             .min()
     }
 
+    /// Drains how many queued entries the placement scans inspected since the last collection and
+    /// how their verdicts were found, per scan segment.
+    pub fn take_scan_counts(
+        &mut self,
+    ) -> impl Iterator<Item = (crate::ScanSegment, crate::ScanCounts)> + use<> {
+        [crate::ScanSegment::Head, crate::ScanSegment::Resume]
+            .into_iter()
+            .zip(self.queue.take_scan_counts())
+    }
+
     /// Drains per-tier headroom counters accumulated since the last collection, in dispatch order.
     pub fn take_headroom_events(
         &mut self,
@@ -2279,7 +2294,10 @@ impl Scheduler {
         );
         scan_queue(
             target,
-            self.policy.dispatch_scan_limit,
+            ScanLimits {
+                entries: self.policy.dispatch_scan_limit,
+                classes: self.policy.dispatch_class_limit,
+            },
             &mut self.operations,
             &mut self.queue,
             &mut self.workers,

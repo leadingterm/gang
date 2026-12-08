@@ -883,6 +883,7 @@ fn build_scheduler_policy<C, A, U>(
         expected_gang_version: env!("CARGO_PKG_VERSION").to_owned(),
         dispatch_ack_timeout: config.dispatch_ack_timeout.get(),
         dispatch_scan_limit: config.dispatch_scan_limit.get(),
+        dispatch_class_limit: config.dispatch_class_limit.get(),
         worker_timeout: config.worker_timeout.get(),
         client_action_timeout: spec.client_action_timeout,
         attempt_budget: spec.attempt_budget,

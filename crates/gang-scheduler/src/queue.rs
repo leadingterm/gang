@@ -321,6 +321,20 @@ pub struct OperationQueue {
     released_backfills: Vec<WorkerKey>,
     headroom_now: Tick,
     headroom_events: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
+    scan_counts: [ScanCounts; 2],
+    /// Changes whenever anything a placement verdict reads from the queue changes: membership,
+    /// holds, backfill shadows, tier credits. A verdict computed at one revision holds at it.
+    revision: u64,
+}
+
+/// How many queued entries one segment of the placement scans inspected since the last
+/// collection, and how their verdicts were found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanCounts {
+    /// Entries whose verdict came from selecting a worker.
+    pub evaluated: u64,
+    /// Entries that took the verdict of an identical entry evaluated earlier in the same scan.
+    pub cache_hit: u64,
 }
 
 impl Default for OperationQueue {
@@ -335,6 +349,8 @@ impl Default for OperationQueue {
             released_backfills: Vec::new(),
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
+            scan_counts: [ScanCounts::default(); 2],
+            revision: 0,
         }
     }
 }
@@ -359,6 +375,8 @@ impl OperationQueue {
             released_backfills: Vec::new(),
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
+            scan_counts: [ScanCounts::default(); 2],
+            revision: 0,
         })
     }
 
@@ -398,6 +416,7 @@ impl OperationQueue {
 
     /// Inserts an operation into the global index and every candidate fleet index.
     pub fn enqueue(&mut self, key: OperationKey, candidates: FleetSet, priority: i32, seq: u64) {
+        self.revision = self.revision.wrapping_add(1);
         let entry = QueueKey::new(priority, seq, key);
         self.global.insert(entry);
         for fleet in candidates {
@@ -417,6 +436,7 @@ impl OperationQueue {
         priority: i32,
         seq: u64,
     ) -> bool {
+        self.revision = self.revision.wrapping_add(1);
         let entry = QueueKey::new(priority, seq, key);
         let removed = self.global.remove(&entry);
         for fleet in candidates {
@@ -439,6 +459,7 @@ impl OperationQueue {
         new_priority: i32,
         seq: u64,
     ) -> bool {
+        self.revision = self.revision.wrapping_add(1);
         if old_priority == new_priority {
             return self.global.contains(&QueueKey::new(old_priority, seq, key));
         }
@@ -458,6 +479,7 @@ impl OperationQueue {
         priority: i32,
         seq: u64,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         let entry = QueueKey::new(priority, seq, key);
         if !self.global.contains(&entry) {
             return;
@@ -707,6 +729,7 @@ impl OperationQueue {
     }
 
     pub(crate) fn clear_headroom(&mut self, fleet: usize, head: QueueKey, reason: HeadroomRelease) {
+        self.revision = self.revision.wrapping_add(1);
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
@@ -733,6 +756,7 @@ impl OperationQueue {
     /// Takes `head`'s hold off its worker without releasing it: re-planning displaced it with
     /// nowhere to go. Its backfill shadow goes, so the worker's leases are re-bounded.
     pub(crate) fn park_headroom(&mut self, fleet: usize, head: QueueKey) {
+        self.revision = self.revision.wrapping_add(1);
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
@@ -764,6 +788,7 @@ impl OperationQueue {
         worker: WorkerKey,
         drain: Option<Tick>,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
@@ -780,6 +805,7 @@ impl OperationQueue {
 
     /// Releases every hold still parked in `fleet` as displaced.
     pub(crate) fn release_parked(&mut self, fleet: usize) {
+        self.revision = self.revision.wrapping_add(1);
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
@@ -794,6 +820,7 @@ impl OperationQueue {
         tuning: HeadroomTuning,
         backfill_cleanup_grace: Duration,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         self.headroom_tuning = tuning;
         self.backfill_cleanup_grace = backfill_cleanup_grace;
     }
@@ -864,6 +891,7 @@ impl OperationQueue {
     }
 
     pub(crate) fn record_backfill_shadow(&mut self, fleet: usize, head: QueueKey, shadow: Tick) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(hold) = self.hold_mut(fleet, head)
             && matches!(hold.shadow, None | Some(BackfillShadow::Drained(_)))
         {
@@ -875,6 +903,7 @@ impl OperationQueue {
     /// grant projects one for the new reservation; their workers' leases are re-bounded when the
     /// released backfills are flushed.
     pub(crate) fn reproject_backfill(&mut self, head: QueueKey) {
+        self.revision = self.revision.wrapping_add(1);
         for index in &mut self.by_fleet {
             let Ok(position) = index.holds.binary_search_by_key(&head, |hold| hold.head) else {
                 continue;
@@ -894,12 +923,14 @@ impl OperationQueue {
         head: QueueKey,
         deadline: Tick,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(hold) = self.hold_mut(fleet, head) {
             hold.shadow = Some(BackfillShadow::Inherited(deadline));
         }
     }
 
     pub(crate) fn retire_backfill_shadow(&mut self, fleet: usize, head: QueueKey) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(hold) = self.hold_mut(fleet, head) {
             hold.shadow = match hold.shadow {
                 Some(BackfillShadow::Active(shadow)) => Some(BackfillShadow::Drained(shadow)),
@@ -944,6 +975,26 @@ impl OperationQueue {
         mem::take(&mut index.replan) || overdue
     }
 
+    /// The queue's verdict revision.
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Counts one entry a placement scan inspected in `segment`.
+    pub(crate) fn count_scan_entry(&mut self, segment: crate::ScanSegment, cache_hit: bool) {
+        let counts = &mut self.scan_counts[segment as usize];
+        if cache_hit {
+            counts.cache_hit += 1;
+        } else {
+            counts.evaluated += 1;
+        }
+    }
+
+    /// Drains the entries counted per scan segment since the last call, head segment first.
+    pub(crate) fn take_scan_counts(&mut self) -> [ScanCounts; 2] {
+        std::mem::take(&mut self.scan_counts)
+    }
+
     pub(crate) fn take_headroom_events(
         &mut self,
     ) -> [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()] {
@@ -973,6 +1024,7 @@ impl OperationQueue {
     }
 
     pub(crate) fn fulfill_headroom(&mut self, entry: QueueKey, candidates: FleetSet) {
+        self.revision = self.revision.wrapping_add(1);
         for fleet in candidates {
             self.clear_headroom(fleet, entry, HeadroomRelease::Dispatched);
         }
@@ -1017,6 +1069,7 @@ impl OperationQueue {
         worker: WorkerKey,
         drain: Option<Tick>,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
@@ -1052,6 +1105,7 @@ impl OperationQueue {
         worker: WorkerKey,
         drain: Option<Tick>,
     ) {
+        self.revision = self.revision.wrapping_add(1);
         let Some(previous) = self.relocate(fleet, head, worker, drain) else {
             return;
         };
@@ -1072,6 +1126,7 @@ impl OperationQueue {
         older: (QueueKey, Option<Tick>),
         younger: (QueueKey, Option<Tick>),
     ) {
+        self.revision = self.revision.wrapping_add(1);
         let (Some(older_worker), Some(younger_worker)) =
             (self.held_by(fleet, older.0), self.held_by(fleet, younger.0))
         else {
@@ -1105,6 +1160,7 @@ impl OperationQueue {
         worker: WorkerKey,
         drain: Option<Tick>,
     ) -> Option<WorkerKey> {
+        self.revision = self.revision.wrapping_add(1);
         let index = self.by_fleet.get_mut(fleet)?;
         let position = index
             .holds
@@ -1122,6 +1178,7 @@ impl OperationQueue {
 
     /// Sets when `head`'s pinned worker is next projected to drain; `None` stops re-pin checks.
     pub(crate) fn set_headroom_drain(&mut self, fleet: usize, head: QueueKey, drain: Option<Tick>) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(hold) = self.hold_mut(fleet, head) {
             hold.drain = drain;
         }
@@ -1159,6 +1216,7 @@ impl OperationQueue {
 
     /// Charges only committed assignments, to the fleet that actually runs them.
     pub(crate) fn record_dispatch(&mut self, fleet: usize, priority: i32) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(index) = self.by_fleet.get_mut(fleet) {
             index.record_dispatch(priority);
         }

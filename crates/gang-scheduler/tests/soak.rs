@@ -206,6 +206,51 @@ enum Topology {
 }
 
 /// Runs 500 random steps on `topology`, then quiesces.
+/// A soak fleet of one worker per fleet, with the class cache of the placement scans on or off.
+fn cached_soak_fleet(seed: u64, class_limit: usize) -> Sim {
+    let mut policy = sim_policy(seed);
+    policy.dispatch_class_limit = class_limit;
+    let mut sim = Sim::new(seed, multi_fleet_catalog(), policy);
+    sim.vary_capacity = true;
+    sim.fleet_worker_cap = 1;
+    for fleet_idx in 0..sim.catalog.len() {
+        let inst = Arc::new(InstanceId::try_new(format!("i-f{fleet_idx}-0")).expect("instance"));
+        sim.register_new_worker(fleet_idx, inst, false, false, None)
+            .expect("initial register");
+    }
+    sim
+}
+
+/// Everything a scan decides, as the soak sees it: the effects of the step, why each queued
+/// action waits, and who holds what.
+fn decisions(sim: &Sim) -> String {
+    let queue = sim.scheduler.queue();
+    let holds: Vec<_> = (0..queue.fleet_count())
+        .map(|fleet| queue.headrooms(fleet).collect::<Vec<_>>())
+        .collect();
+    let cells: Vec<_> = queue.pending_cells().collect();
+    format!("{:?}\n{holds:?}\n{cells:?}", sim.effects)
+}
+
+#[test]
+fn a_scan_with_the_entry_class_cache_decides_what_a_scan_without_it_does() {
+    for seed in 21_u64..=60 {
+        let mut cached = cached_soak_fleet(seed, gang_scheduler::DEFAULT_CLASSES);
+        let mut plain = cached_soak_fleet(seed, 0);
+        for step in 0..500 {
+            cached.rolled_out = step >= 250;
+            plain.rolled_out = step >= 250;
+            cached.step_random();
+            plain.step_random();
+            assert_eq!(
+                decisions(&cached),
+                decisions(&plain),
+                "seed={seed} step={step}: the cache changed a decision"
+            );
+        }
+    }
+}
+
 fn soak_seed(seed: u64, topology: Topology) -> SimMetrics {
     let mut sim = Sim::new(seed, multi_fleet_catalog(), sim_policy(seed));
     sim.vary_capacity = true;

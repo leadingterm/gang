@@ -34,8 +34,8 @@ use gang_scheduler::{
     AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
     DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
     OldestQueued, Operation, OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey,
-    RegisterError, Scheduler, SchedulerPolicy, Termination, Worker, WorkerCompleted, WorkerEvent,
-    WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
+    RegisterError, ScanCounts, Scheduler, SchedulerPolicy, Termination, Worker, WorkerCompleted,
+    WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
     candidate_fleets, cmp_reserved_cpu_fraction, select_worker_for_operation,
     weight_for_reservation,
 };
@@ -188,6 +188,7 @@ pub(crate) fn sim_policy(seed: u64) -> SchedulerPolicy {
         expected_gang_version: CURRENT_VERSION.to_owned(),
         dispatch_ack_timeout: Duration::from_secs(5),
         dispatch_scan_limit: 64,
+        dispatch_class_limit: gang_scheduler::DEFAULT_CLASSES,
         worker_timeout: Duration::from_secs(15),
         client_action_timeout: Duration::from_secs(12),
         attempt_budget: Duration::from_secs(25),
@@ -293,6 +294,8 @@ pub(crate) struct Sim {
     pub(crate) instances: Vec<(usize, Arc<InstanceId>)>,
     pub(crate) metrics: SimMetrics,
     pub(crate) headroom: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
+    /// Entries the placement scans inspected over the run, per scan segment.
+    pub(crate) scanned: [ScanCounts; 2],
     pub(crate) step_releases: [u64; PriorityTier::DISPATCH_ORDER.len()],
     pub(crate) fleet_worker_cap: usize,
     /// Observed declared `(fleet, instance type)` pairs, which must outlive their workers.
@@ -363,6 +366,7 @@ impl Sim {
             instances,
             metrics: SimMetrics::default(),
             headroom: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
+            scanned: [ScanCounts::default(); 2],
             step_releases: [0; PriorityTier::DISPATCH_ORDER.len()],
             fleet_worker_cap: usize::MAX,
             declared_observed: BTreeSet::new(),
@@ -426,6 +430,14 @@ impl Sim {
     /// holds released since the last drain for a reason that frees their worker.
     pub(crate) fn drain_headroom_events(&mut self) -> [u64; PriorityTier::DISPATCH_ORDER.len()] {
         let mut released = [0; PriorityTier::DISPATCH_ORDER.len()];
+        for (total, (_, counts)) in self
+            .scanned
+            .iter_mut()
+            .zip(self.scheduler.take_scan_counts())
+        {
+            total.evaluated += counts.evaluated;
+            total.cache_hit += counts.cache_hit;
+        }
         for (tier, events) in self.scheduler.take_headroom_events() {
             let index = tier.dispatch_index();
             let total = &mut self.headroom[index];

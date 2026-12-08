@@ -5154,6 +5154,7 @@ fn native_engine_defaults_apply_and_round_trip_through_gang_config() -> Result<(
         NonZeroDuration::from_secs(10)
     );
     assert_eq!(default.server.dispatch_scan_limit.get(), 256);
+    assert_eq!(default.server.dispatch_class_limit.get(), 64);
     assert_eq!(default.server.assign_inline_max, Bytes::kib(64));
     assert_eq!(default.server.max_inflight_blob_bytes, NonZeroBytes::gib(1));
     assert_eq!(default.server.read_chunk, NonZeroBytes::kib(64));
@@ -5178,6 +5179,7 @@ scheduler_batch = 32
 worker_outbound_depth = 128
 dispatch_ack_timeout = "15s"
 dispatch_scan_limit = 512
+dispatch_class_limit = 96
 assign_inline_max = "32KiB"
 max_inflight_blob_bytes = "512MiB"
 read_chunk = "128KiB"
@@ -5208,6 +5210,7 @@ input_trees = "link"
         NonZeroDuration::from_secs(15)
     );
     assert_eq!(parsed.server.dispatch_scan_limit.get(), 512);
+    assert_eq!(parsed.server.dispatch_class_limit.get(), 96);
     assert_eq!(parsed.server.assign_inline_max, Bytes::kib(32));
     assert_eq!(
         parsed.server.max_inflight_blob_bytes,

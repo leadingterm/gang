@@ -8,6 +8,11 @@ use std::ops::RangeInclusive;
 
 use support::{DrainFleet, MIXED_HEADS};
 
+/// Queued entries the placement scans of all seeds may evaluate. Without the entry-class cache
+/// they evaluated 651,722 entries (424,578 in the head segments, 227,145 in the resume
+/// segments); with it, about 63,000, because the thousands of blocked entries of one scan
+/// differ in a handful of classes. The rest of the inspected entries take their class's verdict.
+const MIXED_EVALUATED_ENTRIES: u64 = 100_000;
 /// Seeds of the jittered mixed scenario, each drawing its own completion times.
 const MIXED_SEEDS: RangeInclusive<u64> = 1..=10;
 /// Summed over `MIXED_SEEDS`, with at most one hold per priority tier (the rule this change
@@ -29,6 +34,7 @@ const ONE_HOLD_PER_TIER_TEST_WAIT_S: u64 = 12_150;
 #[test]
 fn mixed_sizes_cost_little_idle_and_no_head_delay() {
     let mut idle_core_s = 0_u128;
+    let mut evaluated = 0_u64;
     let mut starts_s = [0_u64; MIXED_HEADS];
     let mut test_wait_s = 0_u64;
     for seed in MIXED_SEEDS {
@@ -38,6 +44,12 @@ fn mixed_sizes_cost_little_idle_and_no_head_delay() {
             fleet.sim.scheduler.queue().is_empty(),
             "seed {seed}: all work started"
         );
+        evaluated += fleet
+            .sim
+            .scanned
+            .iter()
+            .map(|counts| counts.evaluated)
+            .sum::<u64>();
         idle_core_s += fleet.fleet_idle / 1_000_000;
         let seed_starts_s: Vec<u64> = fleet
             .heads
@@ -58,6 +70,10 @@ fn mixed_sizes_cost_little_idle_and_no_head_delay() {
         let count = u64::try_from(waits.len()).expect("fits u64");
         test_wait_s += waits.iter().sum::<u64>() / count / 1_000;
     }
+    assert!(
+        evaluated <= MIXED_EVALUATED_ENTRIES,
+        "{evaluated} queued entries were evaluated, over the {MIXED_EVALUATED_ENTRIES} the entry classes allow"
+    );
     assert!(
         idle_core_s * 100 <= ONE_HOLD_PER_TIER_IDLE_CORE_S * 105,
         "idle {idle_core_s} core-s exceeds one hold per tier's {ONE_HOLD_PER_TIER_IDLE_CORE_S} by over 5%"

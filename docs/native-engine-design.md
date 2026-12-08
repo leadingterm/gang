@@ -831,6 +831,7 @@ defaults; unknown keys rejected):
 | `[server] worker_outbound_depth` | 256 | per-worker outbound channel |
 | `[server] dispatch_ack_timeout` | `10s` | §5.5 |
 | `[server] dispatch_scan_limit` | 256 | §5.4 |
+| `[server] dispatch_class_limit` | 64 | entry classes one scan decides once (§5.4) |
 | `[server] assign_inline_max` | `64KiB` | §8.2 |
 | `[server] max_inflight_blob_bytes` / `read_chunk` | `1GiB` / `64KiB` | §7.4 (`ServerConfig`) |
 | `[cache.s3.tuning] head_concurrency` / `single_put_max` | 128 / `5MiB` (validated `≥ 5MiB`) | §7.4 (`S3Tuning`, `gang-aws`) |
