@@ -1317,6 +1317,7 @@ mod tests {
     /// so a maximum would reserve it (14,400m, bounded by the worker's 8,000m ceiling).
     #[tokio::test(flavor = "current_thread")]
     async fn a_bursty_attempt_sizes_the_next_one_from_its_baseline() {
+        capture_operation_logs();
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
         let (handle, task) = spawn_controller(
             make_scheduler(test_policy()),
@@ -1389,7 +1390,7 @@ mod tests {
             .worker_event(
                 worker.key,
                 WorkerEvent::Completed(WorkerCompleted {
-                    attempt_id,
+                    attempt_id: attempt_id.clone(),
                     status: CompletionStatus::Ok,
                     execution_timestamps: None,
                 }),
@@ -1413,6 +1414,8 @@ mod tests {
             (2_400..=2_900).contains(&reserved),
             "the baseline plus headroom, not the burst, must be reserved, got {reserved}m"
         );
+
+        assert_attempt_end_line(&assign);
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
@@ -2183,6 +2186,39 @@ mod tests {
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
+    }
+
+    /// The line of the finished attempt of the bursty scenario puts what the worker measured next
+    /// to what it was assigned: a 256 MiB peak, 2,330 CPU-seconds over 1,010 s, and the window
+    /// quantile of 2,180 m, which stays under the 31 s burst.
+    fn assert_attempt_end_line(assign: &gang_reapi::leadingterm::gang::worker::v1::Assign) {
+        let assigned_cpu = assign
+            .reservation
+            .as_ref()
+            .expect("reservation")
+            .cpu_millicores;
+        let events = LOGGED.lock().clone();
+        let ended = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("event")
+                    .is_some_and(|event| event == "attempt_ended")
+                    && event
+                        .get("operation")
+                        .is_some_and(|name| *name == assign.operation)
+            })
+            .unwrap_or_else(|| panic!("the attempt's end is logged: {events:?}"));
+        for (field, expected) in [
+            ("peak_memory_bytes", "268435456"),
+            ("cpu_mean_millicores", "2306"),
+            ("cpu_window_millicores", "2180"),
+            ("wall_ms", "1010000"),
+            ("oom_kills", "0"),
+            ("assigned_cpu_millicores", &assigned_cpu.to_string()),
+        ] {
+            assert_eq!(ended[field], expected, "{field} of {ended:?}");
+        }
     }
 
     /// The fields of every `gang::scheduler::operation` event logged by any test in this process.

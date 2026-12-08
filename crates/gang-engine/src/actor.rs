@@ -1869,6 +1869,8 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 times,
                 outcome,
                 input_fetch,
+                assigned: attempt.assigned,
+                measured: attempt.measurement(),
             },
         );
     }
@@ -1892,7 +1894,21 @@ impl<C: Clock + 'static> ControllerActor<C> {
             "attempt ended",
             attempt = attempt.id.as_str(),
             worker = %attempt.worker,
-            outcome = ?attempt.outcome
+            outcome = ?attempt.outcome,
+            assigned_cpu_millicores = attempt.assigned.cpu_millicores,
+            assigned_memory_bytes = attempt.assigned.memory.get(),
+            peak_memory_bytes = attempt
+                .measured
+                .and_then(|measured| measured.peak_memory)
+                .map(Bytes::get),
+            cpu_mean_millicores = attempt
+                .measured
+                .and_then(|measured| measured.mean_cpu_millicores()),
+            cpu_window_millicores = attempt
+                .measured
+                .and_then(|measured| measured.window_quantile_cpu_millicores),
+            wall_ms = attempt.measured.map(|measured| millis(measured.wall_time)),
+            oom_kills = attempt.measured.map(|measured| measured.oom_kills)
         );
         let limit = usize::try_from(self.scheduler.policy().actions.max_job_retries.get())
             .unwrap_or(usize::MAX)

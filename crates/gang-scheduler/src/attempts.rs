@@ -368,6 +368,8 @@ pub struct Attempt {
     backfill_lease: Option<BackfillLease>,
     backfill_cleanup_deadline: Option<Tick>,
     cpu_time: Option<Duration>,
+    /// What the worker reported measuring when the attempt executed, if it did.
+    reported: Option<AttemptUsage>,
     /// What this attempt reported measuring while running, and the history key it bounds, from
     /// its first report until it leaves `Running`: at `Executed` or the loss of its worker, the
     /// ends every path observes.
@@ -401,6 +403,19 @@ pub struct AttemptUsageUpdate {
 }
 
 impl Attempt {
+    /// What the worker measured for this attempt, as it reported it in `Executed`.
+    #[must_use]
+    pub fn measurement(&self) -> Option<gang_spi::AttemptMeasurement> {
+        self.reported.map(|usage| gang_spi::AttemptMeasurement {
+            peak_memory: usage.peak_memory,
+            peak_disk: usage.peak_disk,
+            cpu_time: usage.cpu_time,
+            window_quantile_cpu_millicores: usage.window_quantile_cpu_millicores,
+            wall_time: usage.wall_time,
+            oom_kills: usage.oom_kills,
+        })
+    }
+
     /// Fills the queue and whole-attempt phases of `times` from this attempt's own queue entry.
     #[must_use]
     pub fn with_queue_phases(
@@ -717,6 +732,8 @@ impl Attempts {
                 times: attempt.with_queue_phases(ExecutionTimes::default(), finished_at),
                 outcome,
                 input_fetch: None,
+                assigned: attempt.assigned,
+                measured: attempt.measurement(),
             },
         ))
     }
@@ -911,6 +928,7 @@ impl Attempts {
             },
             backfill_cleanup_deadline: None,
             cpu_time: None,
+            reported: None,
             live: None,
         };
         let (index, generation) = self.slab.insert(attempt)?;
@@ -1055,7 +1073,7 @@ impl Attempts {
             return ExecutedOutcome::Ignored;
         };
         let Some((worker, operation, reservation, tier, guaranteed, assign_seq, owns_operation)) =
-            self.mark_phase_executed(key, report.usage.cpu_time)
+            self.mark_phase_executed(key, report.usage)
         else {
             return ExecutedOutcome::Ignored;
         };
@@ -1124,7 +1142,7 @@ impl Attempts {
     fn mark_phase_executed(
         &mut self,
         key: AttemptKey,
-        cpu_time: Option<Duration>,
+        usage: AttemptUsage,
     ) -> Option<(
         WorkerKey,
         OperationKey,
@@ -1140,7 +1158,8 @@ impl Attempts {
         }
         end_live(&mut self.live, key, attempt);
         attempt.phase = AttemptPhase::Executed;
-        attempt.cpu_time = cpu_time;
+        attempt.cpu_time = usage.cpu_time;
+        attempt.reported = Some(usage);
         Some((
             attempt.worker,
             attempt.operation,

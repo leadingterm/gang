@@ -113,7 +113,8 @@ pub use observation_port::{
     Traffic, Transferred,
 };
 pub use operation::{
-    AttemptAttribution, AttemptOutcome, InputHydration, InputSource, OperationAttribution,
+    AttemptAttribution, AttemptMeasurement, AttemptOutcome, InputHydration, InputSource,
+    OperationAttribution,
 };
 pub use plugin::{Plugin, PluginContext, SandboxPrograms};
 pub use private::__private;

@@ -293,7 +293,7 @@ impl RetainedOperations {
 mod tests {
     use gang_clock::Timestamp;
     use gang_spi::{AttemptOutcome, ExecutionTimes};
-    use gang_types::{AttemptId, Mnemonic, TargetLabel};
+    use gang_types::{ActionResources, AttemptId, Mnemonic, TargetLabel};
 
     use super::*;
 
@@ -311,6 +311,8 @@ mod tests {
                 times: ExecutionTimes::default(),
                 outcome: AttemptOutcome::ExitCode(0),
                 input_fetch: None,
+                assigned: ActionResources::default(),
+                measured: None,
             });
         }
         OperationAttribution {
