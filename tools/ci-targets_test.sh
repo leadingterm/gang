@@ -7,6 +7,8 @@ helper="$script_dir/ci-targets.sh"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export LC_ALL=C
+# The fake bazel on PATH stands in for the devShell's, so tools/devshell.sh must not enter one.
+export IN_NIX_SHELL=selftest
 failures=0
 cases=0
 

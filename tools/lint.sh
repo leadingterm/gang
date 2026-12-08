@@ -3,10 +3,9 @@
 # Rustfmt and Clippy for every x86 Rust target run in PR preflight and the full test shards.
 # Portable lint checks BUILD sync, infra, scripts, workflows and flake evaluation; no Darwin compilation.
 # With no arguments, run portable lint plus VM checks (x86_64 Linux/KVM).
-# Usage: nix develop -c tools/lint.sh [--portable|--nix-vm]
+# Usage: tools/lint.sh [--portable|--nix-vm]  (enters the devShell itself)
 # VM checks require GANG_CONTROLLER_BINARY to point to a qualified ARM64 static gang binary.
 set -euo pipefail
-cd "$(dirname "$0")/.."
 # The portable checks share no state, so their groups run side by side: the step takes as long as its
 # slowest group rather than the sum. Each group's output and duration print as one block, in a fixed order.
 portable_build() { "${BAZEL:-bazel}" run --config=local --remote_executor= --remote_cache= //:gazelle.check; }
@@ -199,5 +198,7 @@ main() {
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  . "$(dirname "$0")/devshell.sh"
+  cd "$(dirname "$0")/.."
   main "$@"
 fi

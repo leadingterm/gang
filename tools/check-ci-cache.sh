@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+. "$(dirname "$0")/devshell.sh"
 cd "$(dirname "$0")/.."
 BAZEL=${BAZEL:-bazel}
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/gang-cache-reuse.XXXXXXXX")

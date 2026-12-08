@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/devshell.sh"
 
 cd "$(dirname "$0")/.."
 cache=tools/ci-cache.sh

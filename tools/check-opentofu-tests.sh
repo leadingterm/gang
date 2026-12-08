@@ -2,6 +2,7 @@
 # Every native test file must be selected by a Bazel contract test, not merely in its runfiles,
 # and a package with several test files must also run them all in one invocation.
 set -euo pipefail
+. "$(dirname "$0")/devshell.sh"
 cd "$(dirname "$0")/.."
 bazel=${BAZEL:-bazel}
 declare -A file_counts

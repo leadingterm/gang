@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Check the injected remote action environment against the shipped rootfs.
 set -euo pipefail
+. "$(dirname "$0")/devshell.sh"
+cd "$(dirname "$0")/.."
 
 if [[ ${1-} == --check-config && $# == 1 ]]; then
   check_config=true

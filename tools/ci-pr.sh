@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Execute the real PR preflight against the selected synthetic merge tree.
 set -euo pipefail
+. "$(dirname "$0")/devshell.sh"
 cd "$(dirname "$0")/.."
 if (( $# != 3 )); then
   echo 'Usage: tools/ci-pr.sh BASE HEAD portable|darwin|binary|e2e-bundle|checks-{1,2,3,4,5}|checks-fixtures-{1,2}' >&2

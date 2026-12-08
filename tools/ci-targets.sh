@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Query CI roots or partition newline-delimited labels into one-based shards.
 set -euo pipefail
+. "$(dirname "$0")/devshell.sh"
 export LC_ALL=C
 
 if [[ ${1:-} == --query ]] && { (( $# == 1 )) || [[ $# == 2 && $2 == --cache-probe ]]; }; then
