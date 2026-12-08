@@ -238,6 +238,18 @@ impl WorkerLifecycle {
         records::get(repository, &record_key(incarnation)?, self.clock.wall()).await
     }
 
+    /// Whether the incarnation's retirement is already committed or finished.
+    pub(crate) async fn retirement_committed<R: ExpiringRecordPort>(
+        &self,
+        repository: &R,
+        incarnation: &FleetIncarnation,
+    ) -> Result<bool, PortError> {
+        Ok(self
+            .status(repository, incarnation)
+            .await?
+            .is_some_and(|record| !matches!(record.value.state, State::Serving { .. })))
+    }
+
     pub(crate) async fn timed_retirements<R: ExpiringRecordPort>(
         &self,
         repository: &R,
@@ -1160,6 +1172,35 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The provider leaves the group before it terminates the member, so the committed
+    /// retirement is in flight across control passes; none may fail or revisit the approval.
+    async fn assert_removal_in_flight(
+        control: &mut ManagedLoop<'_>,
+        ports: &ManagedPorts<'_>,
+        leader: &WorkerLifecycle,
+        victim: &FleetIncarnation,
+        recovery: &mut (impl std::future::Future<Output = Infallible> + Unpin),
+    ) -> TestResult {
+        for round in 0..4 {
+            assert!(futures::poll!(&mut *recovery).is_pending());
+            let record = leader
+                .status(ports.repository, victim)
+                .await?
+                .ok_or("missing lifecycle")?;
+            if matches!(record.value.state, State::Removed) {
+                return Ok(());
+            }
+            assert!(round < 3, "the removal did not finish");
+            let outcome = control.pass().await;
+            assert!(
+                matches!(outcome, PassOutcome::Completed { failed: 0, .. }),
+                "a committed retirement in flight failed a control pass",
+            );
+            ports.clock.advance(Duration::from_secs(1));
+        }
+        Ok(())
+    }
+
     async fn assert_managed_convergence(
         mut control: ManagedLoop<'_>,
         ports: &ManagedPorts<'_>,
@@ -1194,7 +1235,6 @@ pub(crate) mod tests {
                 .await?
                 .ok_or("missing lifecycle")?;
             if matches!(record.value.state, State::Retiring(_)) {
-                assert!(futures::poll!(&mut recovery).is_pending());
                 break;
             }
             let mut observed = SchedulerSnapshot::default();
@@ -1219,6 +1259,7 @@ pub(crate) mod tests {
             }
             clock.advance(gang_types::health::CLIENT_REROUTE_BOUND);
         }
+        assert_removal_in_flight(&mut control, ports, leader, victim, &mut recovery).await?;
         assert_eq!(
             provisioner.termination_calls(),
             [(victim.instance.clone(), expected)],

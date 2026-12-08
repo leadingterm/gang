@@ -1116,17 +1116,32 @@ where
         {
             return Ok(Some(CancelRefusal::RetirementPending));
         }
-        let incarnation = gang_spi::FleetIncarnation {
-            fleet: pass.policy.name.clone(),
-            instance: member.id.clone(),
-            launched_at: member.launched_at,
-        };
+        let incarnation = Self::incarnation_of(pass, member);
         Ok(
             (!lifecycle.can_resume(self.repository, &incarnation).await?)
                 .then_some(CancelRefusal::LifecycleNotServing),
         )
     }
 
+    /// The provider incarnation of `member`, the key of its durable worker lifecycle record.
+    fn incarnation_of(
+        pass: &FleetPass,
+        member: &gang_spi::FleetInstance,
+    ) -> gang_spi::FleetIncarnation {
+        gang_spi::FleetIncarnation {
+            fleet: pass.policy.name.clone(),
+            instance: member.id.clone(),
+            launched_at: member.launched_at,
+        }
+    }
+
+    /// Authorizes the retirement of one drained instance, once.
+    ///
+    /// The provider verifies the approval against its live membership only before the
+    /// irreversible commit. After it the durable lifecycle record owns the identity and the
+    /// removal is the provider's to finish: its own first steps (leaving the group) change the
+    /// membership the approval was verified against, so verifying again would reject every
+    /// retirement the provider is in the middle of carrying out.
     async fn authorize_retirement(
         &self,
         fleet_index: usize,
@@ -1142,6 +1157,13 @@ where
         else {
             return Ok(ManagedRemoval::Observed);
         };
+        if let Some((lifecycle, _)) = &self.lifecycle
+            && lifecycle
+                .retirement_committed(self.repository, &Self::incarnation_of(pass, member))
+                .await?
+        {
+            return Ok(ManagedRemoval::Pending);
+        }
         let Some(worker_index) = self.hosted.workers_on(&pass.policy.name, instance).next() else {
             return Ok(ManagedRemoval::Pending);
         };
