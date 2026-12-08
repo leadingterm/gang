@@ -196,7 +196,7 @@ fn speculative_offers_keep_the_ack_timeout_and_the_reservation() {
     sim.advance_to_tick(sim.now().tick + ack_timeout);
     assert!(sim.now().tick < initial.shadow);
     sim.action_timer_sweep();
-    assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, reason: gang_scheduler::KillReason::AckTimeout, .. } if *attempt_id == attempt)));
+    assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, reason: gang_spi::KillReason::AckTimeout, .. } if *attempt_id == attempt)));
     assert!(sim.effects.iter().any(|effect| matches!(
         effect,
         Effect::BackfillPreemptions {
@@ -591,6 +591,7 @@ fn speculative_assignments_preserve_the_background_dispatch_bound() {
 #[test]
 fn easy_backfill_fences_a_connected_worker_that_never_cleans_up() {
     let (mut sim, worker, head, blocker) = easy_fixture(true);
+    sim.silence_worker(worker);
     let short = submit_backfill(&mut sim, "operations/never-finishes", "ShortBackfill", 100);
     let (_, overrun) = running_attempt(&sim, short);
     sim.advance_clock(12_000, false);

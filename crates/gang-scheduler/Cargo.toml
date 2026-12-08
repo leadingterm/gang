@@ -18,3 +18,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 gang-reconciler = { workspace = true }
+gang-testkit = { workspace = true }

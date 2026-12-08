@@ -46,8 +46,8 @@ pub use attempts::{
     AcceptOutcome, AckTimeoutOutcome, Attempt, AttemptDeadlineOutcome, AttemptKey, AttemptPhase,
     AttemptUsage, AttemptUsageUpdate, Attempts, CancelOutcome, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport,
-    KillDirective, KillReason, PublishEvent, TerminalFailure, Termination, WorkerFailure,
-    WorkerFailureCode, WorkerFailureDetail, WorkerLossOutcome,
+    KillDirective, PublishEvent, TerminalFailure, Termination, WorkerFailure, WorkerFailureCode,
+    WorkerFailureDetail, WorkerLossOutcome,
 };
 pub use backfill::{BackfillKind, BackfillLease, BackfillStop};
 pub use capacity::{CapacityCatalog, FleetCapacity};

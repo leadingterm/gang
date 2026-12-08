@@ -2316,6 +2316,7 @@ pub(crate) mod tests {
 
     const WRITE_OUTPUT_CHILD: ChildTest = ChildTest::new("worker::tests::write_output_child");
     const SLEEP_FOREVER_CHILD: ChildTest = ChildTest::new("worker::tests::sleep_forever_child");
+    const KILL_CONTRACT_CHILD: ChildTest = ChildTest::new("worker::tests::kill_contract_child");
 
     #[test]
     fn unavailable_input_store_produces_unavailable_completion() {
@@ -2560,6 +2561,26 @@ pub(crate) mod tests {
         }
         std::thread::sleep(Duration::from_mins(1));
         SLEEP_FOREVER_CHILD.complete();
+        Ok(())
+    }
+
+    #[ignore = "child test helper waiting on a local socket until released or killed"]
+    #[test]
+    fn kill_contract_child() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read as _, Write as _};
+
+        let address = std::env::var("CONTROL_SOCKET_ADDR")?;
+        let mut stream = std::net::TcpStream::connect(address)?;
+        stream.write_all(b"r")?;
+        let mut byte = [0_u8; 1];
+        let _ = stream.read(&mut byte)?;
+        let path = PathBuf::from(
+            std::env::var_os(gang_spi::SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?,
+        );
+        let report =
+            gang_spi::ActionReport::new(gang_spi::ReportedAction::ActionExited { code: 0 }, None);
+        fs::write(path, report.encode()?)?;
+        KILL_CONTRACT_CHILD.complete();
         Ok(())
     }
 
@@ -4534,6 +4555,314 @@ pub(crate) mod tests {
             let _ = stop_tx.send(());
             worker_handle.await??;
             server.abort();
+            Ok(())
+        })
+    }
+
+    struct RealKillTarget {
+        session: MockSession,
+        content: Arc<MemoryContentStore>,
+        seq: u32,
+        barrier_seq: u32,
+        active: std::collections::HashSet<AttemptId>,
+        buffered: HashMap<AttemptId, Vec<gang_testkit::kill_contract::Report>>,
+        controls: HashMap<AttemptId, tokio::net::TcpStream>,
+        pending_listeners: HashMap<AttemptId, TcpListener>,
+        seen: Vec<AttemptId>,
+    }
+
+    impl RealKillTarget {
+        fn new(session: MockSession, content: Arc<MemoryContentStore>) -> Self {
+            Self {
+                session,
+                content,
+                seq: 0,
+                barrier_seq: 0,
+                active: std::collections::HashSet::new(),
+                buffered: HashMap::new(),
+                controls: HashMap::new(),
+                pending_listeners: HashMap::new(),
+                seen: Vec::new(),
+            }
+        }
+
+        fn next_attempt_id(&mut self) -> AttemptId {
+            self.seq += 1;
+            AttemptId::try_new(format!("00000000-0000-4000-8000-00000000a{:03x}", self.seq))
+                .expect("valid attempt id")
+        }
+
+        fn next_barrier_id(&mut self) -> String {
+            self.barrier_seq += 1;
+            format!("00000000-0000-4000-8000-00000000b{:03x}", self.barrier_seq)
+        }
+
+        async fn dispatch_child(&mut self) -> (AttemptId, TcpListener) {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind control socket");
+            let addr = listener.local_addr().expect("control socket addr");
+            let (action_digest, action_bytes, cmd_bytes) = seed_action_in_store(
+                &self.content,
+                KILL_CONTRACT_CHILD,
+                vec![reapi::command::EnvironmentVariable {
+                    name: "CONTROL_SOCKET_ADDR".to_owned(),
+                    value: addr.to_string(),
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .await
+            .expect("seed kill contract action");
+            let attempt = self.next_attempt_id();
+            self.session
+                .outbound_tx
+                .send(Ok(assign_frame(
+                    attempt.as_str(),
+                    action_digest,
+                    Some(action_bytes),
+                    Some(cmd_bytes),
+                    128,
+                )
+                .expect("assign frame")))
+                .await
+                .expect("send Assign");
+            self.active.insert(attempt.clone());
+            self.seen.push(attempt.clone());
+            (attempt, listener)
+        }
+
+        fn record_frame(&mut self, kind: WorkerKind) -> Option<(AttemptId, bool)> {
+            use gang_testkit::kill_contract::{ExecutionStop, Outcome, Report};
+
+            match kind {
+                WorkerKind::Accept(accept) => {
+                    let id = AttemptId::try_new(accept.attempt).expect("valid Accept attempt id");
+                    self.buffered
+                        .entry(id.clone())
+                        .or_default()
+                        .push(Report::Accepted);
+                    Some((id, false))
+                }
+                WorkerKind::Executed(executed) => {
+                    let id =
+                        AttemptId::try_new(executed.attempt.clone()).expect("valid Executed id");
+                    let stop = match crate::worker_service::decode_executed_termination(&executed)
+                        .expect("valid Executed termination")
+                    {
+                        gang_scheduler::Termination::Exited => ExecutionStop::Exited,
+                        gang_scheduler::Termination::Cancelled => {
+                            ExecutionStop::Killed(gang_spi::KillTermination::Cancelled)
+                        }
+                        gang_scheduler::Termination::DeadlineExceeded => {
+                            ExecutionStop::Killed(gang_spi::KillTermination::DeadlineExceeded)
+                        }
+                        gang_scheduler::Termination::Killed(cause) => {
+                            panic!("unexpected resource kill in kill contract: {cause:?}")
+                        }
+                    };
+                    self.buffered
+                        .entry(id.clone())
+                        .or_default()
+                        .push(Report::Executed(stop));
+                    Some((id, false))
+                }
+                WorkerKind::Completed(completed) => {
+                    let id = AttemptId::try_new(completed.attempt).expect("valid Completed id");
+                    let outcome = match completed.outcome {
+                        Some(proto::completed::Outcome::Result(_)) => Outcome::Succeeded,
+                        Some(proto::completed::Outcome::Status(status)) => {
+                            Outcome::Failed(status.code)
+                        }
+                        None => panic!("Completed for {id} missing outcome"),
+                    };
+                    self.buffered
+                        .entry(id.clone())
+                        .or_default()
+                        .push(Report::Completed(outcome));
+                    self.active.remove(&id);
+                    self.controls.remove(&id);
+                    self.pending_listeners.remove(&id);
+                    Some((id, true))
+                }
+                WorkerKind::KeepAlive(_)
+                | WorkerKind::Register(_)
+                | WorkerKind::GoingAway(_)
+                | WorkerKind::Retired(_)
+                | WorkerKind::Decline(_) => None,
+            }
+        }
+
+        async fn flush_stream_barrier(&mut self) {
+            let barrier = self.next_barrier_id();
+            self.session
+                .outbound_tx
+                .send(Ok(proto::ControllerMessage {
+                    kind: Some(ControllerKind::SetDraining(proto::SetDraining {
+                        draining: true,
+                    })),
+                }))
+                .await
+                .expect("send SetDraining(true)");
+            self.session
+                .outbound_tx
+                .send(Ok(assign_frame(
+                    &barrier,
+                    Digest::from_bytes(b"kill-contract-barrier"),
+                    None,
+                    None,
+                    0,
+                )
+                .expect("barrier assign frame")))
+                .await
+                .expect("send barrier Assign");
+            self.session
+                .outbound_tx
+                .send(Ok(proto::ControllerMessage {
+                    kind: Some(ControllerKind::SetDraining(proto::SetDraining {
+                        draining: false,
+                    })),
+                }))
+                .await
+                .expect("send SetDraining(false)");
+            loop {
+                let kind = next_non_keepalive(&mut self.session.inbound_rx)
+                    .await
+                    .expect("wait for barrier Decline");
+                if let WorkerKind::Decline(decline) = &kind
+                    && decline.attempt == barrier
+                {
+                    break;
+                }
+                let _ = self.record_frame(kind);
+            }
+        }
+    }
+
+    impl gang_testkit::kill_contract::KillTarget for RealKillTarget {
+        async fn start(&mut self) -> AttemptId {
+            use tokio::io::AsyncReadExt as _;
+
+            let (attempt, listener) = self.dispatch_child().await;
+            loop {
+                let kind = next_non_keepalive(&mut self.session.inbound_rx)
+                    .await
+                    .expect("wait for Accept");
+                match kind {
+                    WorkerKind::Accept(accept) if accept.attempt == attempt.as_str() => break,
+                    other => {
+                        let _ = self.record_frame(other);
+                    }
+                }
+            }
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .expect("child connects within 10s")
+                .expect("accept child control socket");
+            let mut ready = [0_u8; 1];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut ready))
+                .await
+                .expect("child signals readiness within 10s")
+                .expect("read child readiness byte");
+            assert_eq!(&ready, b"r");
+            self.controls.insert(attempt.clone(), stream);
+            attempt
+        }
+
+        async fn assign(&mut self) -> AttemptId {
+            let (attempt, listener) = self.dispatch_child().await;
+            self.pending_listeners.insert(attempt.clone(), listener);
+            attempt
+        }
+
+        async fn kill(&mut self, attempt: &AttemptId, reason: gang_spi::KillReason) {
+            self.session
+                .outbound_tx
+                .send(Ok(proto::ControllerMessage {
+                    kind: Some(ControllerKind::Kill(proto::Kill {
+                        attempt: attempt.as_str().to_owned(),
+                        reason: crate::actor::map_kill_reason(reason) as i32,
+                    })),
+                }))
+                .await
+                .expect("send Kill");
+        }
+
+        async fn exit(&mut self, attempt: &AttemptId) {
+            use tokio::io::AsyncWriteExt as _;
+
+            let mut stream = self
+                .controls
+                .remove(attempt)
+                .expect("running attempt has a control socket");
+            stream
+                .write_all(b"x")
+                .await
+                .expect("release child to exit cleanly");
+            let _ = stream.shutdown().await;
+        }
+
+        fn stranger(&mut self) -> AttemptId {
+            AttemptId::try_new("00000000-0000-4000-8000-00000000f000")
+                .expect("valid stranger attempt id")
+        }
+
+        async fn reports(
+            &mut self,
+            attempt: &AttemptId,
+        ) -> Vec<gang_testkit::kill_contract::Report> {
+            while self.active.contains(attempt) {
+                let kind = next_non_keepalive(&mut self.session.inbound_rx)
+                    .await
+                    .expect("wait for Completed");
+                let _ = self.record_frame(kind);
+            }
+            self.flush_stream_barrier().await;
+            self.buffered.remove(attempt).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn worker_satisfies_kill_contract() -> TestResult {
+        run_gated(async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+            spec.actions = Arc::new(ActionsConfig {
+                kill_grace: NonZeroDuration::from_millis(80),
+                ..ActionsConfig::default()
+            });
+            let content = Arc::new(MemoryContentStore::new());
+            let actions = Arc::new(MemoryActionStore::new());
+            let (controller, mut sessions) = MockController::new();
+            let (addr, server) = spawn_mock_server(controller, None).await?;
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            let worker_handle =
+                spawn_direct_worker(spec.clone(), Arc::clone(&content), actions, addr, stop_rx);
+
+            let mut session = sessions.recv().await.ok_or("missing session")?;
+            let _ = next_non_keepalive(&mut session.inbound_rx).await?;
+            session
+                .outbound_tx
+                .send(Ok(registered_frame(
+                    "inst-e5-00000000-0000-4000-8000-000000000005",
+                )))
+                .await?;
+
+            let mut target = RealKillTarget::new(session, content);
+            gang_testkit::kill_contract::kill_contract(&mut target).await;
+            let seen = target.seen.clone();
+            drop(target);
+
+            let _ = stop_tx.send(());
+            worker_handle.await??;
+            server.abort();
+            for attempt in seen {
+                assert!(
+                    !spec.work_directory.join(attempt.as_str()).exists(),
+                    "work dir for {attempt} was not retired"
+                );
+            }
             Ok(())
         })
     }

@@ -9,7 +9,9 @@ use gang_types::{
     WorkerId,
 };
 
-use crate::attempts::{AttemptKey, KillReason, PublishEvent, TerminalFailure};
+use gang_spi::KillReason;
+
+use crate::attempts::{AttemptKey, PublishEvent, TerminalFailure};
 use crate::handoff::RehomeReason;
 use crate::operations::OperationKey;
 use crate::qos::{GateAudit, PriorityTier};

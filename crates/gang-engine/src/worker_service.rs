@@ -938,6 +938,17 @@ fn parse_executed_frame(
     Ok((worker_executed, meta))
 }
 
+#[cfg(test)]
+pub(crate) fn decode_executed_termination(
+    executed: &proto::Executed,
+) -> Result<Termination, String> {
+    let attempt_id = AttemptId::try_new(executed.attempt.clone())
+        .map_err(|err| format!("Executed.attempt: {err}"))?;
+    let oom_kills = executed.usage.as_ref().map_or(0, |usage| usage.oom_kills);
+    parse_termination(executed.kill.as_ref(), &attempt_id, oom_kills)
+        .map_err(|err| format!("{err:?}"))
+}
+
 fn parse_termination(
     kill: Option<&proto::Kill>,
     attempt_id: &AttemptId,

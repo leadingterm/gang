@@ -2382,6 +2382,7 @@ dependencies = [
  "gang-config",
  "gang-reconciler",
  "gang-spi",
+ "gang-testkit",
  "gang-types",
  "serde",
  "thiserror",

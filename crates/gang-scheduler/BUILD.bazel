@@ -2,7 +2,10 @@ load("//bazel/rust:defs.bzl", "workspace_rust_library")
 
 workspace_rust_library(
     name = "gang_scheduler",
-    dev_deps = ["//crates/gang-reconciler:gang_reconciler"],
+    dev_deps = [
+        "//crates/gang-reconciler:gang_reconciler",
+        "//crates/gang-testkit:gang_testkit",
+    ],
     # The simulations are CPU-bound for tens of seconds (`simulation_test` runs 40-50 s of the 60 s
     # `small` timeout alone). Next to the shard's compiles, which Bazel counts as one CPU each and
     # rustc spreads over more, one of them took more than 60 s and ejected four queue runs. Run them

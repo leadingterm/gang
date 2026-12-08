@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
-use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes, Phase};
+use gang_spi::{
+    AttemptAttribution, AttemptOutcome, ExecutionTimes, KillReason, KillTermination, Phase,
+};
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName,
     WorkerId,
@@ -79,17 +81,6 @@ pub enum DeclineReason {
     Draining,
     /// Worker is saturated by CPU pressure.
     CpuPressure,
-}
-
-/// Reason the controller asks a worker to kill an attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KillReason {
-    /// Worker failed to acknowledge `Assign` before `ack_deadline` (best-effort cleanup kill).
-    AckTimeout,
-    /// Dispatch-stamped `attempt_deadline` elapsed.
-    DeadlineExceeded,
-    /// Client cancelled the operation or dropped all watchers for `client_action_timeout`.
-    Cancelled,
 }
 
 /// Directive to send `Kill` to a worker for a specific attempt.
@@ -250,6 +241,15 @@ pub enum Termination {
     DeadlineExceeded,
     /// The worker killed it for a resource.
     Killed(KillCause),
+}
+
+impl From<KillTermination> for Termination {
+    fn from(termination: KillTermination) -> Self {
+        match termination {
+            KillTermination::Cancelled => Self::Cancelled,
+            KillTermination::DeadlineExceeded => Self::DeadlineExceeded,
+        }
+    }
 }
 
 impl Termination {

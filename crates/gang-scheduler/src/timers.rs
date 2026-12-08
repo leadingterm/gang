@@ -527,8 +527,10 @@ mod tests {
         FleetProperties, FleetSet, InstanceId, Isa, OperationName, Resources,
     };
 
+    use gang_spi::KillReason;
+
     use super::*;
-    use crate::attempts::{KillReason, TerminalFailure};
+    use crate::attempts::TerminalFailure;
     use crate::operations::OperationStage;
     use crate::operations::{AdmitOutcome, NewOperation, canonical_platform_key};
     use crate::placement::place_operation;
