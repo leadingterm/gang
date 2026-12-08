@@ -1443,6 +1443,16 @@ impl Scheduler {
             .min()
     }
 
+    /// Drains how many queued entries the placement scans evaluated since the last collection
+    /// and how each ended, per scan segment.
+    pub fn take_scan_counts(
+        &mut self,
+    ) -> impl Iterator<Item = (crate::ScanSegment, crate::ScanCounts)> + use<> {
+        [crate::ScanSegment::Head, crate::ScanSegment::Resume]
+            .into_iter()
+            .zip(self.queue.take_scan_counts())
+    }
+
     /// Drains per-tier headroom counters accumulated since the last collection, in dispatch order.
     pub fn take_headroom_events(
         &mut self,

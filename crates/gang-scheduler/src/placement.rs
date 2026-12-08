@@ -1393,6 +1393,7 @@ impl Scan<'_, '_> {
             ) {
                 Ok(worker) => worker,
                 Err(reason) => {
+                    self.queue.count_scan_entry(segment, false);
                     hold_on_block(
                         self.fleet,
                         entry,
@@ -1420,14 +1421,16 @@ impl Scan<'_, '_> {
                     continue;
                 }
             };
-            if let Some(mut assignment) = commit_operation(
+            let committed = commit_operation(
                 entry.key,
                 worker_key,
                 segment,
                 self.operations,
                 self.queue,
                 self.workers,
-            ) {
+            );
+            self.queue.count_scan_entry(segment, committed.is_some());
+            if let Some(mut assignment) = committed {
                 assignment.backfill = fill;
                 self.out.push(assignment);
             }
@@ -4371,6 +4374,40 @@ mod tests {
         assert_eq!(
             out[0].worker, preferred,
             "a scan of the fallback fleet still prefers the idle preferred worker"
+        );
+    }
+
+    /// A scan counts each entry it evaluates in the segment that evaluated it, as placed or
+    /// blocked.
+    #[test]
+    fn a_fleet_scan_counts_the_entries_each_segment_evaluates() {
+        let (mut stream, _, small) = blocked_prefix(2);
+        let placed = fleet_scan(&mut stream, 2);
+        assert_eq!(
+            placed
+                .iter()
+                .map(|assignment| assignment.operation)
+                .collect::<Vec<_>>(),
+            [small]
+        );
+        assert_eq!(
+            stream.queue.take_scan_counts(),
+            [
+                crate::ScanCounts {
+                    placed: 0,
+                    blocked: 2
+                },
+                crate::ScanCounts {
+                    placed: 1,
+                    blocked: 0
+                },
+            ],
+            "the head segment spends its budget on the two blocked entries, the resume segment places the small one"
+        );
+        assert_eq!(
+            stream.queue.take_scan_counts(),
+            [crate::ScanCounts::default(); 2],
+            "a collection drains the counts"
         );
     }
 

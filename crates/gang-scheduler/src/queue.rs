@@ -321,6 +321,17 @@ pub struct OperationQueue {
     released_backfills: Vec<WorkerKey>,
     headroom_now: Tick,
     headroom_events: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
+    scan_counts: [ScanCounts; 2],
+}
+
+/// How many queued entries one segment of the placement scans evaluated since the last
+/// collection, and how each evaluation ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanCounts {
+    /// Entries that were assigned a worker.
+    pub placed: u64,
+    /// Entries that stayed queued: blocked, or refused when the assignment was committed.
+    pub blocked: u64,
 }
 
 impl Default for OperationQueue {
@@ -335,6 +346,7 @@ impl Default for OperationQueue {
             released_backfills: Vec::new(),
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
+            scan_counts: [ScanCounts::default(); 2],
         }
     }
 }
@@ -359,6 +371,7 @@ impl OperationQueue {
             released_backfills: Vec::new(),
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
+            scan_counts: [ScanCounts::default(); 2],
         })
     }
 
@@ -942,6 +955,21 @@ impl OperationQueue {
             .iter()
             .any(|hold| hold.drain.is_some_and(|drain| drain + grace <= now));
         mem::take(&mut index.replan) || overdue
+    }
+
+    /// Counts one entry a placement scan evaluated in `segment`.
+    pub(crate) fn count_scan_entry(&mut self, segment: crate::ScanSegment, placed: bool) {
+        let counts = &mut self.scan_counts[segment as usize];
+        if placed {
+            counts.placed += 1;
+        } else {
+            counts.blocked += 1;
+        }
+    }
+
+    /// Drains the entries counted per scan segment since the last call, head segment first.
+    pub(crate) fn take_scan_counts(&mut self) -> [ScanCounts; 2] {
+        std::mem::take(&mut self.scan_counts)
     }
 
     pub(crate) fn take_headroom_events(
