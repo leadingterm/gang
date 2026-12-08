@@ -326,6 +326,67 @@ pub struct FleetCpu {
     pub observed: u64,
 }
 
+/// Partition of a fleet's unreserved (idle) capacity by why it is available or withheld.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleKind {
+    /// Unheld workers accepting assignments: genuinely free capacity.
+    Free,
+    /// Workers pinned by a headroom hold while draining for a queued head.
+    Held,
+    /// Workers blocked from assignment by drain, cordon, standby, pause, or single-use exhaustion.
+    Draining,
+}
+
+impl IdleKind {
+    /// All idle-capacity partitions in fixed emission order.
+    pub const ALL: [Self; 3] = [Self::Free, Self::Held, Self::Draining];
+
+    /// Stable metric dimension value for `kind`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Held => "held",
+            Self::Draining => "draining",
+        }
+    }
+}
+
+/// Unreserved capacity and empty-worker count for one [`IdleKind`] partition of a fleet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleSlice {
+    /// Connected workers in this partition with zero inflight attempts.
+    pub idle_workers: u64,
+    /// Unreserved CPU millicores (`ledger.free().cpu_millicores`) summed over this partition.
+    pub cpu_millicores: u64,
+    /// Unreserved memory bytes (`ledger.free().memory`) summed over this partition.
+    pub memory_bytes: u64,
+}
+
+/// Unreserved (idle) capacity and empty-worker counts for one fleet, partitioned into genuinely
+/// free, held-for-drain, and draining workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FleetIdleCapacity {
+    /// Unheld workers accepting assignments.
+    pub free: IdleSlice,
+    /// Workers pinned by a headroom hold.
+    pub held: IdleSlice,
+    /// Workers blocked from new assignments by drain/cordon/standby/pause/exhaustion.
+    pub draining: IdleSlice,
+}
+
+impl FleetIdleCapacity {
+    /// Returns the slice for `kind`.
+    #[must_use]
+    pub const fn slice(self, kind: IdleKind) -> IdleSlice {
+        match kind {
+            IdleKind::Free => self.free,
+            IdleKind::Held => self.held,
+            IdleKind::Draining => self.draining,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct TierReservation {
     total: u64,
@@ -973,6 +1034,36 @@ impl WorkerRegistry {
         total
     }
 
+    /// Partitions the unreserved (idle) CPU, memory, and completely empty worker counts of
+    /// `fleet`'s connected workers into genuinely free, held-for-drain, and draining slices.
+    #[must_use]
+    pub fn fleet_idle_capacity(
+        &self,
+        fleet: usize,
+        is_held: impl Fn(WorkerKey) -> bool,
+    ) -> FleetIdleCapacity {
+        let mut total = FleetIdleCapacity::default();
+        for &key in self.fleet_workers(fleet) {
+            let Some(worker) = self.get(key) else {
+                continue;
+            };
+            let slice = if worker.drain().blocks_assignment() || worker.is_single_use_exhausted() {
+                &mut total.draining
+            } else if is_held(key) {
+                &mut total.held
+            } else {
+                &mut total.free
+            };
+            if worker.inflight_attempts == 0 {
+                slice.idle_workers = slice.idle_workers.saturating_add(1);
+            }
+            let free = worker.ledger.free();
+            slice.cpu_millicores = slice.cpu_millicores.saturating_add(free.cpu_millicores);
+            slice.memory_bytes = slice.memory_bytes.saturating_add(free.memory.get());
+        }
+        total
+    }
+
     /// Iterates over all connected workers in ascending [`WorkerId`] order.
     pub fn workers_sorted(&self) -> impl Iterator<Item = (WorkerKey, &Worker)> {
         self.by_id
@@ -1600,5 +1691,92 @@ mod tests {
             reg.get(w).expect("w").ledger.reserved(),
             ActionResources::default()
         );
+    }
+
+    #[test]
+    fn fleet_idle_capacity_separates_free_held_and_draining_workers() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let w_free_idle = reg
+            .register(now(1), "0.3.9", false, registration("i-free-idle", 1, 16))
+            .expect("free idle");
+        let w_free_busy = reg
+            .register(now(1), "0.3.9", false, registration("i-free-busy", 2, 16))
+            .expect("free busy");
+        let w_held_idle = reg
+            .register(now(1), "0.3.9", false, registration("i-held-idle", 3, 16))
+            .expect("held idle");
+        let w_held_busy = reg
+            .register(now(1), "0.3.9", false, registration("i-held-busy", 4, 16))
+            .expect("held busy");
+        let w_draining = reg
+            .register(now(1), "0.3.9", false, registration("i-draining", 5, 16))
+            .expect("draining");
+
+        let free_req = ActionResources {
+            cpu_millicores: 4_000,
+            memory: Bytes::gib(8),
+            disk: Bytes::gib(1),
+        };
+        let held_req = ActionResources {
+            cpu_millicores: 6_000,
+            memory: Bytes::gib(10),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(w_free_busy, free_req, PriorityTier::Interactive, true)
+            .expect("assign free busy");
+        reg.commit_assignment(w_held_busy, held_req, PriorityTier::Interactive, true)
+            .expect("assign held busy");
+        let draining_instance = Arc::new(InstanceId::try_new("i-draining").expect("id"));
+        reg.set_instance_draining(0, &draining_instance, true);
+
+        let idle = reg.fleet_idle_capacity(0, |key| key == w_held_idle || key == w_held_busy);
+        let worker_mem = reg
+            .get(w_free_idle)
+            .expect("w")
+            .ledger
+            .capacity()
+            .memory
+            .get();
+
+        assert_eq!(
+            idle.free,
+            IdleSlice {
+                idle_workers: 1,
+                cpu_millicores: 16_000 + 12_000,
+                memory_bytes: worker_mem + (worker_mem - Bytes::gib(8).get()),
+            }
+        );
+        assert_eq!(
+            idle.held,
+            IdleSlice {
+                idle_workers: 1,
+                cpu_millicores: 16_000 + 10_000,
+                memory_bytes: worker_mem + (worker_mem - Bytes::gib(10).get()),
+            }
+        );
+        assert_eq!(
+            idle.draining,
+            IdleSlice {
+                idle_workers: 1,
+                cpu_millicores: 16_000,
+                memory_bytes: worker_mem,
+            }
+        );
+
+        let cpu = reg.fleet_cpu(0);
+        assert_eq!(
+            cpu.reserved
+                + idle.free.cpu_millicores
+                + idle.held.cpu_millicores
+                + idle.draining.cpu_millicores,
+            cpu.capacity,
+            "reserved plus partitioned idle CPU must conserve physical fleet capacity"
+        );
+        assert_eq!(
+            reg.fleet_idle_capacity(7, |_| false),
+            FleetIdleCapacity::default()
+        );
+        let _ = w_draining;
     }
 }

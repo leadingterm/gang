@@ -3197,4 +3197,56 @@ mod tests {
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_by_pending_operation_logs_its_holder() {
+        capture_operation_logs();
+        let (handle, task, _clock) = controller_with_policy(patient_policy());
+        let mut worker = handle
+            .register_worker(worker_reg("i-held", 8))
+            .await
+            .expect("register");
+
+        let _running = handle
+            .execute(ExecuteSpec {
+                request: sized_request("operations/hb-run", 6),
+                ..execute_from_client("hb", "operations/hb-run", b"hb-run", 100)
+            })
+            .await
+            .expect("execute running");
+        next_assign(&mut worker).await;
+
+        let holder = handle
+            .execute(ExecuteSpec {
+                request: sized_request("operations/hb-gate", 8),
+                ..execute_from_client("hb", "operations/hb-gate", b"hb-gate", 250)
+            })
+            .await
+            .expect("execute gate");
+        let waiting = handle
+            .execute(ExecuteSpec {
+                request: sized_request("operations/hb-wait", 1),
+                ..execute_from_client("hb", "operations/hb-wait", b"hb-wait", 100)
+            })
+            .await
+            .expect("execute waiting");
+        sync(&handle).await;
+
+        let pending = logged("hb", "pending")
+            .into_iter()
+            .find(|event| {
+                event
+                    .get("operation")
+                    .is_some_and(|op| op == waiting.name().as_str())
+            })
+            .expect("pending line for held_by waiter");
+        assert_eq!(pending.get("reason").map(String::as_str), Some("held_by"));
+        assert_eq!(
+            pending.get("holder").map(String::as_str),
+            Some(holder.name().as_str())
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
 }

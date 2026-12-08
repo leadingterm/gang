@@ -3966,6 +3966,83 @@ mod tests {
         assert_eq!(cpu(&probe, "reserved"), Some(3_000));
     }
 
+    fn idle_gauge(probe: &Probe, metric: &str, kind: &str) -> Option<u64> {
+        probe.gauge(
+            &format!("gang.scheduler.{metric}.idle"),
+            &[("fleet", "small"), ("kind", kind)],
+        )
+    }
+
+    #[test]
+    fn fleet_idle_gauges_separate_held_capacity_from_genuinely_free_capacity() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy::default());
+        let probe = probed(&mut actor);
+        let w1 = register_instance(&mut actor, "i-idle-1", 1, false, None);
+        let _w2 = register_instance(&mut actor, "i-idle-2", 2, false, None);
+        let worker_mem = actor
+            .scheduler
+            .workers()
+            .get(w1.key)
+            .expect("w1")
+            .ledger
+            .capacity()
+            .memory
+            .get();
+
+        // Both workers start idle and unheld: 16,000 mc and 2 * worker_mem genuinely free.
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        assert_eq!(idle_gauge(&probe, "cpu", "free"), Some(16_000));
+        assert_eq!(idle_gauge(&probe, "memory", "free"), Some(worker_mem * 2));
+        assert_eq!(idle_gauge(&probe, "workers", "free"), Some(2));
+        assert_eq!(idle_gauge(&probe, "cpu", "held"), Some(0));
+
+        // Place one 6-core action on each worker (leaving 2 cores free on each), then queue an
+        // 8-core Gate action which holds one worker to drain while leaving the other unheld.
+        for name in ["operations/run-1", "operations/run-2"] {
+            let mut spec = execute_spec(name, 100);
+            spec.request
+                .platform_properties
+                .insert(property::CPU_MILLICORES.to_owned(), "6000".to_owned());
+            let _ = submit(&mut actor, spec).expect("running admitted");
+        }
+        let running_mem = actor
+            .scheduler
+            .workers()
+            .get(w1.key)
+            .expect("w1")
+            .ledger
+            .reserved()
+            .memory
+            .get();
+        let mut gate = execute_spec("operations/gate-holder", 250);
+        gate.request
+            .platform_properties
+            .insert(property::CPU_MILLICORES.to_owned(), "8000".to_owned());
+        let _gate = submit(&mut actor, gate).expect("gate admitted");
+
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        let expected_free_mem = worker_mem - running_mem;
+        assert_eq!(
+            idle_gauge(&probe, "cpu", "held"),
+            Some(2_000),
+            "held worker's unreserved CPU is reported under kind=held, not kind=free"
+        );
+        assert_eq!(
+            idle_gauge(&probe, "cpu", "free"),
+            Some(2_000),
+            "unheld worker's unreserved CPU stays genuinely free"
+        );
+        assert_eq!(
+            idle_gauge(&probe, "memory", "held"),
+            Some(expected_free_mem)
+        );
+        assert_eq!(
+            idle_gauge(&probe, "memory", "free"),
+            Some(expected_free_mem)
+        );
+        assert_eq!(idle_gauge(&probe, "workers", "free"), Some(0));
+    }
+
     #[test]
     fn attribution_starts_the_next_queue_phase_at_preemption_requeue() {
         let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy {
