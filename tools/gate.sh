@@ -5,10 +5,11 @@
 # Run these harnesses sequentially: coverage matches CI, without launching sixteen
 # independent harness jobs together on one bounded host.
 # ARM, cross and macOS validation run separately in the merge queue.
-# Usage: GANG_CONTROLLER_BINARY=<qualified-same-commit-ARM64-static-gang> nix develop -c tools/gate.sh
+# Usage: GANG_CONTROLLER_BINARY=<qualified-same-commit-ARM64-static-gang> tools/gate.sh [--list-e2e]  (enters the devShell itself)
 # The binary must be a readable file; --list-e2e does not require it.
 # BAZEL names the Bazel command (default: the devShell's `bazel`).
 set -euo pipefail
+. "$(dirname "$0")/devshell.sh"
 cd "$(dirname "$0")/.."
 if (($# > 1)) || { (($# == 1)) && [[ $1 != --list-e2e ]]; }; then
   echo "usage: tools/gate.sh [--list-e2e]" >&2

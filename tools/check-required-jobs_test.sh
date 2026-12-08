@@ -473,9 +473,11 @@ expect failure 'a private mirror cannot skip anything else' release skipped true
 expect failure 'a failed macOS job fails a private mirror too' release failure true "$mirror"
 
 # Run the real local gate against a copied workflow; lint must never run in list mode.
+# The scratch repo stands in for a devShell checkout, so gate.sh must not re-enter nix develop here.
+export IN_NIX_SHELL=selftest
 local_gate="$scratch/local-gate"
 mkdir -p "$local_gate/tools" "$local_gate/.github/workflows"
-cp "$script_dir/gate.sh" "$local_gate/tools/gate.sh"
+cp "$script_dir/gate.sh" "$script_dir/devshell.sh" "$local_gate/tools/"
 cp "$e2e_workflow" "$local_gate/.github/workflows/e2e.yml"
 cat >"$local_gate/tools/lint.sh" <<'EOF'
 #!/usr/bin/env bash

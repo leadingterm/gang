@@ -42,7 +42,10 @@ sh_test(
     size = "small",
     timeout = "short",
     srcs = ["tools/check-opentofu-tests_test.sh"],
-    data = ["tools/check-opentofu-tests.sh"],
+    data = [
+        "tools/check-opentofu-tests.sh",
+        "tools/devshell.sh",
+    ],
     env = {"GUARD_SCRIPT": "$(rootpath tools/check-opentofu-tests.sh)"},
 )
 

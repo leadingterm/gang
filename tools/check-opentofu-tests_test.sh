@@ -12,6 +12,7 @@ run_case() {
   local dir="$TEST_TMPDIR/$name" command_path status
   mkdir -p "$dir/tools" "$dir/infra/example/tests" "$dir/bin"
   cp "$guard" "$dir/tools/check-opentofu-tests.sh"
+  cp "$(dirname "$guard")/devshell.sh" "$dir/tools/devshell.sh"
   chmod +x "$dir/tools/check-opentofu-tests.sh"
   : >"$dir/infra/example/tests/nested.tftest.hcl"
   : >"$dir/infra/example/root.tftest.hcl"

@@ -49,13 +49,33 @@ for file in "$@"; do
   fi
 done
 
+script_runs_bazel() {
+  local code=$1
+  local tokens=$'"?(\\$\\{(BAZEL|bazel)(:?-bazel)?\\}|\\$(BAZEL|bazel))"?|bazel'
+  local assignment var
+  while IFS= read -r assignment; do
+    var=${assignment%%=*}
+    var=${var##*[[:space:];&|({]}
+    if [[ -n $var && $var != BAZEL && $var != bazel ]]; then
+      tokens+="|\"?(\\\$\\{${var}(:?-bazel)?\\}|\\\$${var})\"?"
+    fi
+  done < <(grep -Eo '(^|[[:space:];&|({])[A-Za-z_][A-Za-z0-9_]*=["'\'']?(\$\{?(BAZEL|bazel)(:?-bazel)?\}?|bazel|\$\(command[[:space:]]+-v[[:space:]]+("?\$\{?(BAZEL|bazel)(:?-bazel)?\}?"?|bazel)\))["'\'']?([[:space:]]|$|[;&|)])' <<<"$code" || true)
+  local cmd_re="(^|[;&|({]|\\\$\\()[[:space:]]*((if|then|elif|else|do)[[:space:]]+)?(![[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*=[^[:space:];&|()]*[[:space:]]+)*((exec|command|bash)[[:space:]]+|(env|timeout)([[:space:]]+[^[:space:];&|()]+)*[[:space:]]+)?($tokens)([[:space:]]|\$)"
+  grep -Eq "$cmd_re" <<<"$code"
+}
+
 shopt -s nullglob
 for path in "$root"/tools/*.sh "$root"/infra/scripts/*.sh; do
   [[ $path == *_test.sh || $path == */devshell.sh ]] && continue
   code=$(grep -vE '^[[:space:]]*(#|$)' "$path" || true)
-  if grep -Eq '(^|[;&|(!]|\$\()[[:space:]]*(exec[[:space:]]+|bash[[:space:]]+)?("?\$\{BAZEL:-bazel\}"?|bazel)([[:space:]]|$)' <<<"$code" &&
+  if script_runs_bazel "$code" &&
     ! grep -Eq '^[[:space:]]*(\.|source)[[:space:]]+.*devshell\.sh' <<<"$code"; then
-    echo "${path#"$root"/}: runs bazel without entering the devShell; start it with: . \"\$(dirname \"\$0\")/devshell.sh\"" >&2
+    rel=${path#"$root"/}
+    hint=$'. "$(dirname "$0")/devshell.sh"'
+    if [[ $rel == infra/scripts/* ]]; then
+      hint=$'. "$(dirname "$0")/../../tools/devshell.sh"'
+    fi
+    echo "$rel: runs bazel without entering the devShell; start it with: $hint" >&2
     status=1
   fi
 done
