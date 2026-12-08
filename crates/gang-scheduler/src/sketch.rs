@@ -3,10 +3,10 @@
 //!
 //! A pure, single-owner state machine for resource sampling.
 //! A sample counts for between half a window and a whole one (two half-window histograms per
-//! entry). An operation contributes one memory and one disk sample to its key: the peak a kill
-//! reached as a lower bound, raised by any larger peak its later attempts measure (see
-//! [`OperationPeaks`]). Cancelled and deadline-stopped attempts teach CPU only. Command keys stay
-//! on probation until their second sighting or a kill.
+//! entry), weighted by `2^(-age / history_half_life)`. An operation contributes one memory and
+//! one disk sample to its key: the peak a kill reached as a lower bound, raised by any larger
+//! peak its later attempts measure (see [`OperationPeaks`]). Cancelled and deadline-stopped
+//! attempts teach nothing. Command keys stay on probation until their second sighting or a kill.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -32,9 +32,54 @@ const CPU_BASE_MILLICORES: u64 = 250;
 /// one saturating bucket.
 pub const CPU_HIST_BUCKETS: usize = 43;
 
-/// Generation of the resource-history sampler carried in resource snapshots and records; a
-/// mismatch discards the stored resource history. Duration history has its own generation.
-pub const RESOURCE_GENERATION: u32 = 4;
+/// Per-dimension sampler generations carried in resource snapshots and records.
+///
+/// Changing one dimension's generation clears only that dimension on restore while preserving
+/// the others; duration history has its own generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceGenerations {
+    /// Generation of learned CPU histograms and maxima.
+    pub cpu: u32,
+    /// Generation of learned memory histograms and maxima.
+    pub memory: u32,
+    /// Generation of learned disk histograms and maxima.
+    pub disk: u32,
+}
+
+impl ResourceGenerations {
+    /// Current sampler generations for CPU, memory, and disk.
+    pub const CURRENT: Self = Self {
+        cpu: 4,
+        memory: 4,
+        disk: 4,
+    };
+
+    /// Uniform generations mapped from a legacy single-generation v5 header.
+    #[must_use]
+    pub const fn uniform(generation: u32) -> Self {
+        Self {
+            cpu: generation,
+            memory: generation,
+            disk: generation,
+        }
+    }
+
+    /// Whether at least one dimension matches `expected`.
+    #[must_use]
+    pub const fn any_matches(self, expected: Self) -> bool {
+        self.cpu == expected.cpu || self.memory == expected.memory || self.disk == expected.disk
+    }
+}
+
+impl std::fmt::Display for ResourceGenerations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cpu={}/memory={}/disk={}",
+            self.cpu, self.memory, self.disk
+        )
+    }
+}
 
 /// Fixed byte charge for an entry and its map/`Arc` bookkeeping.
 pub const ENTRY_BYTES: u64 = (size_of::<Entry>() + size_of::<SketchKey>() + 160 + 256) as u64;
@@ -60,11 +105,111 @@ pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 128 << 20;
 /// Default retention window in days.
 pub const DEFAULT_WINDOW_DAYS: u64 = 7;
 
+/// Default recency half-life in hours.
+pub const DEFAULT_HALF_LIFE_HOURS: u64 = 24;
+
 /// Default reservation headroom percentage.
 pub const DEFAULT_HEADROOM_PERCENT: u64 = 20;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"NLHS";
-const SNAPSHOT_VERSION: u8 = 5;
+const SNAPSHOT_VERSION_V5: u8 = 5;
+const SNAPSHOT_VERSION: u8 = 6;
+
+/// Fractional-half-life quantization steps: `WEIGHT_TABLE[j] = round(2^32 * 2^(j / 64))`.
+///
+/// Every fresh weight lies in `[2^32, 2^33)`, so one `u64` bucket holds over `2^31 - 1`
+/// fresh-equivalent samples per half-window before saturating, and at the configured maximum of
+/// 31 half-lives per window every retained sample weighs at least `2^32 >> 31 = 2`.
+const WEIGHT_STEPS: u64 = 64;
+const WEIGHT_TABLE: [u64; 64] = [
+    4_294_967_296,
+    4_341_736_423,
+    4_389_014_833,
+    4_436_808_071,
+    4_485_121_744,
+    4_533_961_517,
+    4_583_333_121,
+    4_633_242_347,
+    4_683_695_048,
+    4_734_697_143,
+    4_786_254_615,
+    4_838_373_510,
+    4_891_059_943,
+    4_944_320_094,
+    4_998_160_210,
+    5_052_586_606,
+    5_107_605_667,
+    5_163_223_846,
+    5_219_447_668,
+    5_276_283_726,
+    5_333_738_689,
+    5_391_819_295,
+    5_450_532_358,
+    5_509_884_764,
+    5_569_883_475,
+    5_630_535_530,
+    5_691_848_042,
+    5_753_828_203,
+    5_816_483_285,
+    5_879_820_635,
+    5_943_847_684,
+    6_008_571_941,
+    6_074_001_000,
+    6_140_142_534,
+    6_207_004_303,
+    6_274_594_148,
+    6_342_919_999,
+    6_411_989_869,
+    6_481_811_861,
+    6_552_394_164,
+    6_623_745_059,
+    6_695_872_913,
+    6_768_786_189,
+    6_842_493_438,
+    6_917_003_306,
+    6_992_324_534,
+    7_068_465_956,
+    7_145_436_504,
+    7_223_245_206,
+    7_301_901_189,
+    7_381_413_680,
+    7_461_792_005,
+    7_543_045_592,
+    7_625_183_973,
+    7_708_216_783,
+    7_792_153_760,
+    7_877_004_752,
+    7_962_779_710,
+    8_049_488_696,
+    8_137_141_881,
+    8_225_749_546,
+    8_315_322_086,
+    8_405_870_007,
+    8_497_403_930,
+];
+
+fn step_index(now_s: u64, half_life_s: u64) -> usize {
+    let rem = u128::from(now_s % half_life_s);
+    let idx = (rem * u128::from(WEIGHT_STEPS)) / u128::from(half_life_s);
+    usize::try_from(idx).unwrap_or(0)
+}
+
+/// Fixed-point unit weight `TABLE[j(now_s)]` for a sample at `now_s` relative to its own
+/// half-life epoch.
+fn unit_weight(now_s: u64, half_life_s: u64) -> u64 {
+    WEIGHT_TABLE[step_index(now_s, half_life_s)]
+}
+
+/// Weight of a sample recorded at `at_s` relative to reference epoch `ref_epoch` (`at_s / h <=
+/// ref_epoch`). Samples older than 63 half-lives weigh 0.
+fn sample_weight(at_s: u64, ref_epoch: u64, half_life_s: u64) -> u64 {
+    let epoch = at_s / half_life_s;
+    let shift = ref_epoch.saturating_sub(epoch);
+    u32::try_from(shift)
+        .ok()
+        .and_then(|bits| unit_weight(at_s, half_life_s).checked_shr(bits))
+        .unwrap_or(0)
+}
 
 /// An `O(1)` bounded `LRU` map backed by an index-linked list and a `HashMap`.
 #[derive(Debug, Clone)]
@@ -358,15 +503,15 @@ pub enum SketchError {
         /// Version byte found in the header.
         version: u8,
     },
-    /// The sampler generation does not match [`RESOURCE_GENERATION`].
+    /// No dimension's sampler generation matches [`ResourceGenerations::CURRENT`].
     #[error(
-        "resource sketch snapshot: incompatible sampler generation {found} (expected {expected})"
+        "resource sketch snapshot: incompatible sampler generations {found} (expected {expected})"
     )]
     IncompatibleSampler {
-        /// Sampler generation in the snapshot.
-        found: u32,
-        /// Current sampler generation.
-        expected: u32,
+        /// Sampler generations in the snapshot.
+        found: ResourceGenerations,
+        /// Current sampler generations.
+        expected: ResourceGenerations,
     },
     /// The encoded entry count exceeds the caller's budget or payload bounds.
     #[error("resource sketch snapshot: entry count exceeds budget or payload")]
@@ -654,13 +799,25 @@ impl CpuHist {
         CPU_EDGES.partition_point(|&edge| edge <= millicores)
     }
 
-    /// Records one observation into its bucket.
-    pub fn add(&mut self, millicores: u64) {
+    /// Records one weighted observation into its bucket (saturating).
+    pub fn add(&mut self, millicores: u64, weight: u64) {
         let bucket = &mut self.0[Self::bucket(millicores)];
-        *bucket = bucket.saturating_add(1);
+        *bucket = bucket.saturating_add(weight);
     }
 
-    /// Returns the total sample count across all buckets.
+    fn decay(&mut self, bits: Option<u32>) {
+        for weight in &mut self.0 {
+            *weight = bits.and_then(|s| weight.checked_shr(s)).unwrap_or(0);
+        }
+    }
+
+    fn scale(&mut self, unit: u64) {
+        for weight in &mut self.0 {
+            *weight = weight.saturating_mul(unit);
+        }
+    }
+
+    /// Returns the total weight across all buckets.
     #[must_use]
     pub fn total(&self) -> u64 {
         self.0.iter().fold(0_u64, |sum, &n| sum.saturating_add(n))
@@ -708,19 +865,31 @@ impl Hist {
         exponent.min(HIST_BUCKETS - 1)
     }
 
-    /// Records one observation into its log2 bucket.
-    pub fn add(&mut self, value: u64) {
+    /// Records one weighted observation into its log2 bucket (saturating).
+    pub fn add(&mut self, value: u64, weight: u64) {
         let bucket = &mut self.0[Self::bucket(value)];
-        *bucket = bucket.saturating_add(1);
+        *bucket = bucket.saturating_add(weight);
     }
 
-    /// Removes one observation of `value` from its log2 bucket.
-    fn remove(&mut self, value: u64) {
+    /// Subtracts `weight` of an observation of `value` from its log2 bucket (saturating).
+    fn remove(&mut self, value: u64, weight: u64) {
         let bucket = &mut self.0[Self::bucket(value)];
-        *bucket = bucket.saturating_sub(1);
+        *bucket = bucket.saturating_sub(weight);
     }
 
-    /// Returns the total sample count across all buckets.
+    fn decay(&mut self, bits: Option<u32>) {
+        for weight in &mut self.0 {
+            *weight = bits.and_then(|s| weight.checked_shr(s)).unwrap_or(0);
+        }
+    }
+
+    fn scale(&mut self, unit: u64) {
+        for weight in &mut self.0 {
+            *weight = weight.saturating_mul(unit);
+        }
+    }
+
+    /// Returns the total weight across all buckets.
     #[must_use]
     pub fn total(&self) -> u64 {
         self.0.iter().fold(0_u64, |sum, &n| sum.saturating_add(n))
@@ -761,6 +930,29 @@ pub struct Half {
     pub max_cpu_millicores: u64,
     /// Exact maximum disk peak in `KiB`.
     pub max_disk_kb: u64,
+}
+
+impl Half {
+    fn decay(&mut self, bits: Option<u32>) {
+        self.memory.decay(bits);
+        self.cpu.decay(bits);
+        self.disk.decay(bits);
+    }
+
+    fn scale(&mut self, unit: u64) {
+        self.memory.scale(unit);
+        self.cpu.scale(unit);
+        self.disk.scale(unit);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.max_memory_kb == 0
+            && self.max_cpu_millicores == 0
+            && self.max_disk_kb == 0
+            && self.memory.total() == 0
+            && self.cpu.total() == 0
+            && self.disk.total() == 0
+    }
 }
 
 /// Learned measurements for one key across two half-windows.
@@ -845,12 +1037,13 @@ pub struct OperationPeaks {
     disk: Contribution,
 }
 
-/// One sample an operation contributed: its value, the half-window period holding it and the
+/// One sample an operation contributed: its value, its observation timestamp in Unix seconds
+/// (which names both its half-window period `at / half_s` and its decayed weight), and the
 /// identity of the entry it went to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Contribution {
     kb: u64,
-    period: u64,
+    at: u64,
     lineage: u64,
 }
 
@@ -1080,6 +1273,7 @@ pub struct ResourceSketch {
     hasher: BuildHasherDefault<DefaultHasher>,
     policy: Policy,
     window: Duration,
+    half_life: Duration,
     budget: Budget,
 }
 
@@ -1088,6 +1282,7 @@ impl std::fmt::Debug for ResourceSketch {
         f.debug_struct("ResourceSketch")
             .field("budget", &self.budget)
             .field("window", &self.window)
+            .field("half_life", &self.half_life)
             .field("shards", &self.shards.len())
             .field("stats", &self.stats())
             .finish_non_exhaustive()
@@ -1101,17 +1296,23 @@ fn cache(capacity: usize) -> LruMap<SketchKey, Entry> {
 impl ResourceSketch {
     /// Creates a new sketch using the default [`SHARDS`] count.
     #[must_use]
-    pub fn new(policy: Policy, budget: Budget, window: Duration) -> Self {
-        Self::with_shards(policy, budget, window, SHARDS)
+    pub fn new(policy: Policy, budget: Budget, window: Duration, half_life: Duration) -> Self {
+        Self::with_shards(policy, budget, window, half_life, SHARDS)
     }
 
     /// Creates a sketch distributed across `shards` (clamped to `1..=SHARDS` and the minimum
     /// family capacity). Passing `1` yields a single deterministic `LRU` order.
     #[must_use]
-    pub fn with_shards(policy: Policy, budget: Budget, window: Duration, shards: usize) -> Self {
+    pub fn with_shards(
+        policy: Policy,
+        budget: Budget,
+        window: Duration,
+        half_life: Duration,
+        shards: usize,
+    ) -> Self {
         let tuning = SiblingHistoryTuning::default();
         let siblings = SiblingIndex::new(tuning, tuning.max_bytes().as_u64());
-        Self::with_index(policy, budget, window, shards, siblings)
+        Self::with_index(policy, budget, window, half_life, shards, siblings)
     }
 
     pub(crate) fn for_actions(policy: Policy, actions: &ActionsConfig) -> Self {
@@ -1123,6 +1324,7 @@ impl ResourceSketch {
             policy,
             budget,
             actions.history_window.get(),
+            actions.history_half_life.get(),
             SHARDS,
             SiblingIndex::new(tuning, allowance),
         )
@@ -1132,6 +1334,7 @@ impl ResourceSketch {
         policy: Policy,
         budget: Budget,
         window: Duration,
+        half_life: Duration,
         shards: usize,
         siblings: SiblingIndex,
     ) -> Self {
@@ -1169,6 +1372,7 @@ impl ResourceSketch {
             hasher: BuildHasherDefault::default(),
             policy,
             window,
+            half_life,
             budget,
         }
     }
@@ -1187,6 +1391,11 @@ impl ResourceSketch {
         self.window.as_secs()
     }
 
+    const fn half_life_s(&self) -> u64 {
+        let secs = self.half_life.as_secs();
+        if secs == 0 { 1 } else { secs }
+    }
+
     /// Returns the shaping policy.
     #[must_use]
     pub const fn policy(&self) -> &Policy {
@@ -1203,6 +1412,12 @@ impl ResourceSketch {
     #[must_use]
     pub const fn window(&self) -> Duration {
         self.window
+    }
+
+    /// Returns the recency half-life.
+    #[must_use]
+    pub const fn half_life(&self) -> Duration {
+        self.half_life
     }
 
     /// Removes all learned entries and probation while retaining cumulative statistics.
@@ -1313,6 +1528,7 @@ impl ResourceSketch {
     ) -> bool {
         let family = key.family();
         let window_s = self.window_s();
+        let half_life_s = self.half_life_s();
         let inner = self.shard_mut(&key);
         if let SketchKey::Command { digest } = &key
             && !inner.families[family.index()].contains(&key)
@@ -1334,7 +1550,7 @@ impl ResourceSketch {
         let Some(entry) = entry else {
             return false;
         };
-        entry.record(observation, window_s, peaks);
+        entry.record(observation, window_s, half_life_s, peaks);
         true
     }
 
@@ -1418,30 +1634,37 @@ impl ResourceSketch {
         dropped
     }
 
+    /// Visits all live entries, least recently used first within each shard and family, without
+    /// cloning.
+    pub(crate) fn for_each_live_entry(
+        &self,
+        now_s: u64,
+        mut visit: impl FnMut(&SketchKey, &Entry),
+    ) {
+        let cutoff = now_s.saturating_sub(self.window_s());
+        for inner in &self.shards {
+            for map in &inner.families {
+                for (key, entry) in map.iter_rev() {
+                    if entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff) {
+                        visit(key, entry);
+                    }
+                }
+            }
+        }
+    }
+
     /// Captures all live entries, least recently used first within each shard and family, without
     /// their transient identities.
     #[must_use]
     pub fn snapshot(&self, now_s: u64) -> Snapshot {
-        let cutoff = now_s.saturating_sub(self.window_s());
         let mut entries = Vec::new();
-        for inner in &self.shards {
-            for family in Family::ALL {
-                let map = &inner.families[family.index()];
-                entries.extend(
-                    map.iter_rev()
-                        .filter(|(_, entry)| {
-                            entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff)
-                        })
-                        .map(|(key, entry)| {
-                            let mut entry = entry.clone();
-                            entry.lineage = 0;
-                            (key.clone(), entry)
-                        }),
-                );
-            }
-        }
+        self.for_each_live_entry(now_s, |key, entry| {
+            let mut entry = entry.clone();
+            entry.lineage = 0;
+            entries.push((key.clone(), entry));
+        });
         Snapshot {
-            sampler_generation: RESOURCE_GENERATION,
+            generations: ResourceGenerations::CURRENT,
             written_at_s: now_s,
             entries,
         }
@@ -1450,7 +1673,7 @@ impl ResourceSketch {
     /// Upper bound in bytes on an encoded [`Snapshot`] produced by this sketch.
     #[must_use]
     pub const fn snapshot_byte_limit(&self) -> u64 {
-        25 + (self.budget.target + self.budget.mnemonic + self.budget.command) as u64 * ENTRY_BYTES
+        33 + (self.budget.target + self.budget.mnemonic + self.budget.command) as u64 * ENTRY_BYTES
     }
 
     /// Encodes all live entries directly into the `NLHS` binary format.
@@ -1458,26 +1681,13 @@ impl ResourceSketch {
     pub fn encode_snapshot(&self, now_s: u64) -> Vec<u8> {
         let limit = self.snapshot_byte_limit();
         let mut bytes = Vec::with_capacity(usize::try_from(limit).unwrap_or(usize::MAX));
-        let header = Snapshot {
-            sampler_generation: RESOURCE_GENERATION,
-            written_at_s: now_s,
-            entries: Vec::new(),
-        }
-        .encode();
-        bytes.extend_from_slice(&header);
-        let cutoff = now_s.saturating_sub(self.window_s());
+        Snapshot::encode_header_into(&mut bytes, ResourceGenerations::CURRENT, now_s, 0);
         let mut count = 0_u64;
-        for inner in &self.shards {
-            for map in &inner.families {
-                for (key, entry) in map.iter_rev() {
-                    if entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff) {
-                        encode_entry(&mut bytes, key, entry);
-                        count += 1;
-                    }
-                }
-            }
-        }
-        bytes[17..25].copy_from_slice(&count.to_le_bytes());
+        self.for_each_live_entry(now_s, |key, entry| {
+            encode_entry(&mut bytes, key, entry);
+            count += 1;
+        });
+        bytes[25..33].copy_from_slice(&count.to_le_bytes());
         bytes
     }
 
@@ -1494,25 +1704,39 @@ impl ResourceSketch {
         bytes
     }
 
-    /// Restores non-expired entries from `snapshot` without overwriting existing entries.
+    /// Restores non-expired entries from `snapshot` without overwriting existing entries, clearing
+    /// any dimension whose sampler generation does not match [`ResourceGenerations::CURRENT`].
     ///
     /// Returns the number of newly loaded entries.
     ///
     /// # Errors
     ///
-    /// Returns [`SketchError::IncompatibleSampler`] if `snapshot.sampler_generation` does not
-    /// match [`RESOURCE_GENERATION`].
+    /// Returns [`SketchError::IncompatibleSampler`] if none of `snapshot.generations` match
+    /// [`ResourceGenerations::CURRENT`].
     pub fn load(&mut self, snapshot: Snapshot, now_s: u64) -> Result<usize, SketchError> {
-        if snapshot.sampler_generation != RESOURCE_GENERATION {
+        self.load_for_generations(snapshot, now_s, ResourceGenerations::CURRENT)
+    }
+
+    pub(crate) fn load_for_generations(
+        &mut self,
+        snapshot: Snapshot,
+        now_s: u64,
+        expected: ResourceGenerations,
+    ) -> Result<usize, SketchError> {
+        if !snapshot.generations.any_matches(expected) {
             return Err(SketchError::IncompatibleSampler {
-                found: snapshot.sampler_generation,
-                expected: RESOURCE_GENERATION,
+                found: snapshot.generations,
+                expected,
             });
         }
         let cutoff = now_s.saturating_sub(self.window_s());
         let mut loaded = 0_usize;
-        for (key, entry) in snapshot.entries {
+        for (key, mut entry) in snapshot.entries {
             if !entry.seeded && entry.last_seen_s < cutoff {
+                continue;
+            }
+            entry.retain_matching_generations(snapshot.generations, expected);
+            if !entry.seeded && entry.is_empty() {
                 continue;
             }
             let candidate = (!entry.seeded && entry.max_cpu_millicores() > 0).then(|| key.clone());
@@ -1580,7 +1804,7 @@ impl Entry {
             1 => (&empty, self.current.max_cpu_millicores),
             _ => return None,
         };
-        (self.current.cpu.total() + previous.total() > 0).then(|| {
+        (self.current.cpu.total() > 0 || previous.total() > 0).then(|| {
             percentile_capped(
                 self.current
                     .cpu
@@ -1622,17 +1846,66 @@ impl Entry {
         self.current.disk.p95_upper_with(&self.previous.disk)
     }
 
-    /// Total memory samples retained across both half-windows.
+    /// Total memory weight retained across both half-windows (test-only).
+    #[cfg(test)]
     #[must_use]
-    pub fn memory_samples(&self) -> u64 {
+    pub(crate) fn memory_weight(&self) -> u64 {
         self.current
             .memory
             .total()
             .saturating_add(self.previous.memory.total())
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.current.is_empty() && self.previous.is_empty()
+    }
+
+    /// Clears only the dimensions whose sampler generation does not match `expected`.
+    pub(crate) fn retain_matching_generations(
+        &mut self,
+        found: ResourceGenerations,
+        expected: ResourceGenerations,
+    ) {
+        for half in [&mut self.current, &mut self.previous] {
+            if found.cpu != expected.cpu {
+                half.cpu = CpuHist::default();
+                half.max_cpu_millicores = 0;
+            }
+            if found.memory != expected.memory {
+                half.memory = Hist::default();
+                half.max_memory_kb = 0;
+            }
+            if found.disk != expected.disk {
+                half.disk = Hist::default();
+                half.max_disk_kb = 0;
+            }
+        }
+    }
+
     fn half_s(window_s: u64) -> u64 {
         (window_s / 2).max(1)
+    }
+
+    fn half_for_period(&mut self, period: u64) -> Option<&mut Half> {
+        match self.period.checked_sub(period) {
+            Some(0) => Some(&mut self.current),
+            Some(1) => Some(&mut self.previous),
+            _ => None,
+        }
+    }
+
+    /// Advances the reference epoch and `last_seen_s` to `now_s`, shifting retained bucket
+    /// weights right by the number of whole half-lives elapsed.
+    fn advance(&mut self, now_s: u64, half_life_s: u64) {
+        let old_epoch = self.last_seen_s / half_life_s;
+        let new_epoch = now_s / half_life_s;
+        let shift = new_epoch.saturating_sub(old_epoch);
+        if shift > 0 {
+            let bits = u32::try_from(shift).ok();
+            self.current.decay(bits);
+            self.previous.decay(bits);
+        }
+        self.last_seen_s = self.last_seen_s.max(now_s);
     }
 
     /// Rotates half-windows to `now_s`. Seeded entries are left intact until their first real
@@ -1653,22 +1926,40 @@ impl Entry {
         }
     }
 
-    fn record(&mut self, observation: &Observation, window_s: u64, peaks: &mut OperationPeaks) {
+    fn record(
+        &mut self,
+        observation: &Observation,
+        window_s: u64,
+        half_life_s: u64,
+        peaks: &mut OperationPeaks,
+    ) {
         if self.seeded {
             *self = Self {
                 lineage: self.lineage,
                 ..Self::default()
             };
         }
-        if self.period == 0 {
-            self.period = observation.now_s / Self::half_s(window_s);
+        let half_s = Self::half_s(window_s);
+        let obs_period = observation.now_s / half_s;
+        if self.samples == 0 {
+            self.period = obs_period;
         }
         self.settle(observation.now_s, window_s);
+        if self
+            .period
+            .checked_sub(obs_period)
+            .is_none_or(|age| age > 1)
+        {
+            return;
+        }
+        self.advance(observation.now_s, half_life_s);
         self.samples = self.samples.saturating_add(1);
-        self.last_seen_s = self.last_seen_s.max(observation.now_s);
-        let half = &mut self.current;
-        if let Some(millicores) = observation.learned_cpu_millicores() {
-            half.cpu.add(millicores);
+        let ref_epoch = self.last_seen_s / half_life_s;
+        let weight = sample_weight(observation.now_s, ref_epoch, half_life_s);
+        if let Some(millicores) = observation.learned_cpu_millicores()
+            && let Some(half) = self.half_for_period(obs_period)
+        {
+            half.cpu.add(millicores, weight);
             half.max_cpu_millicores = half.max_cpu_millicores.max(millicores);
         }
         let (memory_kb, disk_kb) = match observation.ending {
@@ -1684,47 +1975,69 @@ impl Entry {
             } => (0, beyond(exceeded_kb)),
         };
         if memory_kb > 0 {
-            self.raise(&mut peaks.memory, memory_kb, |half| {
-                (&mut half.memory, &mut half.max_memory_kb)
-            });
+            self.raise(
+                &mut peaks.memory,
+                memory_kb,
+                observation.now_s,
+                half_s,
+                half_life_s,
+                |half| (&mut half.memory, &mut half.max_memory_kb),
+            );
         }
         if disk_kb > 0 {
-            self.raise(&mut peaks.disk, disk_kb, |half| {
-                (&mut half.disk, &mut half.max_disk_kb)
-            });
+            self.raise(
+                &mut peaks.disk,
+                disk_kb,
+                observation.now_s,
+                half_s,
+                half_life_s,
+                |half| (&mut half.disk, &mut half.max_disk_kb),
+            );
         }
         self.seeded = false;
     }
 
-    /// Raises an operation's `contribution` to the dimension `field` selects to `kb`, moving its
-    /// one sample into the current half-window. A sample already at least `kb` stays.
+    /// Raises an operation's `contribution` to the dimension `field` selects to `kb`, filing it
+    /// in the half-window its timestamp names. A retained sample already at least `kb` stays.
     fn raise(
         &mut self,
         contribution: &mut Contribution,
         kb: u64,
+        now_s: u64,
+        half_s: u64,
+        half_life_s: u64,
         field: fn(&mut Half) -> (&mut Hist, &mut u64),
     ) {
-        let holder = if contribution.kb == 0 || contribution.lineage != self.lineage {
-            None
-        } else if contribution.period == self.period {
-            Some(&mut self.current)
-        } else if contribution.period + 1 == self.period {
-            Some(&mut self.previous)
-        } else {
-            None
-        };
-        if let Some(holder) = holder {
+        let obs_period = now_s / half_s;
+        if self
+            .period
+            .checked_sub(obs_period)
+            .is_none_or(|age| age > 1)
+        {
+            return;
+        }
+        let ref_epoch = self.last_seen_s / half_life_s;
+        let prior_period = (contribution.kb != 0 && contribution.lineage == self.lineage)
+            .then_some(contribution.at / half_s);
+        if let Some(old_period) = prior_period
+            && let Some(holder) = self.half_for_period(old_period)
+        {
             if kb <= contribution.kb {
                 return;
             }
-            field(holder).0.remove(contribution.kb);
+            let old_weight = sample_weight(contribution.at, ref_epoch, half_life_s);
+            field(holder).0.remove(contribution.kb, old_weight);
         }
-        let (hist, max_kb) = field(&mut self.current);
-        hist.add(kb);
+        let Some(target) = self.half_for_period(obs_period) else {
+            return;
+        };
+        let weight = sample_weight(now_s, ref_epoch, half_life_s);
+        let (hist, max_kb) = field(target);
+        hist.add(kb, weight);
         *max_kb = (*max_kb).max(kb);
         *contribution = Contribution {
             kb,
-            period: self.period,
+            at: now_s,
             lineage: self.lineage,
         };
     }
@@ -1738,16 +2051,17 @@ impl Entry {
             seeded: true,
             ..Self::default()
         };
+        let unit = WEIGHT_TABLE[0];
         if memory_kb > 0 {
-            entry.current.memory.add(memory_kb);
+            entry.current.memory.add(memory_kb, unit);
             entry.current.max_memory_kb = memory_kb;
         }
         if cpu > 0 {
-            entry.current.cpu.add(cpu);
+            entry.current.cpu.add(cpu, unit);
             entry.current.max_cpu_millicores = cpu;
         }
         if disk_kb > 0 {
-            entry.current.disk.add(disk_kb);
+            entry.current.disk.add(disk_kb, unit);
             entry.current.max_disk_kb = disk_kb;
         }
         entry
@@ -1870,8 +2184,8 @@ fn shape(policy: &Policy, entry: &Entry, live: LiveUsage) -> Shaped {
 /// Binary snapshot of resource sketch entries (`NLHS`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Sampler generation that produced this snapshot.
-    pub sampler_generation: u32,
+    /// Per-dimension sampler generations that produced this snapshot.
+    pub generations: ResourceGenerations,
     /// Snapshot creation time in Unix seconds.
     pub written_at_s: u64,
     /// Entries ordered least recently used first within each shard so sequential replay preserves
@@ -1880,21 +2194,45 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Header bytes needed to inspect generation and write time without decoding entries.
-    pub const HEADER_BYTES: u64 = 17;
+    /// Header bytes needed to inspect generations and write time without decoding entries.
+    pub const HEADER_BYTES: u64 = 25;
 
-    /// Encodes the snapshot into its compact `NLHS` binary form.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + self.entries.len() * 160);
+    fn encode_header_into(
+        out: &mut Vec<u8>,
+        generations: ResourceGenerations,
+        written_at_s: u64,
+        count: u64,
+    ) {
         out.extend_from_slice(SNAPSHOT_MAGIC);
         out.push(SNAPSHOT_VERSION);
-        out.extend_from_slice(&self.sampler_generation.to_le_bytes());
-        out.extend_from_slice(&self.written_at_s.to_le_bytes());
-        out.extend_from_slice(
-            &u64::try_from(self.entries.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
+        out.extend_from_slice(&generations.cpu.to_le_bytes());
+        out.extend_from_slice(&generations.memory.to_le_bytes());
+        out.extend_from_slice(&generations.disk.to_le_bytes());
+        out.extend_from_slice(&written_at_s.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+
+    /// Encodes a single-entry snapshot directly from borrowed `key` and `entry`.
+    pub(crate) fn encode_single_into(
+        out: &mut Vec<u8>,
+        generations: ResourceGenerations,
+        written_at_s: u64,
+        key: &SketchKey,
+        entry: &Entry,
+    ) {
+        Self::encode_header_into(out, generations, written_at_s, 1);
+        encode_entry(out, key, entry);
+    }
+
+    /// Encodes the snapshot into its compact `NLHS` binary form (v6).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40 + self.entries.len() * 160);
+        Self::encode_header_into(
+            &mut out,
+            self.generations,
+            self.written_at_s,
+            u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
         );
         for (key, entry) in &self.entries {
             encode_entry(&mut out, key, entry);
@@ -1902,47 +2240,63 @@ impl Snapshot {
         out
     }
 
-    fn read_header(r: &mut Reader<'_>) -> Result<(u32, u64), SketchError> {
+    fn read_header(r: &mut Reader<'_>) -> Result<(u8, ResourceGenerations, u64), SketchError> {
         if r.take(4)? != SNAPSHOT_MAGIC {
             return Err(SketchError::InvalidMagic);
         }
         let version = r.u8()?;
-        if version != SNAPSHOT_VERSION {
-            return Err(SketchError::UnsupportedVersion { version });
-        }
-        Ok((r.u32()?, r.u64()?))
+        let generations = match version {
+            SNAPSHOT_VERSION_V5 => ResourceGenerations::uniform(r.u32()?),
+            SNAPSHOT_VERSION => ResourceGenerations {
+                cpu: r.u32()?,
+                memory: r.u32()?,
+                disk: r.u32()?,
+            },
+            _ => return Err(SketchError::UnsupportedVersion { version }),
+        };
+        Ok((version, generations, r.u64()?))
     }
 
-    /// Reads the snapshot timestamp only when its format and sampler generation are compatible.
+    /// Reads the snapshot timestamp only when its format and at least one sampler generation are
+    /// compatible.
     ///
     /// # Errors
     ///
-    /// Returns [`SketchError`] if the header is invalid or the sampler generation mismatches.
+    /// Returns [`SketchError`] if the header is invalid or no sampler generation matches.
     pub fn compatible_written_at(bytes: &[u8]) -> Result<u64, SketchError> {
-        let (generation, written_at) = Self::read_header(&mut Reader { bytes, at: 0 })?;
-        if generation != RESOURCE_GENERATION {
+        let (_, generations, written_at) = Self::read_header(&mut Reader { bytes, at: 0 })?;
+        if !generations.any_matches(ResourceGenerations::CURRENT) {
             return Err(SketchError::IncompatibleSampler {
-                found: generation,
-                expected: RESOURCE_GENERATION,
+                found: generations,
+                expected: ResourceGenerations::CURRENT,
             });
         }
         Ok(written_at)
     }
 
-    /// Decodes a snapshot while enforcing an upper bound of `max_entries`.
+    /// Decodes a v5 or v6 snapshot while enforcing an upper bound of `max_entries`.
+    ///
+    /// Legacy v5 counts are migrated in place to fixed-point weights using the entry's own
+    /// `last_seen_s` unit weight under `half_life`, and its single generation maps to all three
+    /// dimensions.
     ///
     /// # Errors
     ///
     /// Returns [`SketchError`] if the header, entry count, UTF-8 strings, histograms, or framing
     /// are invalid.
-    pub fn decode(bytes: &[u8], max_entries: usize) -> Result<Self, SketchError> {
+    pub fn decode(
+        bytes: &[u8],
+        max_entries: usize,
+        half_life: Duration,
+    ) -> Result<Self, SketchError> {
         const MIN_ENTRY_BYTES: usize = 80;
         let mut r = Reader { bytes, at: 0 };
-        let (sampler_generation, written_at_s) = Self::read_header(&mut r)?;
+        let (version, generations, written_at_s) = Self::read_header(&mut r)?;
         let count = usize::try_from(r.u64()?).map_err(|_| SketchError::InvalidEntryCount)?;
         if count > max_entries || count > (bytes.len() - r.at) / MIN_ENTRY_BYTES {
             return Err(SketchError::InvalidEntryCount);
         }
+        let half_life_s = half_life.as_secs().max(1);
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let key = match r.u8()? {
@@ -1956,11 +2310,16 @@ impl Snapshot {
                 tag => return Err(SketchError::UnknownKeyTag { tag }),
             };
             let samples = r.u32()?;
-            let current = r.half()?;
-            let previous = r.half()?;
+            let mut current = r.half()?;
+            let mut previous = r.half()?;
             let last_seen_s = r.u64()?;
             let period = r.u64()?;
             let seeded = r.u8()? == 1;
+            if version == SNAPSHOT_VERSION_V5 {
+                let unit = unit_weight(last_seen_s, half_life_s);
+                current.scale(unit);
+                previous.scale(unit);
+            }
             entries.push((
                 key,
                 Entry {
@@ -1980,7 +2339,7 @@ impl Snapshot {
             });
         }
         Ok(Self {
-            sampler_generation,
+            generations,
             written_at_s,
             entries,
         })
@@ -2152,12 +2511,16 @@ mod tests {
         }
     }
 
+    const TEST_HALF_LIFE: Duration = Duration::from_hours(DEFAULT_HALF_LIFE_HOURS);
+    const UNIT_W0: u64 = WEIGHT_TABLE[0];
+
     #[test]
     fn live_usage_shapes_a_key_without_completed_samples() {
         let sketch = ResourceSketch::with_shards(
             policy(0, 50, Vec::new()),
             small_budget(),
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         let live = LiveUsage {
@@ -2180,6 +2543,7 @@ mod tests {
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
@@ -2231,6 +2595,7 @@ mod tests {
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
@@ -2250,11 +2615,12 @@ mod tests {
         let entry = sketch.lookup(&key, 55).expect("rotated");
         assert_eq!(sketch.shape(&entry, burst).cpu_count, Some(3_000));
         let bytes = sketch.encode_snapshot(55);
-        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("snapshot");
         let mut restored = ResourceSketch::with_shards(
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         assert_eq!(restored.load(decoded, 55), Ok(1));
@@ -2275,6 +2641,7 @@ mod tests {
             policy(0, 50, classes),
             small_budget(),
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         let live = LiveUsage {
@@ -2297,10 +2664,10 @@ mod tests {
 
         let mut h = Hist::default();
         for _ in 0..18 {
-            h.add(500);
+            h.add(500, 1);
         }
         for _ in 0..2 {
-            h.add(12_000);
+            h.add(12_000, 1);
         }
         assert_eq!(
             h.percentile_upper_with(&Hist::default(), Percent::from_percent(50)),
@@ -2318,6 +2685,7 @@ mod tests {
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         )
     }
@@ -2374,7 +2742,7 @@ mod tests {
         let mut sketch = kill_sketch();
         kill_memory(&mut sketch, &mut OperationPeaks::default(), 40_000, 10);
         let entry = oom_entry(&mut sketch, 11);
-        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.memory_weight(), UNIT_W0);
         assert_eq!(entry.max_memory_kb(), 40_001);
         let shaped = sketch.shape(&entry, LiveUsage::default());
         assert_eq!(
@@ -2396,7 +2764,7 @@ mod tests {
         kill_memory(&mut sketch, &mut operation, 80_000, 20);
         exit_with(&mut sketch, &oom_key(), &mut operation, 100_000, 30);
         let entry = oom_entry(&mut sketch, 31);
-        assert_eq!(entry.memory_samples(), 1, "one operation, one sample");
+        assert_eq!(entry.memory_weight(), UNIT_W0, "one operation, one sample");
         assert_eq!(entry.max_memory_kb(), 100_000);
         assert_eq!(
             sketch.shape(&entry, LiveUsage::default()).memory_kb,
@@ -2411,7 +2779,7 @@ mod tests {
         kill_memory(&mut sketch, &mut operation, 40_000, 10);
         exit_with(&mut sketch, &oom_key(), &mut operation, 1_000, 20);
         let entry = oom_entry(&mut sketch, 21);
-        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.memory_weight(), UNIT_W0);
         assert_eq!(
             sketch.shape(&entry, LiveUsage::default()).memory_kb,
             48_002,
@@ -2430,7 +2798,7 @@ mod tests {
             1_000,
             20,
         );
-        assert_eq!(oom_entry(&mut sketch, 21).memory_samples(), 2);
+        assert_eq!(oom_entry(&mut sketch, 21).memory_weight(), 2 * UNIT_W0);
     }
 
     #[test]
@@ -2447,7 +2815,7 @@ mod tests {
         );
         let entry = oom_entry(&mut sketch, 2 * HALF_DAY_S + 1);
         assert_eq!(entry.previous.memory.total(), 0, "the kill's sample moved");
-        assert_eq!(entry.current.memory.total(), 1);
+        assert_eq!(entry.current.memory.total(), UNIT_W0);
         assert_eq!(entry.current.max_memory_kb, 100_000);
     }
 
@@ -2464,7 +2832,7 @@ mod tests {
             4 * HALF_DAY_S,
         );
         let entry = oom_entry(&mut sketch, 4 * HALF_DAY_S + 1);
-        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.memory_weight(), UNIT_W0);
         assert_eq!(
             entry.max_memory_kb(),
             1_000,
@@ -2501,8 +2869,8 @@ mod tests {
         exit_with(&mut sketch, &oom_key(), &mut stale, 100_000, 13);
         let entry = oom_entry(&mut sketch, 14);
         assert_eq!(
-            entry.memory_samples(),
-            2,
+            entry.memory_weight(),
+            2 * UNIT_W0,
             "the recreated entry keeps the other operation's sample"
         );
         assert_eq!(entry.max_memory_kb(), 100_000);
@@ -2528,7 +2896,7 @@ mod tests {
         let entry = oom_entry(&mut sketch, 11);
         assert_eq!(entry.max_disk_kb(), 5_000_001);
         assert_eq!(
-            entry.memory_samples(),
+            entry.memory_weight(),
             0,
             "the killed attempt's memory is truncated"
         );
@@ -2551,7 +2919,7 @@ mod tests {
             &mut operation,
         );
         let entry = oom_entry(&mut sketch, 16);
-        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.memory_weight(), UNIT_W0);
         assert_eq!(
             entry.max_memory_kb(),
             40 * GIB_KB + 1,
@@ -2633,8 +3001,13 @@ mod tests {
             command: 16,
             probation: 16,
         };
-        let mut sketch =
-            ResourceSketch::with_shards(configured, budget, Duration::from_hours(24), 1);
+        let mut sketch = ResourceSketch::with_shards(
+            configured,
+            budget,
+            Duration::from_hours(24),
+            TEST_HALF_LIFE,
+            1,
+        );
         let observe = |sketch: &mut ResourceSketch, target: &str, cpu| {
             assert!(sketch.observe(
                 SketchKey::for_attempt(Some(target), Some("Tlc"), ""),
@@ -2697,8 +3070,8 @@ mod tests {
         }
         let entry = sketch.lookup(&mnemonic, 23).expect("entry");
         assert_eq!(
-            entry.memory_samples(),
-            21,
+            entry.memory_weight(),
+            21 * UNIT_W0,
             "the escalation chain counts once"
         );
         assert_eq!(
@@ -2713,7 +3086,7 @@ mod tests {
         let mut sketch = kill_sketch();
         kill_memory(&mut sketch, &mut OperationPeaks::default(), 40_000, 10);
         let bytes = sketch.encode_snapshot(10);
-        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("snapshot");
         assert_eq!(decoded.entries[0].1.max_memory_kb(), 40_001);
         assert_eq!(decoded.encode(), bytes);
     }
@@ -2723,7 +3096,7 @@ mod tests {
         for millicores in 250..=256_000_u64 {
             let bucket = CpuHist::bucket(millicores);
             let mut hist = CpuHist::default();
-            hist.add(millicores);
+            hist.add(millicores, 1);
             let midpoint =
                 hist.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50));
             assert_eq!(hist.0[bucket], 1);
@@ -2745,7 +3118,7 @@ mod tests {
         assert_eq!(CpuHist::bucket(250), 1);
         assert_eq!(CpuHist::bucket(u64::MAX), CPU_HIST_BUCKETS - 1);
         let mut hist = CpuHist::default();
-        hist.add(100);
+        hist.add(100, 1);
         assert_eq!(
             hist.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
             250,
@@ -2757,7 +3130,7 @@ mod tests {
             0
         );
         let mut saturated = CpuHist::default();
-        saturated.add(u64::MAX);
+        saturated.add(u64::MAX, 1);
         assert_eq!(
             saturated.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
             u64::MAX,
@@ -2771,6 +3144,7 @@ mod tests {
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:five"), Some("Rustc"), "");
@@ -2810,6 +3184,7 @@ mod tests {
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:rt"), Some("Rustc"), "");
@@ -2825,10 +3200,10 @@ mod tests {
             );
         }
         let bytes = sketch.encode_snapshot(10);
-        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("snapshot");
         let cpu = decoded.entries[0].1.current.cpu;
         for millicores in [100, 1_500, 5_000, 400_000] {
-            assert_eq!(cpu.0[CpuHist::bucket(millicores)], 1, "{millicores}");
+            assert_eq!(cpu.0[CpuHist::bucket(millicores)], UNIT_W0, "{millicores}");
         }
         assert_eq!(decoded.encode(), bytes);
     }
@@ -2839,6 +3214,7 @@ mod tests {
             policy(20, 50, Vec::new()),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         );
         sketch.observe(
@@ -2854,7 +3230,7 @@ mod tests {
         let mut old_format = current.clone();
         old_format[4] = 3;
         assert_eq!(
-            Snapshot::decode(&old_format, usize::MAX),
+            Snapshot::decode(&old_format, usize::MAX, TEST_HALF_LIFE),
             Err(SketchError::UnsupportedVersion { version: 3 })
         );
         assert_eq!(
@@ -2862,12 +3238,14 @@ mod tests {
             Err(SketchError::UnsupportedVersion { version: 3 })
         );
         let mut old_generation = current;
-        old_generation[5..9].copy_from_slice(&2_u32.to_le_bytes());
+        for slot in [5..9, 9..13, 13..17] {
+            old_generation[slot].copy_from_slice(&2_u32.to_le_bytes());
+        }
         assert_eq!(
             Snapshot::compatible_written_at(&old_generation),
             Err(SketchError::IncompatibleSampler {
-                found: 2,
-                expected: RESOURCE_GENERATION
+                found: ResourceGenerations::uniform(2),
+                expected: ResourceGenerations::CURRENT
             })
         );
     }
@@ -2878,6 +3256,7 @@ mod tests {
             policy(20, 50, vec![]),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         );
 
@@ -3059,6 +3438,7 @@ mod tests {
                 ..small_budget()
             },
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         let exact = ["Tlc", "Rustc", "Test", "Link"]
@@ -3096,6 +3476,7 @@ mod tests {
                 ..small_budget()
             },
             Duration::from_secs(100),
+            TEST_HALF_LIFE,
             1,
         );
         for index in 0..5 {
@@ -3121,6 +3502,7 @@ mod tests {
             policy(20, 50, vec![]),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         );
         for (idx, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
@@ -3145,15 +3527,19 @@ mod tests {
 
         let snapshot = sketch.snapshot(105);
         let bytes = sketch.encode_snapshot(105);
-        assert_eq!(Snapshot::decode(&bytes, usize::MAX), Ok(snapshot));
+        assert_eq!(
+            Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE),
+            Ok(snapshot)
+        );
         assert_eq!(Snapshot::compatible_written_at(&bytes), Ok(105));
-        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("valid snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("valid snapshot");
         assert_eq!(decoded.encode(), bytes);
 
         let mut restored = ResourceSketch::with_shards(
             policy(20, 50, vec![]),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         );
         assert_eq!(restored.load(decoded, 105), Ok(4));
@@ -3186,6 +3572,7 @@ mod tests {
             policy(0, 95, vec![]),
             small_budget(),
             Duration::from_hours(24),
+            TEST_HALF_LIFE,
             1,
         );
         sketch.observe(
@@ -3199,24 +3586,702 @@ mod tests {
         );
         let bytes = sketch.encode_snapshot(10);
         assert_eq!(
-            Snapshot::decode(&bytes, 0),
+            Snapshot::decode(&bytes, 0, TEST_HALF_LIFE),
             Err(SketchError::InvalidEntryCount)
         );
         assert!(matches!(
-            Snapshot::decode(&bytes[..bytes.len() - 1], usize::MAX),
+            Snapshot::decode(&bytes[..bytes.len() - 1], usize::MAX, TEST_HALF_LIFE),
             Err(SketchError::Truncated { .. })
         ));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert_eq!(
-            Snapshot::decode(&trailing, usize::MAX),
+            Snapshot::decode(&trailing, usize::MAX, TEST_HALF_LIFE),
             Err(SketchError::TrailingBytes { remaining: 1 })
         );
         let mut bad_magic = bytes;
         bad_magic[0] = b'X';
         assert_eq!(
-            Snapshot::decode(&bad_magic, usize::MAX),
+            Snapshot::decode(&bad_magic, usize::MAX, TEST_HALF_LIFE),
             Err(SketchError::InvalidMagic)
         );
+    }
+
+    #[test]
+    fn weight_table_matches_exact_power_of_two_formula() {
+        let base = f64::from(1_u32 << 31) * 2.0;
+        for (j, &actual) in WEIGHT_TABLE.iter().enumerate() {
+            let value =
+                (base * 2.0_f64.powf(f64::from(u32::try_from(j).expect("j")) / 64.0)).round();
+            let expected: u64 = format!("{value:.0}").parse().expect("rounded integer");
+            assert_eq!(actual, expected, "step {j}");
+        }
+        assert_eq!(WEIGHT_TABLE[0], 1_u64 << 32);
+        assert!(WEIGHT_TABLE[63] < (1_u64 << 33));
+    }
+
+    #[test]
+    fn decay_exactness_and_equal_age_percentile_equivalence() {
+        let h = 86_400_u64;
+        let window = Duration::from_hours(7 * 24);
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            small_budget(),
+            window,
+            Duration::from_secs(h),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:decay"), Some("Rustc"), "");
+        // Three samples across three half-lives in distinct memory buckets (within one 3.5 d half).
+        let samples = [
+            (2_000_u64, 1_000_u64),        // epoch 0
+            (20_000_u64, h + 21_600),      // epoch 1 (quarter half-life)
+            (200_000_u64, 2 * h + 43_200), // epoch 2 (half half-life)
+        ];
+        for &(mem_kb, at_s) in &samples {
+            sketch.observe(
+                key.clone(),
+                &Observation {
+                    peak_memory_kb: mem_kb,
+                    now_s: at_s,
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
+            );
+        }
+        let entry = sketch.lookup(&key, 2 * h + 43_200).expect("entry");
+        let ref_epoch = entry.last_seen_s / h;
+        assert_eq!(ref_epoch, 2);
+        for &(mem_kb, at_s) in &samples {
+            let bucket = Hist::bucket(mem_kb);
+            assert_eq!(
+                entry.current.memory.0[bucket],
+                sample_weight(at_s, ref_epoch, h),
+                "bucket {bucket} at {at_s}"
+            );
+        }
+        // One half-life older weighs exactly half of the same step index.
+        assert_eq!(sample_weight(21_600, 1, h), unit_weight(21_600, h) >> 1);
+
+        // Equal-age equivalence: scaling every bucket by any WEIGHT_TABLE[j] gives identical
+        // percentiles for p in 1..=100 across memory, disk, and CPU.
+        let mut seed = 0x5eed_cafe_1234_5678_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            seed
+        };
+        for j in [0, 1, 17, 32, 63] {
+            let scale = WEIGHT_TABLE[j];
+            let mut unit_mem_cur = Hist::default();
+            let mut unit_mem_prev = Hist::default();
+            let mut scaled_mem_cur = Hist::default();
+            let mut scaled_mem_prev = Hist::default();
+            for b in 0..HIST_BUCKETS {
+                let ca = next() % 20;
+                let cb = next() % 20;
+                unit_mem_cur.0[b] = ca;
+                unit_mem_prev.0[b] = cb;
+                scaled_mem_cur.0[b] = ca * scale;
+                scaled_mem_prev.0[b] = cb * scale;
+            }
+            let mut unit_cpu_cur = CpuHist::default();
+            let mut unit_cpu_prev = CpuHist::default();
+            let mut scaled_cpu_cur = CpuHist::default();
+            let mut scaled_cpu_prev = CpuHist::default();
+            for b in 0..CPU_HIST_BUCKETS {
+                let ca = next() % 20;
+                let cb = next() % 20;
+                unit_cpu_cur.0[b] = ca;
+                unit_cpu_prev.0[b] = cb;
+                scaled_cpu_cur.0[b] = ca * scale;
+                scaled_cpu_prev.0[b] = cb * scale;
+            }
+            for p in 1..=100_u8 {
+                let pct = Percent::from_percent(p);
+                assert_eq!(
+                    unit_mem_cur.percentile_upper_with(&unit_mem_prev, pct),
+                    scaled_mem_cur.percentile_upper_with(&scaled_mem_prev, pct),
+                    "mem j={j} p={p}"
+                );
+                assert_eq!(
+                    unit_cpu_cur.percentile_midpoint_with(&unit_cpu_prev, pct),
+                    scaled_cpu_cur.percentile_midpoint_with(&scaled_cpu_prev, pct),
+                    "cpu j={j} p={p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_overflow_saturates_without_wrapping() {
+        let mut hist = Hist::default();
+        let w = WEIGHT_TABLE[63];
+        hist.0[1] = u64::MAX - w + 1;
+        hist.add(1_500, w);
+        assert_eq!(hist.0[1], u64::MAX);
+        hist.add(1_500, w);
+        assert_eq!(hist.0[1], u64::MAX);
+
+        let mut cpu = CpuHist::default();
+        cpu.0[2] = u64::MAX - w + 1;
+        cpu.add(300, w);
+        assert_eq!(cpu.0[2], u64::MAX);
+        cpu.add(300, w);
+        assert_eq!(cpu.0[2], u64::MAX);
+    }
+
+    #[test]
+    fn out_of_order_sample_across_half_window_boundary_then_raise() {
+        // 24 h window (12 h half-windows), 24 h half-life.
+        let mut sketch = kill_sketch();
+        let key = oom_key();
+        // Establish period 2 at t = 24 h (last_seen_s = 86_400, ref_epoch = 1).
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            10_000,
+            2 * HALF_DAY_S,
+        );
+        // Out-of-order kill arrives from period 1 (previous half) at t = 20 h.
+        let t_ooo = 20 * 3_600;
+        let mut op = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut op, 40_000, t_ooo);
+        let entry = sketch.lookup(&key, 2 * HALF_DAY_S).expect("entry");
+        let old_bucket = Hist::bucket(40_001);
+        assert_eq!(
+            entry.previous.memory.0[old_bucket],
+            sample_weight(t_ooo, 1, 86_400),
+            "out-of-order sample must land in previous half"
+        );
+        assert_eq!(
+            entry.current.memory.0[old_bucket], 0,
+            "out-of-order sample must not pollute current half"
+        );
+
+        // Now raise the operation at t = 25 h (period 2, current half).
+        let t_raise = 25 * 3_600;
+        exit_with(&mut sketch, &key, &mut op, 100_000, t_raise);
+        let entry = sketch.lookup(&key, t_raise).expect("entry");
+        assert_eq!(
+            entry.previous.memory.0[old_bucket], 0,
+            "raising an out-of-order sample removes it cleanly from previous"
+        );
+        assert_eq!(entry.current.memory.0[old_bucket], 0);
+        assert_eq!(
+            entry.current.memory.0[Hist::bucket(100_000)],
+            sample_weight(t_raise, 1, 86_400)
+        );
+        assert_eq!(
+            entry.current.memory.0[Hist::bucket(10_000)],
+            sample_weight(2 * HALF_DAY_S, 1, 86_400)
+        );
+
+        // An observation older than previous (period 0 while current is period 2) is dropped.
+        let before = entry.clone();
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            500_000,
+            3_600,
+        );
+        let after = sketch.lookup(&key, t_raise).expect("entry");
+        assert_eq!(after.current, before.current);
+        assert_eq!(after.previous, before.previous);
+        assert_eq!(after.samples, before.samples);
+    }
+
+    #[test]
+    fn stopped_observation_crossing_half_life_halves_old_weights_once() {
+        let h = 86_400_u64;
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            small_budget(),
+            Duration::from_hours(7 * 24),
+            Duration::from_secs(h),
+            1,
+        );
+        let key = oom_key();
+        // Record initial sample in epoch 0.
+        sketch.observe(
+            key.clone(),
+            &Observation {
+                peak_memory_kb: 50_000,
+                cpu_millicores: Some(2_000),
+                peak_disk_kb: 10_000,
+                ending: Ending::Exited,
+                now_s: 10,
+            },
+            &mut OperationPeaks::default(),
+        );
+        let w0 = sample_weight(10, 0, h);
+        // Stopped attempt crosses into epoch 1 (one full half-life later).
+        sketch.observe(
+            key.clone(),
+            &Observation {
+                ending: Ending::Stopped,
+                peak_memory_kb: 900_000,
+                cpu_millicores: Some(9_000),
+                peak_disk_kb: 900_000,
+                now_s: h + 10,
+            },
+            &mut OperationPeaks::default(),
+        );
+        let after_stop = sketch.lookup(&key, h + 10).expect("entry");
+        assert_eq!(after_stop.last_seen_s, h + 10);
+        assert_eq!(after_stop.max_memory_kb(), 50_000);
+        assert_eq!(after_stop.current.memory.0[Hist::bucket(50_000)], w0 >> 1);
+        assert_eq!(after_stop.current.cpu.0[CpuHist::bucket(2_000)], w0 >> 1);
+        assert_eq!(after_stop.current.disk.0[Hist::bucket(10_000)], w0 >> 1);
+
+        // Next real sample in epoch 1 must NOT halve the old weights a second time.
+        sketch.observe(
+            key.clone(),
+            &Observation {
+                peak_memory_kb: 200_000,
+                cpu_millicores: Some(4_000),
+                peak_disk_kb: 40_000,
+                ending: Ending::Exited,
+                now_s: h + 20,
+            },
+            &mut OperationPeaks::default(),
+        );
+        let after_sample = sketch.lookup(&key, h + 20).expect("entry");
+        assert_eq!(
+            after_sample.current.memory.0[Hist::bucket(50_000)],
+            w0 >> 1,
+            "old memory weight halved exactly once"
+        );
+        assert_eq!(
+            after_sample.current.cpu.0[CpuHist::bucket(2_000)],
+            w0 >> 1,
+            "old CPU weight halved exactly once"
+        );
+        assert_eq!(
+            after_sample.current.disk.0[Hist::bucket(10_000)],
+            w0 >> 1,
+            "old disk weight halved exactly once"
+        );
+        assert_eq!(
+            after_sample.current.memory.0[Hist::bucket(200_000)],
+            sample_weight(h + 20, 1, h)
+        );
+    }
+
+    #[test]
+    fn range_limit_at_thirty_one_half_lives_keeps_sample_positive_and_survives_raise() {
+        let h = 86_400_u64;
+        // Exact configured bound: window = 31 * half_life (31 d / 24 h), half_s = 15.5 d = 372 h.
+        let window_s = 31 * h;
+        let half_s = window_s / 2;
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(window_s),
+            Duration::from_secs(h),
+            1,
+        );
+        let key = oom_key();
+        // Two operations land in the same bucket at the start of period 1 (t = 372 h, epoch 15).
+        let t_old = half_s;
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            50_000,
+            t_old,
+        );
+        let mut raised_op = OperationPeaks::default();
+        exit_with(&mut sketch, &key, &mut raised_op, 50_000, t_old + 1);
+
+        // Advance to the very last second of period 2 (t = 1116 h - 1 s, epoch 46 -> shift = 31)
+        // and raise the second operation out of the bucket.
+        let t_end = 3 * half_s - 1;
+        assert_eq!((t_end / h) - (t_old / h), 31);
+        exit_with(&mut sketch, &key, &mut raised_op, 200_000, t_end);
+
+        let entry = sketch.lookup(&key, t_end).expect("entry");
+        let old_bucket = Hist::bucket(50_000);
+        let surviving = entry.previous.memory.0[old_bucket];
+        let single_weight = sample_weight(t_old, t_end / h, h);
+        assert!(
+            single_weight >= 2,
+            "single sample at 31 half-lives must weigh >= 2; got {single_weight}"
+        );
+        assert_eq!(sample_weight(0, 31, h), 2);
+        assert!(
+            surviving >= single_weight,
+            "oldest retained sample at 31 half-lives must weigh >= 1 and survive a raise; got {surviving}"
+        );
+        // Raising a lone sample at the 31-half-life bound still empties its bucket cleanly.
+        let lone_key = SketchKey::for_attempt(Some("//pkg:lone"), Some("Rustc"), "");
+        let mut lone_op = OperationPeaks::default();
+        exit_with(&mut sketch, &lone_key, &mut lone_op, 50_000, t_old);
+        exit_with(&mut sketch, &lone_key, &mut lone_op, 200_000, t_end);
+        let lone = sketch.lookup(&lone_key, t_end).expect("lone");
+        assert_eq!(lone.previous.memory.0[old_bucket], 0);
+        assert_eq!(
+            lone.current.memory.0[Hist::bucket(200_000)],
+            sample_weight(t_end, t_end / h, h)
+        );
+    }
+
+    fn assert_raise_does_not_saturate(
+        entry: &Entry,
+        contrib: Contribution,
+        obs_t: u64,
+        effective_kb: u64,
+        window_s: u64,
+        h: u64,
+        step: usize,
+    ) {
+        let half_s = window_s / 2;
+        let mut probe = entry.clone();
+        probe.settle(obs_t, window_s);
+        probe.advance(obs_t, h);
+        let obs_period = obs_t / half_s;
+        let ref_epoch = probe.last_seen_s / h;
+        if effective_kb > 0
+            && probe
+                .period
+                .checked_sub(obs_period)
+                .is_some_and(|age| age <= 1)
+            && contrib.kb != 0
+            && contrib.lineage == probe.lineage
+            && effective_kb > contrib.kb
+            && let Some(holder) = probe.half_for_period(contrib.at / half_s)
+        {
+            let sub = sample_weight(contrib.at, ref_epoch, h);
+            let have = holder.memory.0[Hist::bucket(contrib.kb)];
+            assert!(
+                have >= sub,
+                "step {step}: subtraction would saturate ({have} < {sub})"
+            );
+        }
+    }
+
+    fn exercise_lone_sample_raise(
+        entry: &mut Entry,
+        now_s: &mut u64,
+        shift_delta: u64,
+        window_s: u64,
+        h: u64,
+    ) {
+        let mut lone = OperationPeaks::default();
+        let lone_kb = 600_000_000;
+        let lone_bucket = Hist::bucket(lone_kb);
+        entry.record(
+            &Observation {
+                peak_memory_kb: lone_kb,
+                now_s: *now_s,
+                ..Observation::default()
+            },
+            window_s,
+            h,
+            &mut lone,
+        );
+        *now_s = now_s.saturating_add(shift_delta);
+        let new_ref = (*now_s).max(entry.last_seen_s) / h;
+        assert!(sample_weight(lone.memory.at, new_ref, h) >= 1);
+        entry.record(
+            &Observation {
+                peak_memory_kb: 1_500_000_000,
+                now_s: *now_s,
+                ..Observation::default()
+            },
+            window_s,
+            h,
+            &mut lone,
+        );
+        assert_eq!(entry.current.memory.0[lone_bucket], 0);
+        assert_eq!(entry.previous.memory.0[lone_bucket], 0);
+    }
+
+    #[test]
+    fn seeded_random_add_raise_shift_never_saturates_and_empties_lone_bucket() {
+        let h = 3_600_u64;
+        let window_s = 24 * h; // 24 half-lives (<= 31), half_s = 12 h
+        let half_s = window_s / 2;
+        let mut entry = Entry {
+            lineage: 1,
+            ..Entry::default()
+        };
+        let mut state = 0x2290_cafe_beef_1234_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut ops: Vec<OperationPeaks> = (0..12).map(|_| OperationPeaks::default()).collect();
+        let mut now_s = 10 * window_s;
+
+        for step in 0..1_500_usize {
+            let delta = match next() % 6 {
+                0 => 0,
+                1 => next() % h,
+                2 => h + (next() % h),
+                3 => 3 * h + (next() % h),
+                4 => half_s / 2,
+                _ => next() % (2 * h),
+            };
+            now_s = now_s.saturating_add(delta);
+            if step % 25 == 0 {
+                let shift_delta = (next() % 10) * h + (next() % h);
+                exercise_lone_sample_raise(&mut entry, &mut now_s, shift_delta, window_s, h);
+                continue;
+            }
+            let obs_t = match next() % 10 {
+                0 => now_s.saturating_sub(next() % (half_s + h)),
+                1 => now_s.saturating_sub(window_s + h),
+                _ => now_s,
+            };
+            let op_idx = usize::try_from(next() % (ops.len() as u64)).expect("idx");
+            let kb = 1_000_u64 << (next() % 12);
+            let ending = match next() % 5 {
+                0 => Ending::Stopped,
+                1 => Ending::Killed {
+                    resource: KillResource::Memory,
+                    exceeded_kb: NonZeroU64::new(kb).expect("nonzero"),
+                },
+                _ => Ending::Exited,
+            };
+            let effective_kb = match ending {
+                Ending::Exited => kb,
+                Ending::Killed {
+                    resource: KillResource::Memory,
+                    exceeded_kb,
+                } => beyond(exceeded_kb),
+                _ => 0,
+            };
+            assert_raise_does_not_saturate(
+                &entry,
+                ops[op_idx].memory,
+                obs_t,
+                effective_kb,
+                window_s,
+                h,
+                step,
+            );
+            entry.record(
+                &Observation {
+                    peak_memory_kb: kb,
+                    cpu_millicores: Some(500 + (next() % 4_000)),
+                    peak_disk_kb: kb / 2,
+                    ending,
+                    now_s: obs_t,
+                },
+                window_s,
+                h,
+                &mut ops[op_idx],
+            );
+        }
+    }
+
+    fn encode_legacy_v5_entry(key: &SketchKey, last_seen_s: u64) -> Vec<u8> {
+        let mut v5_entry = Entry {
+            samples: 1,
+            last_seen_s,
+            period: 0,
+            ..Entry::default()
+        };
+        v5_entry.current.memory.add(40_000, 1);
+        v5_entry.current.max_memory_kb = 40_000;
+        v5_entry.current.cpu.add(2_000, 1);
+        v5_entry.current.max_cpu_millicores = 2_000;
+        v5_entry.current.disk.add(8_000, 1);
+        v5_entry.current.max_disk_kb = 8_000;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.push(SNAPSHOT_VERSION_V5);
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(&last_seen_s.to_le_bytes());
+        bytes.extend_from_slice(&1_u64.to_le_bytes());
+        encode_entry(&mut bytes, key, &v5_entry);
+        bytes
+    }
+
+    #[test]
+    fn per_dimension_generations_clear_only_mismatched_dimensions() {
+        let h = Duration::from_hours(24);
+        let make = || {
+            ResourceSketch::with_shards(
+                policy(20, 50, Vec::new()),
+                small_budget(),
+                Duration::from_hours(48),
+                h,
+                1,
+            )
+        };
+        let mut source = make();
+        let both_key = SketchKey::for_attempt(Some("//pkg:both"), Some("Rustc"), "");
+        let cpu_only_key = SketchKey::for_attempt(Some("//pkg:cpu_only"), Some("Rustc"), "");
+        source.observe(
+            both_key.clone(),
+            &Observation {
+                peak_memory_kb: 40_000,
+                cpu_millicores: Some(2_000),
+                peak_disk_kb: 8_000,
+                now_s: 43_200, // mid-half-life (j = 32)
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        source.observe(
+            cpu_only_key.clone(),
+            &Observation {
+                cpu_millicores: Some(3_000),
+                now_s: 43_200,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+
+        // 1) v6 snapshot with mismatched CPU generation (3/4/4 vs CURRENT 4/4/4): keeps memory &
+        // disk, clears only CPU, and drops the CPU-only entry.
+        let mut v6_bytes = source.encode_snapshot(43_200);
+        v6_bytes[5..9].copy_from_slice(&3_u32.to_le_bytes());
+        assert_eq!(Snapshot::compatible_written_at(&v6_bytes), Ok(43_200));
+        let decoded = Snapshot::decode(&v6_bytes, usize::MAX, h).expect("v6 decode");
+        let mut restored = make();
+        assert_eq!(restored.load(decoded, 43_201), Ok(1));
+        assert!(
+            restored.lookup(&cpu_only_key, 43_201).is_none(),
+            "CPU-only entry is empty after clearing CPU and must not be restored"
+        );
+        let entry = restored.lookup(&both_key, 43_201).expect("both_key");
+        assert_eq!(entry.max_cpu_millicores(), 0);
+        assert_eq!(entry.current.cpu.total(), 0);
+        assert_eq!(entry.max_memory_kb(), 40_000);
+        assert_eq!(entry.max_disk_kb(), 8_000);
+        assert_eq!(restored.sibling_cpu("//pkg:other", "Rustc", 43_201), None);
+        let shaped = restored.shape(&entry, LiveUsage::default());
+        assert_eq!(shaped.cpu_count, None);
+        assert_eq!(shaped.memory_kb, 48_000);
+        assert_eq!(shaped.disk_kb, 9_600);
+
+        // 2) Memory and disk generation mismatch (4/3/3 vs 4/4/4): keeps CPU and sibling CPU,
+        // clears memory and disk.
+        let mut mem_disk_bad = source.encode_snapshot(43_200);
+        mem_disk_bad[9..13].copy_from_slice(&3_u32.to_le_bytes());
+        mem_disk_bad[13..17].copy_from_slice(&3_u32.to_le_bytes());
+        let decoded_md = Snapshot::decode(&mem_disk_bad, usize::MAX, h).expect("md decode");
+        let mut restored_md = make();
+        assert_eq!(restored_md.load(decoded_md, 43_201), Ok(2));
+        let md_entry = restored_md.lookup(&both_key, 43_201).expect("md both");
+        assert_eq!(md_entry.max_cpu_millicores(), 2_000);
+        assert_eq!(md_entry.max_memory_kb(), 0);
+        assert_eq!(md_entry.max_disk_kb(), 0);
+        assert_eq!(md_entry.current.memory.total(), 0);
+        assert_eq!(md_entry.current.disk.total(), 0);
+    }
+
+    #[test]
+    fn v5_record_under_bumped_cpu_generation_keeps_memory_and_disk() {
+        let h = Duration::from_hours(24);
+        let both_key = SketchKey::for_attempt(Some("//pkg:both"), Some("Rustc"), "");
+        // Legacy v5 record (generation 4 -> 4/4/4) restored under a bumped CPU generation
+        // (5/4/4): migrates memory & disk using U = TABLE[j(last_seen_s)] and clears only CPU.
+        let v5_bytes = encode_legacy_v5_entry(&both_key, 43_200);
+        let migrated = Snapshot::decode(&v5_bytes, usize::MAX, h).expect("v5 decode");
+        assert_eq!(migrated.generations, ResourceGenerations::uniform(4));
+        let expected_unit = unit_weight(43_200, 86_400);
+        assert_eq!(expected_unit, WEIGHT_TABLE[32]);
+        assert_eq!(
+            migrated.entries[0].1.current.memory.0[Hist::bucket(40_000)],
+            expected_unit
+        );
+        let mut next_gen = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_hours(48),
+            h,
+            1,
+        );
+        let cpu_bumped = ResourceGenerations {
+            cpu: 5,
+            memory: 4,
+            disk: 4,
+        };
+        assert_eq!(
+            next_gen.load_for_generations(migrated, 43_201, cpu_bumped),
+            Ok(1)
+        );
+        let entry = next_gen.lookup(&both_key, 43_201).expect("migrated entry");
+        assert_eq!(entry.max_cpu_millicores(), 0);
+        assert_eq!(entry.current.cpu.total(), 0);
+        assert_eq!(entry.max_memory_kb(), 40_000);
+        assert_eq!(entry.current.memory.0[Hist::bucket(40_000)], expected_unit);
+        assert_eq!(entry.max_disk_kb(), 8_000);
+        assert_eq!(entry.current.disk.0[Hist::bucket(8_000)], expected_unit);
+    }
+
+    #[test]
+    fn saturated_cpu_histograms_shape_without_overflow() {
+        let mut entry = Entry {
+            samples: 2,
+            last_seen_s: 100,
+            period: 1,
+            ..Entry::default()
+        };
+        entry.current.cpu.0[CpuHist::bucket(2_000)] = u64::MAX;
+        entry.current.max_cpu_millicores = 2_000;
+        entry.previous.cpu.0[CpuHist::bucket(1_000)] = u64::MAX;
+        entry.previous.max_cpu_millicores = 1_000;
+        assert!(
+            entry
+                .completed_cpu_at(1, Percent::from_percent(95))
+                .is_some()
+        );
+        let sketch = ResourceSketch::with_shards(
+            policy(0, 95, Vec::new()),
+            small_budget(),
+            Duration::from_hours(48),
+            Duration::from_hours(24),
+            1,
+        );
+        let shaped = sketch.shape(&entry, LiveUsage::default());
+        assert!(shaped.cpu_count.is_some_and(|c| c > 0));
+    }
+
+    #[test]
+    fn dropped_rotated_out_observation_leaves_last_seen_s_unchanged() {
+        let h = 86_400_u64;
+        let window_s = 2 * h;
+        let half_s = window_s / 2;
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(window_s),
+            Duration::from_secs(h),
+            1,
+        );
+        let key = oom_key();
+        let t_live = 2 * half_s + 100; // period 2
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            50_000,
+            t_live,
+        );
+        let before = sketch.lookup(&key, t_live).expect("entry");
+        assert_eq!(before.last_seen_s, t_live);
+        assert_eq!(before.samples, 1);
+
+        // Observation from period 0 (age = 2 > 1) must be dropped without mutating last_seen_s.
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            99_000,
+            50,
+        );
+        let after = sketch.lookup(&key, t_live).expect("entry");
+        assert_eq!(after.last_seen_s, t_live);
+        assert_eq!(after.samples, 1);
+        assert_eq!(after.current.memory, before.current.memory);
+        assert_eq!(after.previous.memory, before.previous.memory);
     }
 }

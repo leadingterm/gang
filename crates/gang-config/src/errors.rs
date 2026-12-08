@@ -31,6 +31,18 @@ pub enum ConfigError {
         /// Configured CPU sampling interval.
         sample_interval: Duration,
     },
+    /// `actions.history_window` exceeds 31 `actions.history_half_life`s.
+    #[error(
+        "actions.history_window {history_window:?} must be at most {max} times actions.history_half_life {history_half_life:?}",
+        max = crate::ActionsConfig::MAX_HISTORY_HALF_LIVES,
+    )]
+    #[fix("raise actions.history_half_life or lower actions.history_window")]
+    HistoryHalfLifeTooShort {
+        /// Configured history retention window.
+        history_window: Duration,
+        /// Configured sample weight half-life.
+        history_half_life: Duration,
+    },
     /// The `gang.toml` text is not valid TOML or does not match the configuration schema;
     /// unknown backends and unknown fields are reported here with the accepted keys.
     #[error("invalid gang.toml")]
@@ -496,44 +508,8 @@ mod tests {
 
     /// One value of every variant.
     fn every_variant() -> Vec<ConfigError> {
-        vec![
-            ConfigError::Gang(syntax_error()),
-            ConfigError::Render(
-                toml::to_string(&Unserializable).expect_err("the value cannot be serialized"),
-            ),
-            ConfigError::ScaleInDwellTooShort {
-                scale_in_dwell: Duration::from_secs(59),
-                load_half_life: Duration::from_mins(1),
-            },
-            ConfigError::DefaultIsaWithoutFleet(Isa::Aarch64),
-            ConfigError::FleetOptions {
-                fleet: fleet(),
-                source: Box::new(syntax_error()),
-            },
-            ConfigError::DuplicateFleet(fleet()),
-            ConfigError::DuplicateInstanceType {
-                fleet: fleet(),
-                instance_type: InstanceType::LOCAL,
-            },
-            ConfigError::TooManyFleets {
-                count: MAX_FLEETS + 1,
-            },
-            ConfigError::FleetBounds {
-                fleet: fleet(),
-                min_instances: 6,
-                max_instances: 4,
-            },
-            ConfigError::ScheduledMinimumBounds {
-                fleet: fleet(),
-                instances: 5,
-                min_instances: 0,
-                max_instances: 4,
-            },
-            ConfigError::FleetSandboxNotConfigured {
-                fleet: fleet(),
-                key: "bwrap".to_owned(),
-            },
-            ConfigError::FleetSet("incompatible fleets".to_owned()),
+        let mut variants = fleet_and_action_variants();
+        variants.extend([
             ConfigError::AuthenticationProviderNotConfigured(provider()),
             ConfigError::ReservedProviderName(provider()),
             ConfigError::AuthenticationRequiresTls,
@@ -570,10 +546,6 @@ mod tests {
                 stop_timeout: Duration::from_mins(1),
                 attempt_budget: Duration::from_mins(1),
             },
-            ConfigError::SustainedWindowSamples {
-                window: Duration::from_secs(1),
-                sample_interval: Duration::from_secs(1),
-            },
             ConfigError::HandoverOutlastsCli {
                 window: Duration::from_secs(15),
                 call_timeout: Duration::from_secs(2),
@@ -593,6 +565,57 @@ mod tests {
             ConfigError::StaleThresholdNotAboveRefresh,
             ConfigError::HistoryWindowNotWholeSteps,
             ConfigError::DashboardLoginProviderNotConfigured(provider()),
+        ]);
+        variants
+    }
+
+    fn fleet_and_action_variants() -> Vec<ConfigError> {
+        vec![
+            ConfigError::Gang(syntax_error()),
+            ConfigError::Render(
+                toml::to_string(&Unserializable).expect_err("the value cannot be serialized"),
+            ),
+            ConfigError::ScaleInDwellTooShort {
+                scale_in_dwell: Duration::from_secs(59),
+                load_half_life: Duration::from_mins(1),
+            },
+            ConfigError::SustainedWindowSamples {
+                window: Duration::from_secs(1),
+                sample_interval: Duration::from_secs(1),
+            },
+            ConfigError::HistoryHalfLifeTooShort {
+                history_window: Duration::from_hours(32 * 24),
+                history_half_life: Duration::from_hours(24),
+            },
+            ConfigError::DefaultIsaWithoutFleet(Isa::Aarch64),
+            ConfigError::FleetOptions {
+                fleet: fleet(),
+                source: Box::new(syntax_error()),
+            },
+            ConfigError::DuplicateFleet(fleet()),
+            ConfigError::DuplicateInstanceType {
+                fleet: fleet(),
+                instance_type: InstanceType::LOCAL,
+            },
+            ConfigError::TooManyFleets {
+                count: MAX_FLEETS + 1,
+            },
+            ConfigError::FleetBounds {
+                fleet: fleet(),
+                min_instances: 6,
+                max_instances: 4,
+            },
+            ConfigError::ScheduledMinimumBounds {
+                fleet: fleet(),
+                instances: 5,
+                min_instances: 0,
+                max_instances: 4,
+            },
+            ConfigError::FleetSandboxNotConfigured {
+                fleet: fleet(),
+                key: "bwrap".to_owned(),
+            },
+            ConfigError::FleetSet("incompatible fleets".to_owned()),
         ]
     }
 

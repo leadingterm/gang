@@ -740,6 +740,87 @@ impl<'a> Cluster<'a> {
         }
     }
 
+    /// Reads every stored resource-history record `(id_hex, body)` directly from the cluster
+    /// database without issuing controller RPCs.
+    pub(crate) fn observe_resource_history(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        use base64::Engine as _;
+        match &self.database {
+            ClusterDatabase::DynamoDb(database) => database
+                .partition_items(TABLE, "rec#resource-history")
+                .into_iter()
+                .map(|(sk, item)| {
+                    let encoded = item
+                        .get("body")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|attr| attr.get("B"))
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            E2eError::system(format!(
+                                "malformed resource-history body.B for {sk}; item={item:?}"
+                            ))
+                        })?;
+                    let body = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(E2eError::system_from(
+                            "decoding resource-history base64 body",
+                        ))?;
+                    Ok((sk, body))
+                })
+                .collect(),
+            ClusterDatabase::Postgres {
+                server, database, ..
+            } => self.runtime.block_on(crate::tls_client::within(
+                DIAGNOSTIC_TIMEOUT,
+                "observing postgresql resource history",
+                async {
+                    let (client, connection) = tokio_postgres::Config::new()
+                        .host_path(server.socket_dir())
+                        .port(server.port())
+                        .user(SUPERUSER)
+                        .dbname(database)
+                        .connect(tokio_postgres::NoTls)
+                        .await
+                        .map_err(E2eError::system_from(
+                            "connecting to observe postgresql resource history",
+                        ))?;
+                    let mut drivers = JoinSet::new();
+                    drivers.spawn(connection);
+                    let rows = client
+                        .query(
+                            "SELECT id, body FROM expiring_records WHERE kind = $1",
+                            &[&"resource-history"],
+                        )
+                        .await
+                        .map_err(E2eError::system_from("reading postgresql resource history"))?;
+                    drop(client);
+                    drivers
+                        .join_next()
+                        .await
+                        .ok_or_else(|| {
+                            E2eError::system("postgresql resource history driver missing")
+                        })?
+                        .map_err(E2eError::system_from(
+                            "joining postgresql resource history connection",
+                        ))?
+                        .map_err(E2eError::system_from(
+                            "driving postgresql resource history connection",
+                        ))?;
+                    rows.into_iter()
+                        .map(|row| {
+                            let id: Vec<u8> = row.try_get("id").map_err(E2eError::system_from(
+                                "decoding postgresql resource history id",
+                            ))?;
+                            let body: Vec<u8> = row.try_get("body").map_err(
+                                E2eError::system_from("decoding postgresql resource history body"),
+                            )?;
+                            Ok((hex::encode(id), body))
+                        })
+                        .collect()
+                },
+            )),
+        }
+    }
+
     pub(crate) fn wait_for_controller_health(&self, index: usize) -> Result<()> {
         self.wait_for_controller_health_within(index, self.stack.settings().startup_timeout)
     }

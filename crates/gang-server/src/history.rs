@@ -181,7 +181,10 @@ impl LearnedHistoryStore {
 
     /// Reads complete valid histories without claiming authority or deleting another holder's
     /// staged chunks. Heavy import finishes before a prepared contender requests handover.
-    pub(crate) async fn prepare<R: ExpiringRecordPort>(
+    ///
+    /// # Errors
+    /// Returns a storage or framing error if heads or chunks cannot be read.
+    pub async fn prepare<R: ExpiringRecordPort>(
         &mut self,
         repository: &R,
         now: Timestamp,
@@ -194,7 +197,7 @@ impl LearnedHistoryStore {
     }
 
     /// Stores fingerprints of the native post-import representation, not a second body copy.
-    pub(crate) fn prepared(&mut self, records: &[LearnedHistory]) {
+    pub fn prepared(&mut self, records: &[LearnedHistory]) {
         self.prepared.clear();
         self.prepared.extend(
             records
@@ -206,7 +209,10 @@ impl LearnedHistoryStore {
 
     /// A bounded authority check only; canonical reconciliation is persistence work, not
     /// a destructive reload of the running engine during promotion.
-    pub(crate) async fn activate<R: ExpiringRecordPort>(
+    ///
+    /// # Errors
+    /// Returns a storage error or [`HistoryError::Fenced`] if the lease is no longer valid.
+    pub async fn activate<R: ExpiringRecordPort>(
         &mut self,
         repository: &R,
         lease: &Lease,
@@ -1043,5 +1049,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(canonical.as_slice(), std::slice::from_ref(&old_records[1]));
+    }
+
+    #[tokio::test]
+    async fn rollback_skipping_unreadable_head_preserves_it_across_activate_and_flush() {
+        let repository = FakeRepository::default();
+        let v6_lease = lease(&repository).await;
+        let v6_record = entry(1, 64, time(50_000));
+        store()
+            .flush(
+                &repository,
+                &v6_lease,
+                time(10),
+                std::slice::from_ref(&v6_record),
+            )
+            .await
+            .unwrap();
+        repository.release(&v6_lease).await.unwrap();
+
+        // Rollback controller prepares, skips the unreadable v6 record on restore (`prepared(&[])`),
+        // activates leadership, and flushes an unrelated target: `preserved` keeps the v6 head.
+        let mut rollback = store();
+        let mut prepared = Vec::new();
+        rollback
+            .prepare(&repository, time(20), &mut prepared)
+            .await
+            .unwrap();
+        assert_eq!(prepared.as_slice(), std::slice::from_ref(&v6_record));
+        rollback.prepared(&[]);
+        let rb_lease = lease(&repository).await;
+        rollback
+            .activate(&repository, &rb_lease, time(30))
+            .await
+            .unwrap();
+        let other = entry(2, 64, time(50_000));
+        rollback
+            .flush(
+                &repository,
+                &rb_lease,
+                time(40),
+                std::slice::from_ref(&other),
+            )
+            .await
+            .unwrap();
+
+        let mut after = Vec::new();
+        store()
+            .prepare(&repository, time(50), &mut after)
+            .await
+            .unwrap();
+        assert_eq!(after, vec![v6_record, other]);
     }
 }

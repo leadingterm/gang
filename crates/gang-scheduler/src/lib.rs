@@ -97,11 +97,11 @@ pub use scheduler::{
 };
 pub use servable::Servable;
 pub use sketch::{
-    Budget, CPU_HIST_BUCKETS, CpuHist, DEFAULT_HEADROOM_PERCENT, DEFAULT_MEMORY_BUDGET_BYTES,
-    DEFAULT_WINDOW_DAYS, ENTRY_BYTES, Ending, Entry, Family, HIST_BUCKETS, Half, HintRow, Hist,
-    LiveUsage, MemoryDemand, Observation, OperationPeaks, PROBATION_ENTRY_BYTES, Policy,
-    RESOURCE_GENERATION, ResourceSketch, SHARDS, Shaped, SizeClass, SketchError, SketchKey,
-    Snapshot, Stats,
+    Budget, CPU_HIST_BUCKETS, CpuHist, DEFAULT_HALF_LIFE_HOURS, DEFAULT_HEADROOM_PERCENT,
+    DEFAULT_MEMORY_BUDGET_BYTES, DEFAULT_WINDOW_DAYS, ENTRY_BYTES, Ending, Entry, Family,
+    HIST_BUCKETS, Half, HintRow, Hist, LiveUsage, MemoryDemand, Observation, OperationPeaks,
+    PROBATION_ENTRY_BYTES, Policy, ResourceGenerations, ResourceSketch, SHARDS, Shaped, SizeClass,
+    SketchError, SketchKey, Snapshot, Stats,
 };
 pub use snapshot::{fill_snapshot, project_snapshot};
 pub use timers::{DueTimer, TimerEffects, TimerKind, TimerQueue, TimerSubject, on_timer};

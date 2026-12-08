@@ -26,6 +26,7 @@ gang-mtls = { workspace = true }
 gang-oidc = { workspace = true }
 gang-os = { workspace = true }
 gang-reapi = { workspace = true }
+gang-scheduler = { workspace = true }
 gang-state = { workspace = true }
 gang-spi = { workspace = true }
 gang-tls = { workspace = true }
@@ -65,7 +66,6 @@ futures = { workspace = true }
 gang-aws-sdk = { workspace = true }
 gang-dynamodb = { workspace = true, features = ["test-support"] }
 gang-postgres = { workspace = true }
-gang-scheduler = { workspace = true }
 gang-server = { workspace = true }
 gang-sqlite = { workspace = true }
 tonic = { workspace = true }

@@ -103,6 +103,21 @@ impl FakeDynamoDb {
             .cloned()
     }
 
+    /// Clones every stored item in partition `pk` of `table` without issuing a request.
+    #[must_use]
+    pub fn partition_items(&self, table: &str, pk: &str) -> Vec<(String, Map<String, Value>)> {
+        let state = self.state.lock();
+        let Some(table) = state.db.tables.get(table) else {
+            return Vec::new();
+        };
+        table
+            .items
+            .iter()
+            .filter(|((item_pk, _), _)| item_pk == pk)
+            .map(|((_, sk), item)| (sk.clone(), item.clone()))
+            .collect()
+    }
+
     /// Returns the number of Query requests received.
     #[must_use]
     pub fn queries(&self) -> u64 {

@@ -177,6 +177,7 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             Self::check_leadership(&server)?;
         }
         Self::check_cpu(&actions.cpu)?;
+        Self::check_history(&actions)?;
         let fleets = Fleets::resolve(fleets, &provisioner, &sandbox, actions.memory.reserve.get())?;
         if server.role != ServerRole::CacheProxy {
             if database.is_none() {
@@ -303,6 +304,16 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             return Err(ConfigError::SustainedWindowSamples {
                 window: cpu.sustained_window.get(),
                 sample_interval: cpu.sample_interval.get(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_history(actions: &ActionsConfig) -> Result<(), ConfigError> {
+        if !actions.history_window_in_range() {
+            return Err(ConfigError::HistoryHalfLifeTooShort {
+                history_window: actions.history_window.get(),
+                history_half_life: actions.history_half_life.get(),
             });
         }
         Ok(())

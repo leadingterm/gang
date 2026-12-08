@@ -5672,7 +5672,8 @@ mod tests {
             .iter()
             .find(|record| record.key == crate::history::resource_key(key))
             .expect("exported history");
-        let snapshot = crate::sketch::Snapshot::decode(&record.body[9..], 1)
+        let half_life = sched.policy().actions.history_half_life.get();
+        let snapshot = crate::sketch::Snapshot::decode(&record.body[9..], 1, half_life)
             .expect("unchanged v1 payload codec");
         let exported = &snapshot.entries[0].1;
         assert_eq!(exported.current.max_memory_kb, peak_kb);

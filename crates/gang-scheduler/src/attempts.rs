@@ -2233,6 +2233,7 @@ mod tests {
                 probation: 8,
             },
             Duration::from_hours(24),
+            Duration::from_hours(24),
             1,
         )
     }
@@ -3232,7 +3233,7 @@ mod tests {
         let killed = run_attempt(&mut env, (op, &profile), (1, 2), oom, Termination::Exited);
         assert!(matches!(killed, ExecutedOutcome::EscalatedRequeue { .. }));
         let entry = history(&mut env);
-        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.memory_weight(), 1_u64 << 32);
         assert_eq!(entry.max_memory_kb(), 5 * GIB_KB + 1, "a kill proves more");
 
         // The retry ran under the escalated 8 GiB reservation and finished using 6 GiB.
@@ -3250,8 +3251,8 @@ mod tests {
         assert!(matches!(exited, ExecutedOutcome::AwaitingCompletion { .. }));
         let entry = history(&mut env);
         assert_eq!(
-            entry.memory_samples(),
-            1,
+            entry.memory_weight(),
+            1_u64 << 32,
             "the operation still contributes one sample"
         );
         assert_eq!(entry.max_memory_kb(), 6 * GIB_KB);
@@ -3287,8 +3288,8 @@ mod tests {
         );
         let after = history(&mut env);
         assert_eq!(
-            after.memory_samples(),
-            before.memory_samples(),
+            after.memory_weight(),
+            before.memory_weight(),
             "a truncated peak inside the reservation is not demand: it could only lower the estimate"
         );
         assert_eq!(
@@ -3344,8 +3345,8 @@ mod tests {
         );
         let entry = env.sk.lookup(&key, 21).unwrap_or_default();
         assert_eq!(
-            entry.memory_samples(),
-            1,
+            entry.memory_weight(),
+            1_u64 << 32,
             "a kill past the assigned 4 GiB proves demand, whatever the ledger grew to"
         );
         assert_eq!(entry.max_memory_kb(), 6 * GIB_KB + 1);
@@ -3553,7 +3554,7 @@ mod tests {
                 termination,
             );
             let entry = history(&mut env);
-            assert_eq!(entry.memory_samples(), 0, "{termination:?}");
+            assert_eq!(entry.memory_weight(), 0, "{termination:?}");
             assert_eq!(entry.max_disk_kb(), 0, "{termination:?}");
             assert_eq!(
                 entry.max_cpu_millicores(),

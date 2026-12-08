@@ -14,6 +14,10 @@ mod sqlite {
     use tempfile::TempDir;
 
     gang_testkit::database_contract!(@history fresh, crate::support::history_contract);
+    gang_testkit::database_contract!(
+        @history_cases fresh, crate::support::history_contract;
+        history_v5_upgrade_and_v6_rollback
+    );
 
     fn fresh() -> std::future::Ready<Result<Fixture<Sqlite>, Box<dyn Error>>> {
         std::future::ready(fresh_database())
@@ -39,6 +43,10 @@ mod postgres {
     use gang_testkit::{Fixture, SUPERUSER, shared_postgres};
 
     gang_testkit::database_contract!(@history fresh, crate::support::history_contract);
+    gang_testkit::database_contract!(
+        @history_cases fresh, crate::support::history_contract;
+        history_v5_upgrade_and_v6_rollback
+    );
 
     async fn fresh() -> Result<Fixture<Postgres>, Box<dyn Error>> {
         let server = shared_postgres()?;
@@ -72,6 +80,10 @@ mod dynamodb {
     use gang_testkit::{FakeDynamoDb, Fixture};
 
     gang_testkit::database_contract!(@history fresh, crate::support::history_contract);
+    gang_testkit::database_contract!(
+        @history_cases fresh, crate::support::history_contract;
+        history_v5_upgrade_and_v6_rollback
+    );
 
     struct AdvancingClock(TestClock);
 
