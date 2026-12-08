@@ -12,6 +12,7 @@ workspace_rust_library(
     # alone when they run locally; a remote executor gives every action its own machine, so the tag
     # reserves nothing there.
     integration_test_tags = ["exclusive-if-local"],
+    test_support = True,
     deps = [
         "//crates/gang-clock:gang_clock",
         "//crates/gang-config:gang_config",

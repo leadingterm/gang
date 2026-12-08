@@ -117,6 +117,8 @@ def declare(ctx):
     dev_dependency_names = []
     test_support_dev_dependencies = []
     for name in sorted(dev_dependencies.keys()):
+        if name == package_name:
+            continue
         value = dev_dependencies[name]
         if type(value) == "dict" and "test-support" in value.get("features", []):
             test_support_dev_dependencies.append(name)

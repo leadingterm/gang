@@ -8,6 +8,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 gang-clock = { workspace = true }
 gang-config = { workspace = true }
@@ -18,4 +21,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 gang-reconciler = { workspace = true }
+gang-scheduler = { path = ".", features = ["test-support"] }
 gang-testkit = { workspace = true }

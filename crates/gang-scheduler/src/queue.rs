@@ -409,6 +409,59 @@ impl OperationQueue {
             .map_or(0, |index| index.tiers[tier.dispatch_index()].len())
     }
 
+    /// Whether `entry` is in `fleet`'s index for its tier, or in the global order without a fleet.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn contains(&self, fleet: Option<usize>, entry: QueueKey) -> bool {
+        match fleet {
+            None => self.global.contains(&entry),
+            Some(fleet) => self.by_fleet.get(fleet).is_some_and(|index| {
+                index.tiers[PriorityTier::from_priority(entry.priority.0).dispatch_index()]
+                    .contains(&entry)
+            }),
+        }
+    }
+
+    /// Current placement scan epoch for `fleet`, incremented at each fleet scan.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn scan_epoch(&self, fleet: usize) -> u64 {
+        self.pending.scan_epoch(fleet)
+    }
+
+    /// The fleet whose current placement scan epoch stamped `op`'s pending reason, if any.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn pending_scan_fleet(&self, op: &Operation) -> Option<usize> {
+        self.pending.current_scan_fleet(op)
+    }
+
+    /// Queued entries in `fleet` that a placement scan of budget `limit` could have inspected:
+    /// up to `limit` from the front of each tier (head segment) and up to `limit` ending at each
+    /// tier's resume cursor, or at the tail when the cursor wrapped (resume segment).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scan_window(&self, fleet: usize, limit: usize) -> impl Iterator<Item = QueueKey> + '_ {
+        self.by_fleet.get(fleet).into_iter().flat_map(move |index| {
+            index
+                .tiers
+                .iter()
+                .zip(index.resume)
+                .flat_map(move |(tier, cursor)| {
+                    let head = tier.iter().copied().take(limit);
+                    let upper = match cursor {
+                        Some(at) => std::ops::Bound::Included(at),
+                        None => std::ops::Bound::Unbounded,
+                    };
+                    let resume = tier
+                        .range((std::ops::Bound::Unbounded, upper))
+                        .rev()
+                        .copied()
+                        .take(limit);
+                    head.chain(resume)
+                })
+        })
+    }
+
     /// Inserts an operation into the global index and every candidate fleet index.
     pub fn enqueue(&mut self, key: OperationKey, candidates: FleetSet, priority: i32, seq: u64) {
         let entry = QueueKey::new(priority, seq, key);

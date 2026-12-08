@@ -242,11 +242,15 @@ def workspace_rust_library(
         env = test_env,
     )
     _workspace_rust_doc_test(name = name, deps = dev_deps)
+
+    # A library's own integration tests link its test-support build when it declares one, as its
+    # unit tests compile with `cfg(test)`.
+    tested = name + "_test_support" if test_support else name
     integration_targets = _workspace_rust_integration_tests(
         name = name,
         compile_data = test_data,
         data = runtime_data,
-        deps = _unique([":" + name] + deps + dev_deps),
+        deps = _unique([":" + tested] + deps + dev_deps),
         proc_macro_deps = _unique(proc_macro_deps or []),
         env = test_env,
         tags = integration_test_tags or [],
