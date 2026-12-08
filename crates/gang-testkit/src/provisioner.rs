@@ -1,6 +1,6 @@
 //! An in-memory provisioner and worker-side ports for tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,6 +74,7 @@ struct State {
     desired: Vec<(FleetName, u32)>,
     terminations: Vec<(InstanceId, TerminationMode)>,
     managed_retirement: bool,
+    detached: BTreeSet<InstanceId>,
     failures: Failures,
     advance_on_supply: Option<(Arc<TestClock>, Duration)>,
     identity: Option<InstanceIdentity>,
@@ -146,6 +147,7 @@ impl FakeProvisioner {
                 desired: Vec::new(),
                 terminations: Vec::new(),
                 managed_retirement: false,
+                detached: BTreeSet::new(),
                 failures: Failures::default(),
                 advance_on_supply: None,
                 identity,
@@ -517,6 +519,11 @@ impl ProvisionerPort for FakeProvisioner {
         }
         let state = self.state.lock();
         let instance = approval.instance.instance();
+        if state.detached.contains(instance) {
+            return Err(PortError::backend(io::Error::other(
+                "worker retirement identity does not match provider membership",
+            )));
+        }
         if !state.supplies.get(fleet.name).is_some_and(|supply| {
             supply
                 .instances
@@ -550,20 +557,29 @@ impl ProvisionerPort for FakeProvisioner {
                     )));
                 }
                 let mut state = self.state.lock();
-                let Some(supply) = state.supplies.get_mut(fleet.name) else {
+                let State {
+                    supplies,
+                    detached,
+                    terminations,
+                    ..
+                } = &mut *state;
+                let Some(supply) = supplies.get_mut(fleet.name) else {
                     return Ok(gang_spi::RemovalProgress::Removed);
                 };
                 if let Some(index) = supply.instances.iter().position(|member| {
                     member.id == incarnation.instance
                         && member.launched_at == incarnation.launched_at
                 }) {
+                    // A managed provider takes the member out of its group first and terminates
+                    // it on the next reconciliation, so the member stays visible meanwhile.
+                    if detached.insert(incarnation.instance.clone()) {
+                        return Ok(gang_spi::RemovalProgress::Pending);
+                    }
                     supply.instances.remove(index);
                     if intent.mode == TerminationMode::ScaleIn {
                         supply.desired = supply.desired.saturating_sub(1);
                     }
-                    state
-                        .terminations
-                        .push((incarnation.instance.clone(), intent.mode));
+                    terminations.push((incarnation.instance.clone(), intent.mode));
                 }
                 Ok(gang_spi::RemovalProgress::Removed)
             })
