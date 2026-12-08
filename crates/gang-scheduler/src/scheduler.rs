@@ -2528,7 +2528,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::attempts::{KillReason, TerminalFailure, WorkerFailure, WorkerFailureCode};
+    use gang_spi::KillReason;
+
+    use crate::attempts::{TerminalFailure, WorkerFailure, WorkerFailureCode};
     use crate::escalation::{EscalationFailureReason, KillCause, KillResource};
     use crate::handoff::RehomeReason;
     use crate::operations::OperationStage;

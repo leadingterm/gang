@@ -69,6 +69,9 @@ fn verify_speculation_under_cleanup_races(seed: u64) {
         };
         grants += 1;
         let (_, attempt) = running_attempt(&sim, fill);
+        if race == 2 {
+            sim.silence_worker(worker);
+        }
         sim.advance_to_tick(lease.shadow);
         let grace = sim.scheduler.policy().actions.backfill_cleanup_grace();
         if race != 0 {

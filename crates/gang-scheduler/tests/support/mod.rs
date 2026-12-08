@@ -39,7 +39,7 @@ use gang_scheduler::{
     candidate_fleets, cmp_reserved_cpu_fraction, select_worker_for_operation,
     weight_for_reservation,
 };
-use gang_spi::{ActionsView, ListingLimits, ObservedCapacity, SchedulerSnapshot};
+use gang_spi::{ActionsView, KillReason, ListingLimits, ObservedCapacity, SchedulerSnapshot};
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, BuildId, Bytes, Capability, CpuWeight, Digest,
     FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, FleetSet, InstanceId,
@@ -312,7 +312,27 @@ pub(crate) struct Sim {
     /// Whether the mid-soak rollout to `host:next` has begun.
     pub(crate) rolled_out: bool,
     pub(crate) liveness: Option<Liveness>,
+    /// Kills the fake workers have been told of and have not yet acknowledged, in arrival order.
+    pub(crate) pending_kills: Vec<PendingKill>,
+    /// Workers that never act on a `Kill`: a fault a scenario injects with
+    /// [`Self::silence_worker`], where the real worker always acknowledges.
+    pub(crate) silent_workers: HashSet<WorkerKey>,
+    /// What the fake workers reported through [`Self::report`], in order, by attempt.
+    pub(crate) outbox: Vec<(AttemptId, WorkerEvent)>,
 }
+
+/// A `Kill` a fake worker has received and will acknowledge at `due_ms`.
+pub(crate) struct PendingKill {
+    pub(crate) due_ms: u64,
+    pub(crate) worker: WorkerKey,
+    pub(crate) attempt_id: AttemptId,
+    pub(crate) reason: KillReason,
+}
+
+/// How long a fake worker takes to stop an attempt it was told to kill. A real worker stops the
+/// action within `actions.kill_grace` (`SIGTERM`, then `cgroup.kill`), so the acknowledgement
+/// is due well inside the cleanup grace the scheduler allows it.
+pub(crate) const KILL_ACK_MS: u64 = 1_000;
 
 /// A queued action that fits a worker with room, watched until it is placed: however many
 /// blocked actions are queued ahead of it, a fleet scan reaches it within `bound` scans.
@@ -379,6 +399,9 @@ impl Sim {
             vary_capacity: false,
             rolled_out: false,
             liveness: None,
+            pending_kills: Vec::new(),
+            silent_workers: HashSet::new(),
+            outbox: Vec::new(),
         }
     }
 
@@ -1196,7 +1219,116 @@ impl Sim {
         self.check_invariants("going_away");
     }
 
+    /// Makes `worker` ignore every `Kill`, as a worker that hangs without dying would.
+    pub(crate) fn silence_worker(&mut self, worker: WorkerKey) {
+        self.silent_workers.insert(worker);
+    }
+
+    /// A fake worker reports `event` to the scheduler, and the report is kept in the outbox.
+    pub(crate) fn report(&mut self, worker: WorkerKey, event: WorkerEvent, context: &str) {
+        let attempt = match &event {
+            WorkerEvent::Accept { attempt_id } => attempt_id,
+            WorkerEvent::Executed(executed) => &executed.attempt_id,
+            WorkerEvent::Completed(completed) => &completed.attempt_id,
+            other => unreachable!("a worker reports an attempt, not {other:?}"),
+        };
+        self.outbox.push((attempt.clone(), event.clone()));
+        self.deliver_worker_event(worker, event, context, true);
+    }
+
+    /// A fake worker receives `Kill`. It latches the first one per attempt, as the real
+    /// worker's kill latch does, and acknowledges it [`KILL_ACK_MS`] later.
+    pub(crate) fn receive_kill(
+        &mut self,
+        worker: WorkerKey,
+        attempt_id: AttemptId,
+        reason: KillReason,
+    ) {
+        if self.silent_workers.contains(&worker)
+            || self
+                .pending_kills
+                .iter()
+                .any(|kill| kill.attempt_id == attempt_id)
+        {
+            return;
+        }
+        self.pending_kills.push(PendingKill {
+            due_ms: self.tick_ms + KILL_ACK_MS,
+            worker,
+            attempt_id,
+            reason,
+        });
+    }
+
+    /// Delivers the acknowledgement of every kill due by now, in arrival order, and returns the
+    /// effects they caused. The worker's contract, from the phase the scheduler sees:
+    ///
+    /// - `Offered`: the worker accepted on receipt and aborted before running the action, so it
+    ///   reports `Accept`, then `Completed` failed with the reason's status code
+    ///   (`KillReason::acknowledgement`).
+    /// - `Running`: `Executed` with the reason's termination, then `Completed` failed with the
+    ///   reason's status code (`KillReason::acknowledgement`).
+    /// - `Executed`: the process already ended; the natural `Completed` is not the kill's to send.
+    /// - Unknown attempt or lost worker: nothing; the worker has no attempt to stop.
+    pub(crate) fn acknowledge_due_kills(&mut self) -> Vec<Effect> {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_kills)
+            .into_iter()
+            .partition(|kill| kill.due_ms <= self.tick_ms);
+        self.pending_kills = later;
+        let mut caused = Vec::new();
+        for kill in due {
+            if self.scheduler.workers().get(kill.worker).is_none() {
+                continue;
+            }
+            let attempts = self.scheduler.attempts();
+            let Some(phase) = attempts
+                .lookup_id(&kill.attempt_id)
+                .and_then(|key| attempts.get(key))
+                .map(|attempt| attempt.phase)
+            else {
+                continue;
+            };
+            let acknowledgement = kill.reason.acknowledgement();
+            let completed = || {
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id: kill.attempt_id.clone(),
+                    status: CompletionStatus::Failed(WorkerFailure {
+                        code: WorkerFailureCode::Retryable(acknowledgement.status_code),
+                        message: "attempt killed".to_owned(),
+                        details: Vec::new(),
+                    }),
+                    execution_timestamps: None,
+                })
+            };
+            let mut events = Vec::new();
+            match phase {
+                AttemptPhase::Offered => {
+                    events.push(WorkerEvent::Accept {
+                        attempt_id: kill.attempt_id.clone(),
+                    });
+                    events.push(completed());
+                }
+                AttemptPhase::Running => {
+                    events.push(WorkerEvent::Executed(WorkerExecuted {
+                        attempt_id: kill.attempt_id.clone(),
+                        usage: AttemptUsage::default(),
+                        termination: acknowledgement.termination.into(),
+                        side_channel_memory_failure: false,
+                    }));
+                    events.push(completed());
+                }
+                AttemptPhase::Executed => {}
+            }
+            for event in events {
+                self.report(kill.worker, event, "kill acknowledgement");
+                caused.extend(self.effects.iter().cloned());
+            }
+        }
+        caused
+    }
+
     pub(crate) fn action_timer_sweep(&mut self) {
+        let acknowledged = self.acknowledge_due_kills();
         self.metrics.timer_sweeps += 1;
         self.capture_pre_workers();
         let now = self.now();
@@ -1213,6 +1345,15 @@ impl Sim {
         }
         self.verify_effects("on_timer", true);
         self.check_invariants("on_timer");
+        // Each acknowledgement was verified against its own pre-step state when delivered; a
+        // scenario reading the sweep's effects sees them in chronological order before `on_timer`.
+        if !acknowledged.is_empty() {
+            let sweep = self.effects.as_slice().to_vec();
+            self.effects.clear();
+            for effect in acknowledged.into_iter().chain(sweep) {
+                self.effects.push(effect);
+            }
+        }
     }
 
     pub(crate) fn deliver_worker_event(
@@ -1375,8 +1516,13 @@ impl Sim {
                 Effect::CloseWorker { worker } => {
                     self.worker_lowered_mem.remove(&worker);
                 }
-                Effect::KillWorker { .. }
-                | Effect::SetWorkerDraining { .. }
+                Effect::KillWorker {
+                    worker,
+                    attempt_id,
+                    reason,
+                    ..
+                } => self.receive_kill(worker, attempt_id, reason),
+                Effect::SetWorkerDraining { .. }
                 | Effect::RehomeWorker { .. }
                 | Effect::RecordObservation(_)
                 | Effect::RecordAttempt { .. }

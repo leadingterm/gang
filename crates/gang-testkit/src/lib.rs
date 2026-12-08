@@ -53,6 +53,8 @@ pub mod fence;
 pub mod fork_gate;
 mod generation;
 mod jwt;
+/// Shared contract checks for a worker told to kill an attempt.
+pub mod kill_contract;
 /// Shared contract checks for leader lease implementations.
 pub mod lease_contract;
 mod limits;

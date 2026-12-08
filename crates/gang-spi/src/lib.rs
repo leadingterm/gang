@@ -44,6 +44,7 @@ mod host_port;
 mod identity_port;
 mod infrastructure;
 mod isolation_port;
+mod kill;
 mod lease_port;
 mod lifecycle_port;
 mod limits_port;
@@ -96,6 +97,7 @@ pub use isolation_port::{
     NetworkAccess, OVERLAY_WORK_DIR, RESET_LINK_NAME, ReadOnlyTree, SandboxedAction, Termination,
     Workspace,
 };
+pub use kill::{KillAcknowledgement, KillReason, KillTermination};
 pub use lease_port::{
     Acquisition, CandidateGeneration, ControllerId, LeaderLeasePort, Lease, LeaseCandidate,
     LeaseEpoch, Renewal, Takeover,

@@ -27,15 +27,14 @@ use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
     Admission, AdmissionError, AdmissionRequest, AdmitError, Census, CompletedObservation,
-    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, RequeueCause,
-    ScanSegment, Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey,
-    WorkerRegistration,
+    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError, Now,
+    OperationKey, OperationUpdate, RegisterError, RehomeReason, RequeueCause, ScanSegment,
+    Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
-    ExecutionTimes, Fence, InputHydration, LearnedHistory, LeaseEpoch, ListingLimits, Observation,
-    ObservationSink, OperationAttribution, Origin, Phase, PortError, QueueEnd, Queued,
+    ExecutionTimes, Fence, InputHydration, KillReason, LearnedHistory, LeaseEpoch, ListingLimits,
+    Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError, QueueEnd, Queued,
     RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
