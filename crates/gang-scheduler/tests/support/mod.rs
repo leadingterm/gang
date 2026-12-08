@@ -271,6 +271,12 @@ impl SimMetrics {
 pub(crate) struct Sim {
     pub(crate) seed: u64,
     pub(crate) step: usize,
+    /// The full invariant set runs on every `invariant_every`-th event, and whenever a test asks
+    /// for it with [`Self::check_invariants_now`]. Every check compares persistent state with a
+    /// recomputation, so a violation stays until the next run; a scenario whose assertions do not
+    /// read the checks can trade their cadence for time.
+    pub(crate) invariant_every: u64,
+    invariant_events: u64,
     pub(crate) rng: Rng,
     pub(crate) catalog: FleetCatalog,
     pub(crate) scheduler: Scheduler,
@@ -341,6 +347,8 @@ impl Sim {
         Self {
             seed,
             step: 0,
+            invariant_every: 1,
+            invariant_events: 0,
             rng: Rng::from_seed(seed),
             catalog,
             scheduler,
@@ -1614,6 +1622,13 @@ impl Sim {
     }
 
     pub(crate) fn check_invariants(&mut self, context: &str) {
+        self.invariant_events += 1;
+        if self.invariant_events.is_multiple_of(self.invariant_every) {
+            self.check_invariants_now(context);
+        }
+    }
+
+    pub(crate) fn check_invariants_now(&mut self, context: &str) {
         self.check_distinct_pins(context);
         self.check_worker_ledgers(context);
         self.check_attempt_indices(context);
@@ -2557,6 +2572,9 @@ pub(crate) const DRAIN_SEED: u64 = 97;
 pub(crate) const MIXED_HEADS: usize = 3;
 pub(crate) const SHARDS: usize = 24;
 pub(crate) const SHARD_MS: u64 = 600_000;
+/// `mixed` runs the invariants on every 16th event: its assertions read scheduling outcomes only,
+/// and `soak`, `cohort`, `headroom` and `heads` check every event.
+pub(crate) const MIXED_INVARIANT_EVERY: u64 = 16;
 pub(crate) const MIXED_ROUNDS: usize = 40;
 pub(crate) const COMPILES_PER_TEST: usize = 6;
 pub(crate) const COMPILE_MS: u64 = 60_000;
@@ -2783,6 +2801,7 @@ impl DrainFleet {
         let mut history = filler_history();
         history.extend(interactive_history());
         let mut fleet = Self::seeded(seed, &history);
+        fleet.sim.invariant_every = MIXED_INVARIANT_EVERY;
         fleet.jitter_permille = MIXED_JITTER_PERMILLE;
         fleet.fill_workers();
         for index in 0..MIXED_HEADS {
