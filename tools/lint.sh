@@ -25,6 +25,8 @@ portable_ci() {
   tools/lint_test.sh
   tools/check-required-jobs_test.sh
   tools/queue-cancel_test.sh
+  tools/check-devshell-bazel.sh
+  tools/check-devshell-bazel_test.sh
   tools/setup-nix_test.sh
   tools/nix-vm_test.sh
   tools/ci-pr_test.sh
