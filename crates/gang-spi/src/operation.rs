@@ -1,9 +1,13 @@
 //! Redacted attribution for a scheduler operation and its recent attempts.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use gang_clock::Timestamp;
-use gang_types::{AttemptId, BuildId, Digest, Mnemonic, OperationName, TargetLabel, WorkerId};
+use gang_types::{
+    ActionResources, AttemptId, BuildId, Bytes, Digest, Mnemonic, OperationName, TargetLabel,
+    WorkerId,
+};
 
 use crate::ExecutionTimes;
 
@@ -49,6 +53,42 @@ pub struct AttemptAttribution {
     pub outcome: AttemptOutcome,
     /// Worker-reported input hydration counts, when present.
     pub input_fetch: Option<InputHydration>,
+    /// The reservation the attempt was assigned at dispatch, which never changes.
+    pub assigned: ActionResources,
+    /// What the worker measured while the attempt ran, when it reported `Executed`.
+    pub measured: Option<AttemptMeasurement>,
+}
+
+/// What a worker measured for one attempt, as it reported it in `Executed`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttemptMeasurement {
+    /// Peak memory in bytes, if measured.
+    pub peak_memory: Option<Bytes>,
+    /// Peak private disk in bytes, if measured.
+    pub peak_disk: Option<Bytes>,
+    /// Cumulative CPU time of the action's processes, if measured.
+    pub cpu_time: Option<Duration>,
+    /// The worker's sustained-window CPU quantile in millicores, for an attempt that filled a
+    /// window.
+    pub window_quantile_cpu_millicores: Option<u64>,
+    /// Wall-clock execution time on the worker.
+    pub wall_time: Duration,
+    /// Kernel `oom_kill` count observed on the action's scope.
+    pub oom_kills: u64,
+}
+
+impl AttemptMeasurement {
+    /// The lifetime mean CPU in millicores: CPU time over wall time, when both were measured.
+    #[must_use]
+    pub fn mean_cpu_millicores(&self) -> Option<u64> {
+        let cpu_time = self.cpu_time?;
+        let wall = self.wall_time.as_nanos();
+        let millicores = cpu_time
+            .as_nanos()
+            .saturating_mul(1_000)
+            .checked_div(wall)?;
+        Some(u64::try_from(millicores).unwrap_or(u64::MAX))
+    }
 }
 
 /// The finish classification that can be published without worker error text.
