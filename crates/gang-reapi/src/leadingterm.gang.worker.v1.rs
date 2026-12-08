@@ -391,8 +391,8 @@ pub struct AttemptUsageUpdate {
     /// Attempt identifier.
     #[prost(string, tag = "1")]
     pub attempt: ::prost::alloc::string::String,
-    /// The attempt's current CPU estimate in millicores, its window quantile, which a later report
-    /// may lower. Zero when this report carries no estimate.
+    /// The attempt's current CPU estimate in millicores, its running lifetime average, which a later
+    /// report may lower. Zero when this report carries no estimate.
     #[prost(uint64, tag = "2")]
     pub observed_cpu_millicores: u64,
     /// Current working-set memory in bytes.
@@ -711,16 +711,16 @@ pub struct ResourceUsage {
     #[deprecated]
     #[prost(uint64, optional, tag = "6")]
     pub peak_window_cpu_millicores: ::core::option::Option<u64>,
-    /// The configured quantile (`\[actions.cpu\] window_quantile`) of the attempt's mean CPU burn in
-    /// millicores over each full trailing sustained window, so the load the attempt spent most of
-    /// its time at rather than its peak; present only for attempts that ran at least one window,
-    /// when measured.
-    #[prost(uint64, optional, tag = "7")]
-    pub window_quantile_cpu_millicores: ::core::option::Option<u64>,
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total) observed in the attempt's
     /// cgroup; absent when the kernel does not expose PSI or the worker did not measure it.
     #[prost(message, optional, tag = "8")]
     pub cpu_pressure: ::core::option::Option<::prost_types::Duration>,
+    /// True when co-residents denied this attempt its reserved CPU share for at least 15% of its
+    /// sampled lifetime (saturated worker under CPU PSI stall). The scheduler keeps `cpu_time` for
+    /// observability and still learns upward (`average >= assigned`), but skips learning a depressed
+    /// average below the assigned reservation.
+    #[prost(bool, tag = "9")]
+    pub cpu_starved: bool,
 }
 impl ::prost::Name for ResourceUsage {
     const NAME: &'static str = "ResourceUsage";

@@ -31,22 +31,23 @@ const TARGET_RESOURCE_BODY_V5: &[u8] = &[
 ];
 
 /// Expected v6 encoding after migrating [`TARGET_RESOURCE_BODY_V5`] (unit weight `2^32` for
-/// `last_seen_s = 172_800` at 24 h half-life, per-dimension generations `4/4/4`).
+/// `last_seen_s = 172_800` at 24 h half-life, per-dimension generations `5/4/4` which clears
+/// v0.4.11 window-quantile CPU buckets and maxima while preserving memory and disk).
 const TARGET_RESOURCE_BODY_V6_MIGRATED: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 5, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
     0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110,
     1, 10, 0, 0, 0, 67, 112, 112, 67, 111, 109, 112, 105, 108, 101, 3, 0, 0, 0, 1, 5, 0, 0, 0, 0,
-    1, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0,
-    0, 244, 1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 2, 5, 0, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0,
-    0, 1, 0, 0, 0, 1, 11, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 65, 156, 0, 0, 0,
-    0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0,
-    0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 8, 0, 0, 0, 0, 0, 0, 2, 5, 0, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0,
+    0, 0, 1, 0, 0, 0, 65, 156, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 /// Golden v6 encoding produced live by replaying the observations at `t = 86_400` (previous half,
-/// decayed by one 24 h half-life to `2^31`) and `t = 172_800` (current half, `2^32`).
+/// decayed by one 24 h half-life to `2^31`) and `t = 172_800` (current half, `2^32`), with
+/// per-dimension generations `5/4/4`.
 const TARGET_RESOURCE_BODY_V6: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 5, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
     0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110,
     1, 10, 0, 0, 0, 67, 112, 112, 67, 111, 109, 112, 105, 108, 101, 3, 0, 0, 0, 1, 5, 0, 0, 0, 0,
     1, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0,
@@ -71,9 +72,20 @@ const COMMAND_RESOURCE_BODY_V5: &[u8] = &[
     0, 0, 0, 0, 0,
 ];
 
-/// Golden v6 command resource record (both migrated from v5 and produced live at `t = 172_800`).
+/// Expected v6 command record after migrating [`COMMAND_RESOURCE_BODY_V5`] under `5/4/4` (clears
+/// v0.4.11 CPU history while preserving memory and disk).
+const COMMAND_RESOURCE_BODY_V6_MIGRATED: &[u8] = &[
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 5, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102,
+    47, 54, 52, 1, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 115, 87,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+    0, 0, 0,
+];
+
+/// Golden v6 command resource record produced live at `t = 172_800` under `5/4/4`.
 const COMMAND_RESOURCE_BODY_V6: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 5, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
     0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102,
     47, 54, 52, 1, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 0, 1, 11, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0,
     0, 0, 0, 1, 0, 0, 0, 115, 87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0,
@@ -160,7 +172,10 @@ fn golden_v5_records_migrate_to_v6_under_same_keys_and_preserve_shapes() {
     );
 
     let v5 = records_with(TARGET_RESOURCE_BODY_V5, COMMAND_RESOURCE_BODY_V5);
-    let expected_v6 = records_with(TARGET_RESOURCE_BODY_V6_MIGRATED, COMMAND_RESOURCE_BODY_V6);
+    let expected_v6 = records_with(
+        TARGET_RESOURCE_BODY_V6_MIGRATED,
+        COMMAND_RESOURCE_BODY_V6_MIGRATED,
+    );
     let now = Timestamp::from_unix_millis(172_801_000);
     let now_s = now.as_unix_millis() / 1000;
 
@@ -177,7 +192,7 @@ fn golden_v5_records_migrate_to_v6_under_same_keys_and_preserve_shapes() {
     assert_eq!(
         median.resource().shape(&target_entry, LiveUsage::default()),
         Shaped {
-            cpu_count: Some(653),
+            cpu_count: None,
             memory_kb: 48_002,
             memory_demand: MemoryDemand { kb: 40_001 },
             disk_kb: 2_458,
@@ -192,7 +207,7 @@ fn golden_v5_records_migrate_to_v6_under_same_keys_and_preserve_shapes() {
     assert_eq!(
         median.resource().shape(&cmd_entry, LiveUsage::default()),
         Shaped {
-            cpu_count: Some(1_800),
+            cpu_count: None,
             memory_kb: 26_865,
             memory_demand: MemoryDemand { kb: 22_387 },
             disk_kb: 1_844,

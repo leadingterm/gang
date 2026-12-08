@@ -413,7 +413,7 @@ p95 of memory/disk peaks; seeded entries; `RESOURCE_GENERATION`) is ported from 
 layout is kept: `[VERSION=1][window_secs u64 BE][Snapshot::encode()]`, key ids from
 `history_id(tag, parts)` with the `gang-learned-history-key-v1\0` domain. Golden fixtures
 (`history_golden.rs`) pin decode → encode → identical bytes, and identical reservations for a
-fixed query set. Snapshot version 5 drops the kill floor fields (ADR-71), and resource generation 4 carries the finer CPU histogram, learned from a window quantile;
+fixed query set. Snapshot version 5 dropped the kill floor fields (ADR-71); snapshot version 6 writes recency-weighted buckets with per-dimension `ResourceGenerations` (currently `cpu = 5 / memory = 4 / disk = 4`, dropping v0.4.11 window-quantile CPU samples on v5→v6 migration while preserving memory and disk history per ADR-73);
 earlier resource generations are discarded, not migrated. Duration records carry their own
 generation (`DURATION_GENERATION`, unchanged) and move unchanged. `Learned::byte_limit` keeps today's formula (sketch bound + 9 vs. the
 header-derived duration bound).

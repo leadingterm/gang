@@ -204,8 +204,8 @@ message TierCpuLoad {
 message AttemptUsageUpdate {
   // Attempt identifier.
   string attempt = 1;
-  // The attempt's current CPU estimate in millicores, its window quantile, which a later report
-  // may lower. Zero when this report carries no estimate.
+  // The attempt's current CPU estimate in millicores, its running lifetime average, which a later
+  // report may lower. Zero when this report carries no estimate.
   uint64 observed_cpu_millicores = 2;
   // Current working-set memory in bytes.
   uint64 working_set_memory_bytes = 3;
@@ -347,14 +347,18 @@ message ResourceUsage {
   // Written only by v0.4.10 and older workers (instant-rise peak); never read for learning.
   // The number is never reused.
   optional uint64 peak_window_cpu_millicores = 6 [deprecated = true];
-  // The configured quantile (`[actions.cpu] window_quantile`) of the attempt's mean CPU burn in
-  // millicores over each full trailing sustained window, so the load the attempt spent most of
-  // its time at rather than its peak; present only for attempts that ran at least one window,
-  // when measured.
-  optional uint64 window_quantile_cpu_millicores = 7;
+  // Retired in v0.4.12 (formerly `sustained_cpu_millicores` / `window_quantile_cpu_millicores`).
+  // Learned CPU uses the attempt's lifetime average (`cpu_time / wall_time`).
+  reserved 7;
+  reserved "sustained_cpu_millicores", "window_quantile_cpu_millicores";
   // Cumulative CPU pressure stall time (`cpu.pressure` `some` total) observed in the attempt's
   // cgroup; absent when the kernel does not expose PSI or the worker did not measure it.
   google.protobuf.Duration cpu_pressure = 8;
+  // True when co-residents denied this attempt its reserved CPU share for at least 15% of its
+  // sampled lifetime (saturated worker under CPU PSI stall). The scheduler keeps `cpu_time` for
+  // observability and still learns upward (`average >= assigned`), but skips learning a depressed
+  // average below the assigned reservation.
+  bool cpu_starved = 9;
 }
 
 // Measurements from one worker's local fast store and slow store.

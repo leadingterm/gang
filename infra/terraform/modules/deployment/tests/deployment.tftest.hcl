@@ -1005,32 +1005,6 @@ run "cpu_settings_render_only_overrides" {
   }
 }
 
-run "cpu_sustained_window_renders_verbatim" {
-  command = plan
-
-  variables {
-    gang_settings = { cpu = { sustained_window = "20s" } }
-  }
-
-  assert {
-    condition     = strcontains(output.gang_toml, "[actions.cpu]\nsustained_window = \"20s\"")
-    error_message = "A configured sustained CPU window must render in [actions.cpu]."
-  }
-}
-
-run "cpu_window_quantile_renders_verbatim" {
-  command = plan
-
-  variables {
-    gang_settings = { cpu = { window_quantile = 90 } }
-  }
-
-  assert {
-    condition     = strcontains(output.gang_toml, "[actions.cpu]\nwindow_quantile = 90")
-    error_message = "A configured CPU window quantile must render in [actions.cpu]."
-  }
-}
-
 run "cpu_min_reservation_renders_verbatim" {
   command = plan
 
@@ -1109,47 +1083,6 @@ run "accepts_six_hour_history_half_life" {
     error_message = "The minimum 6h half-life for the default 7d history_window must be accepted."
   }
 }
-
-run "rejects_cpu_window_quantile_zero" {
-  command = plan
-
-  variables {
-    gang_settings = { cpu = { window_quantile = 0 } }
-  }
-
-  expect_failures = [var.gang_settings]
-}
-
-run "rejects_cpu_window_quantile_above_one_hundred" {
-  command = plan
-
-  variables {
-    gang_settings = { cpu = { window_quantile = 101 } }
-  }
-
-  expect_failures = [var.gang_settings]
-}
-
-run "rejects_zero_cpu_sustained_window" {
-  command = plan
-
-  variables {
-    gang_settings = { cpu = { sustained_window = "0s" } }
-  }
-
-  expect_failures = [var.gang_settings]
-}
-
-run "rejects_malformed_cpu_sustained_window" {
-  command = plan
-
-  variables {
-    gang_settings = { cpu = { sustained_window = "ten seconds" } }
-  }
-
-  expect_failures = [var.gang_settings]
-}
-
 run "headroom_settings_render_only_overrides" {
   command = plan
 

@@ -88,8 +88,6 @@ saturate_psi_percent = 15
 clear_psi_percent = 4
 decay_window = "30s"
 sample_interval = "2s"
-sustained_window = "20s"
-window_quantile = 90
 inflight_report_delta_percent = 30
 max_reclaimed_cpu_ratio = 3
 min_reservation_millicores = 100
@@ -102,8 +100,6 @@ min_reservation_millicores = 100
     assert_eq!(config.cpu.clear_psi_percent.get(), 4);
     assert_eq!(config.cpu.decay_window.as_millis(), 30_000);
     assert_eq!(config.cpu.sample_interval.as_millis(), 2_000);
-    assert_eq!(config.cpu.sustained_window.as_millis(), 20_000);
-    assert_eq!(config.cpu.window_quantile.get(), 90);
     assert_eq!(config.cpu.inflight_report_delta_percent.get(), 30);
     assert_eq!(config.cpu.max_reclaimed_cpu_ratio.get(), 3);
     assert_eq!(config.cpu.min_reservation_millicores.get(), 100);
@@ -167,8 +163,6 @@ fn memory_pressure_defaults_parse() {
     assert_eq!(config.cpu.clear_psi_percent.get(), 5);
     assert_eq!(config.cpu.decay_window.as_millis(), 25_000);
     assert_eq!(config.cpu.sample_interval.as_millis(), 1_000);
-    assert_eq!(config.cpu.sustained_window.as_millis(), 10_000);
-    assert_eq!(config.cpu.window_quantile.get(), 95);
     assert_eq!(config.cpu.inflight_report_delta_percent.get(), 25);
     assert_eq!(config.cpu.max_reclaimed_cpu_ratio.get(), 4);
     assert_eq!(config.cpu.min_reservation_millicores.get(), 25);
@@ -253,10 +247,8 @@ fn invalid_values_and_removed_fields_are_rejected() {
         "[cpu]\nmin_reservation_millicores = 25.5",
         "[cpu]\nsample_interval = \"0s\"",
         "[cpu]\ndecay_window = \"0s\"",
-        "[cpu]\nsustained_window = \"0s\"",
-        "[cpu]\nwindow_quantile = 0",
-        "[cpu]\nwindow_quantile = 101",
-        "[cpu]\nwindow_quantile = 95.5",
+        "[cpu]\nsustained_window = \"10s\"",
+        "[cpu]\nwindow_quantile = 95",
         "[cpu]\nunknown = 1",
         "history_window = \"0d\"",
         "history_window = \"25h\"",
@@ -449,36 +441,6 @@ fn cpu_policy_rejects_invalid_watermarks() {
             text.parse::<gang_config::GangConfig<Plugins>>().is_err(),
             "{fields}"
         );
-    }
-}
-
-#[test]
-fn sustained_window_must_span_two_to_six_hundred_sample_intervals() {
-    let parse = |fields: &str| {
-        let text = format!("{CONFIG}\n[actions.cpu]\n{fields}\n");
-        text.parse::<gang_config::GangConfig<Plugins>>()
-    };
-    for fields in [
-        "sustained_window = \"1s\"",
-        "sustained_window = \"1999ms\"",
-        "sustained_window = \"601s\"",
-        "sample_interval = \"10s\"\nsustained_window = \"10s\"",
-    ] {
-        assert!(
-            matches!(
-                parse(fields),
-                Err(gang_config::ConfigError::SustainedWindowSamples { .. })
-            ),
-            "accepted {fields}"
-        );
-    }
-    for fields in [
-        "",
-        "sustained_window = \"2s\"",
-        "sustained_window = \"600s\"",
-        "sample_interval = \"250ms\"\nsustained_window = \"500ms\"",
-    ] {
-        assert!(parse(fields).is_ok(), "rejected {fields}");
     }
 }
 

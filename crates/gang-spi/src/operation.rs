@@ -71,9 +71,6 @@ pub struct AttemptMeasurement {
     pub peak_disk: Option<Bytes>,
     /// Cumulative CPU time of the action's processes, if measured.
     pub cpu_time: Option<Duration>,
-    /// The worker's sustained-window CPU quantile in millicores, for an attempt that filled a
-    /// window.
-    pub window_quantile_cpu_millicores: Option<u64>,
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), if measured.
     pub cpu_pressure: Option<Duration>,
     /// Wall-clock execution time on the worker.

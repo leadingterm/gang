@@ -18,19 +18,6 @@ pub enum ConfigError {
     #[error("invalid actions.cpu watermarks: {0}")]
     #[fix("adjust the CPU headroom and saturation watermarks")]
     InvalidCpuWatermarks(&'static str),
-    /// The sustained CPU window spans too few or too many samples.
-    #[error(
-        "actions.cpu.sustained_window {window:?} must span {min} to {max} samples of actions.cpu.sample_interval {sample_interval:?}",
-        min = crate::CpuTuning::MIN_WINDOW_SAMPLES,
-        max = crate::CpuTuning::MAX_WINDOW_SAMPLES,
-    )]
-    #[fix("adjust actions.cpu.sustained_window or actions.cpu.sample_interval")]
-    SustainedWindowSamples {
-        /// Configured trailing window.
-        window: Duration,
-        /// Configured CPU sampling interval.
-        sample_interval: Duration,
-    },
     /// `actions.history_window` exceeds 31 `actions.history_half_life`s.
     #[error(
         "actions.history_window {history_window:?} must be at most {max} times actions.history_half_life {history_half_life:?}",
@@ -578,10 +565,6 @@ mod tests {
             ConfigError::ScaleInDwellTooShort {
                 scale_in_dwell: Duration::from_secs(59),
                 load_half_life: Duration::from_mins(1),
-            },
-            ConfigError::SustainedWindowSamples {
-                window: Duration::from_secs(1),
-                sample_interval: Duration::from_secs(1),
             },
             ConfigError::HistoryHalfLifeTooShort {
                 history_window: Duration::from_hours(32 * 24),

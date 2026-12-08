@@ -623,11 +623,16 @@ pub async fn history_v5_upgrade_and_v6_rollback<D: ExpiringRecordPort + LeaderLe
         started_ms + 2_000,
     )
     .await?;
+    let restored = candidate
+        .lookup_shape(&key, (started_ms + 2_000) / 1000)
+        .ok_or("v0.4.12 must restore v5 memory and disk history")?;
+    assert_eq!(
+        restored.cpu_count, None,
+        "CPU generation bump (4 -> 5) must drop v0.4.11 window-quantile CPU history"
+    );
     assert!(
-        candidate
-            .lookup_shape(&key, (started_ms + 2_000) / 1000)
-            .is_some(),
-        "v0.4.12 must restore v5 resource history"
+        restored.memory_kb > 0 && restored.disk_kb > 0,
+        "v0.4.12 must preserve v5 memory and disk history across CPU generation bump"
     );
     candidate.observe(&key, started_ms + 4_000);
     candidate_store
