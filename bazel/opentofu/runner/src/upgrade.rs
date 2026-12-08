@@ -232,7 +232,10 @@ fn upgrade_run(
 /// tag is that version, so this is the one change that moves the release and nothing else.
 fn advance_release(manifest: &Path) -> Result<()> {
     let text = fs::read_to_string(manifest)?;
-    fs::write(manifest, advanced_release(&text)?)?;
+    let updated = advanced_release(&text)?;
+    // Staged remote-execution inputs are read-only (0444); replace the file rather than truncating in place.
+    fs::remove_file(manifest)?;
+    fs::write(manifest, updated)?;
     Ok(())
 }
 
@@ -2212,6 +2215,23 @@ mod tests {
         advanced_release("[workspace.package]\nversion = \"0.4\"\n")
             .expect_err("not MAJOR.MINOR.PATCH");
         advanced_release("[workspace]\n").expect_err("no package table");
+    }
+
+    #[test]
+    fn advance_release_replaces_a_read_only_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(&manifest, "[workspace.package]\nversion = \"0.4.12\"\n").expect("write");
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+        advance_release(&manifest).expect("replace read-only staged manifest");
+
+        assert_eq!(
+            fs::read_to_string(&manifest).expect("read"),
+            "[workspace.package]\nversion = \"0.4.13\"\n"
+        );
     }
 
     #[test]
