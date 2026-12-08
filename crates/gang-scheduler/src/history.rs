@@ -110,33 +110,32 @@ impl Histories {
     pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
         into.clear();
         let window = self.resource.window().as_secs();
-        let entries = self.resource.snapshot(now.as_unix_millis() / 1000).entries;
-        for (key, entry) in entries {
-            let expires = entry
-                .last_seen_s
-                .saturating_add(window)
-                .saturating_mul(1000);
-            if entry.seeded || expires <= now.as_unix_millis() {
-                continue;
-            }
-            let record_key = resource_key(&key);
-            let written_at_s = entry.last_seen_s;
-            let snapshot = Snapshot {
-                sampler_generation: RESOURCE_GENERATION,
-                written_at_s,
-                entries: vec![(key, entry)],
-            };
-            let payload = snapshot.encode();
-            let mut body = Vec::with_capacity(9 + payload.len());
-            body.push(VERSION);
-            body.extend_from_slice(&window.to_be_bytes());
-            body.extend_from_slice(&payload);
-            into.push(LearnedHistory {
-                key: record_key,
-                body,
-                expires_at: Timestamp::from_unix_millis(expires),
+        let now_ms = now.as_unix_millis();
+        self.resource
+            .for_each_live_entry(now_ms / 1000, |key, entry| {
+                let expires = entry
+                    .last_seen_s
+                    .saturating_add(window)
+                    .saturating_mul(1000);
+                if entry.seeded || expires <= now_ms {
+                    return;
+                }
+                let mut body = Vec::with_capacity(9 + 192);
+                body.push(VERSION);
+                body.extend_from_slice(&window.to_be_bytes());
+                Snapshot::encode_single_into(
+                    &mut body,
+                    RESOURCE_GENERATION,
+                    entry.last_seen_s,
+                    key,
+                    entry,
+                );
+                into.push(LearnedHistory {
+                    key: resource_key(key),
+                    body,
+                    expires_at: Timestamp::from_unix_millis(expires),
+                });
             });
-        }
         self.durations.snapshot(now, into);
     }
 

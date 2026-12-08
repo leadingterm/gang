@@ -1418,28 +1418,35 @@ impl ResourceSketch {
         dropped
     }
 
+    /// Visits all live entries, least recently used first within each shard and family, without
+    /// cloning.
+    pub(crate) fn for_each_live_entry(
+        &self,
+        now_s: u64,
+        mut visit: impl FnMut(&SketchKey, &Entry),
+    ) {
+        let cutoff = now_s.saturating_sub(self.window_s());
+        for inner in &self.shards {
+            for map in &inner.families {
+                for (key, entry) in map.iter_rev() {
+                    if entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff) {
+                        visit(key, entry);
+                    }
+                }
+            }
+        }
+    }
+
     /// Captures all live entries, least recently used first within each shard and family, without
     /// their transient identities.
     #[must_use]
     pub fn snapshot(&self, now_s: u64) -> Snapshot {
-        let cutoff = now_s.saturating_sub(self.window_s());
         let mut entries = Vec::new();
-        for inner in &self.shards {
-            for family in Family::ALL {
-                let map = &inner.families[family.index()];
-                entries.extend(
-                    map.iter_rev()
-                        .filter(|(_, entry)| {
-                            entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff)
-                        })
-                        .map(|(key, entry)| {
-                            let mut entry = entry.clone();
-                            entry.lineage = 0;
-                            (key.clone(), entry)
-                        }),
-                );
-            }
-        }
+        self.for_each_live_entry(now_s, |key, entry| {
+            let mut entry = entry.clone();
+            entry.lineage = 0;
+            entries.push((key.clone(), entry));
+        });
         Snapshot {
             sampler_generation: RESOURCE_GENERATION,
             written_at_s: now_s,
@@ -1458,25 +1465,12 @@ impl ResourceSketch {
     pub fn encode_snapshot(&self, now_s: u64) -> Vec<u8> {
         let limit = self.snapshot_byte_limit();
         let mut bytes = Vec::with_capacity(usize::try_from(limit).unwrap_or(usize::MAX));
-        let header = Snapshot {
-            sampler_generation: RESOURCE_GENERATION,
-            written_at_s: now_s,
-            entries: Vec::new(),
-        }
-        .encode();
-        bytes.extend_from_slice(&header);
-        let cutoff = now_s.saturating_sub(self.window_s());
+        Snapshot::encode_header_into(&mut bytes, RESOURCE_GENERATION, now_s, 0);
         let mut count = 0_u64;
-        for inner in &self.shards {
-            for map in &inner.families {
-                for (key, entry) in map.iter_rev() {
-                    if entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff) {
-                        encode_entry(&mut bytes, key, entry);
-                        count += 1;
-                    }
-                }
-            }
-        }
+        self.for_each_live_entry(now_s, |key, entry| {
+            encode_entry(&mut bytes, key, entry);
+            count += 1;
+        });
         bytes[17..25].copy_from_slice(&count.to_le_bytes());
         bytes
     }
@@ -1883,18 +1877,40 @@ impl Snapshot {
     /// Header bytes needed to inspect generation and write time without decoding entries.
     pub const HEADER_BYTES: u64 = 17;
 
+    fn encode_header_into(
+        out: &mut Vec<u8>,
+        sampler_generation: u32,
+        written_at_s: u64,
+        count: u64,
+    ) {
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.push(SNAPSHOT_VERSION);
+        out.extend_from_slice(&sampler_generation.to_le_bytes());
+        out.extend_from_slice(&written_at_s.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+    }
+
+    /// Encodes a single-entry snapshot directly from borrowed `key` and `entry`.
+    pub(crate) fn encode_single_into(
+        out: &mut Vec<u8>,
+        sampler_generation: u32,
+        written_at_s: u64,
+        key: &SketchKey,
+        entry: &Entry,
+    ) {
+        Self::encode_header_into(out, sampler_generation, written_at_s, 1);
+        encode_entry(out, key, entry);
+    }
+
     /// Encodes the snapshot into its compact `NLHS` binary form.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.entries.len() * 160);
-        out.extend_from_slice(SNAPSHOT_MAGIC);
-        out.push(SNAPSHOT_VERSION);
-        out.extend_from_slice(&self.sampler_generation.to_le_bytes());
-        out.extend_from_slice(&self.written_at_s.to_le_bytes());
-        out.extend_from_slice(
-            &u64::try_from(self.entries.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
+        Self::encode_header_into(
+            &mut out,
+            self.sampler_generation,
+            self.written_at_s,
+            u64::try_from(self.entries.len()).unwrap_or(u64::MAX),
         );
         for (key, entry) in &self.entries {
             encode_entry(&mut out, key, entry);
