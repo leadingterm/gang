@@ -196,13 +196,22 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
 
     /// Retires dead workers, kills those past their termination grace, and launches up to the
     /// stored desired count.
+    ///
+    /// Acquires the cross-process mutation lock only when reconciliation actually has a release
+    /// intent, dead or terminating worker, or launch to apply, so steady-state and unreadable-supply
+    /// passes cannot stall a new leader if the process is paused mid-pass.
     pub(crate) fn converge(
         &self,
         deadline: &Deadline,
         fleet: Fleet<'_, LocalFleetOptions>,
     ) -> Result<(), LocalError> {
-        let mutation = self.records.mutation(deadline)?;
+        deadline.check()?;
         self.processes.reap();
+        if !self.reconcile_needed(fleet)? {
+            deadline.check()?;
+            return Ok(());
+        }
+        let mutation = self.records.mutation(deadline)?;
         self.reconcile(&mutation, fleet)
     }
 
@@ -365,6 +374,45 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
         Ok(())
     }
 
+    fn is_backing_off(
+        &self,
+        fleet: &FleetName,
+        now: gang_clock::Timestamp,
+    ) -> Result<bool, LocalError> {
+        Ok(self
+            .records
+            .early_exit(fleet)?
+            .is_some_and(|at| now.saturating_duration_since(at) < self.relaunch_backoff.get()))
+    }
+
+    /// Whether convergence has a pending release, dead or terminating worker, or launch to apply.
+    ///
+    /// Runs without `mutation.lock`; [`Self::reconcile`] re-reads authoritative state under it.
+    fn reconcile_needed(&self, fleet: Fleet<'_, LocalFleetOptions>) -> Result<bool, LocalError> {
+        if self.records.has_pending_release(fleet.name)? {
+            return Ok(true);
+        }
+        let mut serving: u32 = 0;
+        for record in self.records.records()? {
+            let record = record?;
+            if record.fleet != *fleet.name {
+                continue;
+            }
+            if !gang_os::FileLock::is_held(&self.layout.lock_path(&record.id))?
+                || record.is_terminating()
+            {
+                return Ok(true);
+            }
+            serving = serving.saturating_add(1);
+        }
+        let desired = self.records.desired(fleet.name)?;
+        if serving >= desired {
+            self.launch_failures.lock().remove(fleet.name);
+            return Ok(false);
+        }
+        Ok(!self.is_backing_off(fleet.name, self.clock.wall())?)
+    }
+
     /// Reaps the dead records of `fleet`, then launches workers until the live,
     /// non-terminating count reaches the persisted desired capacity. A worker that
     /// died within `relaunch_backoff` of its launch is noted as an early exit, and
@@ -430,11 +478,7 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
         if pending_retirement {
             return Ok(());
         }
-        let backing_off = self
-            .records
-            .early_exit(fleet.name)?
-            .is_some_and(|at| now.saturating_duration_since(at) < self.relaunch_backoff.get());
-        if backing_off {
+        if self.is_backing_off(fleet.name, now)? {
             return Ok(());
         }
         for _ in serving..desired {
@@ -3727,5 +3771,178 @@ mod tests {
             Err(LocalError::LeaseLapsed(_))
         ));
         assert!(processes.killed.lock().is_empty());
+    }
+
+    #[test]
+    fn converged_pass_paused_on_desired_read_does_not_hold_mutation_lock()
+    -> gang_testkit::TestResult {
+        use std::io::Write as _;
+
+        let _gate = gang_testkit::fork_gate::lock_user();
+        let dir = TempDir::new()?;
+        let layout = layout_in(dir.path());
+        let processes = FakeProcesses::new();
+        let clock = clock();
+        let first = new_manager(&layout, processes.clone(), &clock);
+        let name = fleet_name("local");
+        let fleet = fleet_view(&name, Isa::X86_64);
+        first.set_desired_capacity(deadline().deadline(), fleet, 1)?;
+        first.converge(deadline().deadline(), fleet)?;
+
+        let desired_path = layout.desired_path(&name);
+        std::fs::remove_file(&desired_path)?;
+        gang_os::fs::create_private_fifo(&desired_path)?;
+
+        let first_scope = deadline();
+        let first_deadline = first_scope.deadline().clone();
+        let second_store = RecordStore::new(layout.clone());
+        let result = std::thread::scope(|scope| -> gang_testkit::TestResult {
+            let worker = scope.spawn(|| first.converge(&first_deadline, fleet));
+            // Opening the writer rendezvous with `converge`'s read of `<fleet>.desired`.
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&desired_path)?;
+            let second_scope = deadline();
+            let guard = second_store.mutation(second_scope.deadline())?;
+            drop(guard);
+            writer.write_all(b"1")?;
+            drop(writer);
+            worker.join().expect("converge thread panicked")?;
+            Ok(())
+        });
+        result?;
+        assert_eq!(processes.launched(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn converge_on_unreadable_desired_does_not_take_mutation_lock() -> gang_testkit::TestResult {
+        let _gate = gang_testkit::fork_gate::lock_user();
+        let dir = TempDir::new()?;
+        let layout = layout_in(dir.path());
+        let processes = FakeProcesses::new();
+        let clock = clock();
+        let manager = new_manager(&layout, processes, &clock);
+        let name = fleet_name("local");
+        let fleet = fleet_view(&name, Isa::X86_64);
+        manager.set_desired_capacity(deadline().deadline(), fleet, 1)?;
+        manager.converge(deadline().deadline(), fleet)?;
+
+        let desired_path = layout.desired_path(&name);
+        std::fs::remove_file(&desired_path)?;
+        std::fs::create_dir(&desired_path)?;
+
+        let holder_scope = deadline();
+        let _held = RecordStore::new(layout.clone()).mutation(holder_scope.deadline())?;
+        let error = manager
+            .converge(deadline().deadline(), fleet)
+            .expect_err("directory in place of desired must fail converge");
+        assert!(
+            matches!(&error, LocalError::Io(io_err) if io_err.kind() != io::ErrorKind::WouldBlock),
+            "expected desired read error without mutation-lock contention, got {error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn converge_with_expired_deadline_still_fails_when_already_converged()
+    -> gang_testkit::TestResult {
+        let _gate = gang_testkit::fork_gate::lock_user();
+        let dir = TempDir::new()?;
+        let layout = layout_in(dir.path());
+        let processes = FakeProcesses::new();
+        let clock = clock();
+        let manager = new_manager(&layout, processes, &clock);
+        let name = fleet_name("local");
+        let fleet = fleet_view(&name, Isa::X86_64);
+        manager.set_desired_capacity(deadline().deadline(), fleet, 1)?;
+        manager.converge(deadline().deadline(), fleet)?;
+
+        let expired_scope = deadline();
+        expired_scope.clock().advance(Duration::from_secs(1));
+        assert!(matches!(
+            manager.converge(expired_scope.deadline(), fleet),
+            Err(LocalError::LeaseLapsed(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn converge_contends_on_mutation_lock_only_when_reconciliation_is_needed()
+    -> gang_testkit::TestResult {
+        let _gate = gang_testkit::fork_gate::lock_user();
+        let dir = TempDir::new()?;
+        let layout = layout_in(dir.path());
+        let processes = FakeProcesses::new();
+        let clock = clock();
+        let manager = new_manager(&layout, processes.clone(), &clock);
+        let name = fleet_name("local");
+        let fleet = fleet_view(&name, Isa::X86_64);
+        manager.set_desired_capacity(deadline().deadline(), fleet, 1)?;
+        manager.converge(deadline().deadline(), fleet)?;
+
+        // Steady state: no mutation needed, so a held lock does not block converge.
+        let holder = RecordStore::new(layout.clone());
+        let holder_scope = deadline();
+        let held = holder.mutation(holder_scope.deadline())?;
+        manager.converge(deadline().deadline(), fleet)?;
+        drop(held);
+
+        // Unmet desired capacity: a launch is needed, so converge must contend on mutation.lock.
+        manager.set_desired_capacity(deadline().deadline(), fleet, 2)?;
+        let holder_scope = deadline();
+        let held = holder.mutation(holder_scope.deadline())?;
+        assert!(matches!(
+            manager.converge(deadline().deadline(), fleet),
+            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(held);
+
+        manager.converge(deadline().deadline(), fleet)?;
+        assert_eq!(processes.launched(), 2);
+
+        // Early-exit backoff with no dead/terminating records: converge waits without taking the lock.
+        let second_pid = manager
+            .records()
+            .read(&id("local-2"))?
+            .ok_or("missing local-2")?
+            .pid
+            .ok_or("missing pid")?;
+        processes.exit(second_pid);
+        // Dead worker needing retirement must contend on mutation.lock.
+        let holder_scope = deadline();
+        let held = holder.mutation(holder_scope.deadline())?;
+        assert!(matches!(
+            manager.converge(deadline().deadline(), fleet),
+            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(held);
+        manager.converge(deadline().deadline(), fleet)?;
+        assert_eq!(processes.launched(), 2);
+        let holder_scope = deadline();
+        let held = holder.mutation(holder_scope.deadline())?;
+        manager.converge(deadline().deadline(), fleet)?;
+        drop(held);
+
+        // Pending release intent must contend on mutation.lock.
+        std::fs::write(layout.release_path(&name), b"{}")?;
+        let holder_scope = deadline();
+        let held = holder.mutation(holder_scope.deadline())?;
+        assert!(matches!(
+            manager.converge(deadline().deadline(), fleet),
+            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(held);
+        std::fs::remove_file(layout.release_path(&name))?;
+
+        // Terminating worker still holding its lifetime lock must contend on mutation.lock.
+        manager.terminate(deadline().deadline(), fleet, &id("local-1"))?;
+        let holder_scope = deadline();
+        let _held = holder.mutation(holder_scope.deadline())?;
+        assert!(matches!(
+            manager.converge(deadline().deadline(), fleet),
+            Err(LocalError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        Ok(())
     }
 }

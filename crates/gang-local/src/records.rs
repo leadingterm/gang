@@ -252,13 +252,15 @@ impl RecordStore {
             record: record.clone(),
             desired,
         };
-        let path = self
-            .layout
-            .desired_path(&record.fleet)
-            .with_extension("release.json");
+        let path = self.layout.release_path(&record.fleet);
         mutation.check()?;
         write_private_checked(mutation, &path, &to_json(&path, &intent)?)?;
         self.apply_release(mutation, &path, &intent)
+    }
+
+    /// Whether an interrupted release intent is waiting to be replayed for `fleet`.
+    pub(crate) fn has_pending_release(&self, fleet: &FleetName) -> Result<bool, LocalError> {
+        Ok(read_optional(&self.layout.release_path(fleet))?.is_some())
     }
 
     /// Completes any interrupted release for this fleet before inspecting its state.
@@ -267,10 +269,7 @@ impl RecordStore {
         mutation: &Mutation,
         fleet: &FleetName,
     ) -> Result<(), LocalError> {
-        let path = self
-            .layout
-            .desired_path(fleet)
-            .with_extension("release.json");
+        let path = self.layout.release_path(fleet);
         if let Some(intent) = read_json::<ReleaseIntent>(&path)? {
             self.apply_release(mutation, &path, &intent)?;
         }
