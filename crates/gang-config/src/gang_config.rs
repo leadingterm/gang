@@ -300,12 +300,6 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
                 "clear PSI exceeds saturation",
             ));
         }
-        if !cpu.sustained_window_in_range() {
-            return Err(ConfigError::SustainedWindowSamples {
-                window: cpu.sustained_window.get(),
-                sample_interval: cpu.sample_interval.get(),
-            });
-        }
         Ok(())
     }
 

@@ -48,8 +48,11 @@ pub struct ResourceGenerations {
 
 impl ResourceGenerations {
     /// Current sampler generations for CPU, memory, and disk.
+    ///
+    /// CPU generation 5 drops v0.4.11 window-quantile CPU history on upgrade while keeping memory
+    /// and disk history at generation 4 (ADR-73).
     pub const CURRENT: Self = Self {
-        cpu: 4,
+        cpu: 5,
         memory: 4,
         disk: 4,
     };
@@ -1001,9 +1004,10 @@ pub enum Ending {
 pub struct Observation {
     /// Peak memory observed in `KiB`; a measurement only when the attempt exited.
     pub peak_memory_kb: u64,
-    /// CPU millicores: the larger of the attempt's window quantile and its lifetime average, or
-    /// `None` when the worker did not measure CPU. Only an attempt that exited contributes it
-    /// (see [`Self::learned_cpu_millicores`]).
+    /// CPU millicores: the attempt's lifetime average, or `None` when the worker did not measure
+    /// CPU or co-residents starved the attempt below its assigned CPU reservation for at least 15%
+    /// of its sampled lifetime (ADR-73). Only an attempt that exited contributes it (see
+    /// [`Self::learned_cpu_millicores`]).
     pub cpu_millicores: Option<u64>,
     /// Peak disk observed in `KiB`; a measurement only when the attempt exited.
     pub peak_disk_kb: u64,
@@ -4138,10 +4142,10 @@ mod tests {
             &mut OperationPeaks::default(),
         );
 
-        // 1) v6 snapshot with mismatched CPU generation (3/4/4 vs CURRENT 4/4/4): keeps memory &
+        // 1) v6 snapshot with mismatched CPU generation (4/4/4 vs CURRENT 5/4/4): keeps memory &
         // disk, clears only CPU, and drops the CPU-only entry.
         let mut v6_bytes = source.encode_snapshot(43_200);
-        v6_bytes[5..9].copy_from_slice(&3_u32.to_le_bytes());
+        v6_bytes[5..9].copy_from_slice(&4_u32.to_le_bytes());
         assert_eq!(Snapshot::compatible_written_at(&v6_bytes), Ok(43_200));
         let decoded = Snapshot::decode(&v6_bytes, usize::MAX, h).expect("v6 decode");
         let mut restored = make();
@@ -4161,8 +4165,8 @@ mod tests {
         assert_eq!(shaped.memory_kb, 48_000);
         assert_eq!(shaped.disk_kb, 9_600);
 
-        // 2) Memory and disk generation mismatch (4/3/3 vs 4/4/4): keeps CPU and sibling CPU,
-        // clears memory and disk.
+        // 2) Memory and disk generation mismatch (5/3/3 vs CURRENT 5/4/4): keeps CPU and sibling
+        // CPU, clears memory and disk.
         let mut mem_disk_bad = source.encode_snapshot(43_200);
         mem_disk_bad[9..13].copy_from_slice(&3_u32.to_le_bytes());
         mem_disk_bad[13..17].copy_from_slice(&3_u32.to_le_bytes());
@@ -4181,8 +4185,8 @@ mod tests {
     fn v5_record_under_bumped_cpu_generation_keeps_memory_and_disk() {
         let h = Duration::from_hours(24);
         let both_key = SketchKey::for_attempt(Some("//pkg:both"), Some("Rustc"), "");
-        // Legacy v5 record (generation 4 -> 4/4/4) restored under a bumped CPU generation
-        // (5/4/4): migrates memory & disk using U = TABLE[j(last_seen_s)] and clears only CPU.
+        // Legacy v5 record (generation 4 -> 4/4/4) restored under CURRENT (5/4/4): migrates
+        // memory & disk using U = TABLE[j(last_seen_s)] and clears only CPU.
         let v5_bytes = encode_legacy_v5_entry(&both_key, 43_200);
         let migrated = Snapshot::decode(&v5_bytes, usize::MAX, h).expect("v5 decode");
         assert_eq!(migrated.generations, ResourceGenerations::uniform(4));
@@ -4199,15 +4203,7 @@ mod tests {
             h,
             1,
         );
-        let cpu_bumped = ResourceGenerations {
-            cpu: 5,
-            memory: 4,
-            disk: 4,
-        };
-        assert_eq!(
-            next_gen.load_for_generations(migrated, 43_201, cpu_bumped),
-            Ok(1)
-        );
+        assert_eq!(next_gen.load(migrated, 43_201), Ok(1));
         let entry = next_gen.lookup(&both_key, 43_201).expect("migrated entry");
         assert_eq!(entry.max_cpu_millicores(), 0);
         assert_eq!(entry.current.cpu.total(), 0);

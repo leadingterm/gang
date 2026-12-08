@@ -8,8 +8,6 @@
     "actions.cpu.sample_interval",
     "actions.cpu.saturate_psi_percent",
     "actions.cpu.saturate_utilization_percent",
-    "actions.cpu.sustained_window",
-    "actions.cpu.window_quantile",
     "actions.disk.enforcement",
     "actions.disk.headroom_percent",
     "actions.disk.pressure_free_percent",

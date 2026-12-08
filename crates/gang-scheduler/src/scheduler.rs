@@ -1486,6 +1486,12 @@ impl Scheduler {
             .zip(self.queue.take_scan_counts())
     }
 
+    /// Drains how many naturally exited attempts skipped CPU learning because they were starved
+    /// below their assigned CPU reservation since the last collection.
+    pub fn take_cpu_starved_samples(&mut self) -> u64 {
+        self.attempts.take_cpu_starved_samples()
+    }
+
     /// Drains per-tier headroom counters accumulated since the last collection, in dispatch order.
     pub fn take_headroom_events(
         &mut self,
@@ -3667,8 +3673,8 @@ mod tests {
 
     fn ok_usage() -> AttemptUsage {
         AttemptUsage {
-            window_quantile_cpu_millicores: None,
             cpu_pressure: None,
+            cpu_starved: false,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
             cpu_time: Some(Duration::from_secs(2)),
@@ -5099,7 +5105,6 @@ mod tests {
                 usage: AttemptUsage {
                     cpu_time: Some(Duration::from_secs(25)),
                     wall_time: Duration::from_secs(10),
-                    window_quantile_cpu_millicores: Some(2_000),
                     peak_memory: Some(Bytes::gib(6)),
                     ..AttemptUsage::default()
                 },
@@ -8222,12 +8227,12 @@ mod tests {
         (sched, worker)
     }
 
-    /// 3000m window quantile with 20% headroom. The 3000m bucket midpoint (3083m) exceeds the exact
-    /// maximum, so the exact-max cap makes the result exact.
+    /// 3000m lifetime average with 20% headroom. The 3000m bucket midpoint (3083m) exceeds the
+    /// exact maximum, so the exact-max cap makes the result exact.
     const COLD_LEARNED_MILLICORES: u64 = 3_600;
 
-    /// Runs one attempt of `request` to completion with a 500m lifetime average and a 3000m
-    /// window quantile, returning the CPU reserved for it.
+    /// Runs one attempt of `request` to completion with a 3000m lifetime average, returning the
+    /// CPU reserved for it.
     fn run_cold_attempt(
         sched: &mut Scheduler,
         worker: WorkerKey,
@@ -8235,10 +8240,10 @@ mod tests {
         at: u64,
     ) -> u64 {
         let usage = AttemptUsage {
-            cpu_time: Some(Duration::from_secs(5)),
+            cpu_time: Some(Duration::from_secs(30)),
             wall_time: Duration::from_secs(10),
-            window_quantile_cpu_millicores: Some(3_000),
             cpu_pressure: None,
+            cpu_starved: false,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
             oom_kills: 0,
@@ -8332,9 +8337,7 @@ mod tests {
         // Main learned the bucket upper edge (1681m) capped by the 1625m maximum, so 1950m with
         // headroom; this scenario's value differs from that and so discriminates the midpoint.
         const EXPECTED_MILLICORES: u64 = 1_850;
-        // The worker reports no window quantile for an attempt shorter than the window, and a
-        // legacy v0.4.10 report (field 6 only) parses to the same absent value (see
-        // `legacy_report_carries_only_the_lifetime_average_into_learning`).
+        // Learned CPU comes solely from the lifetime average (`cpu_time / wall_time`).
         let (mut sched, worker) = cold_history_scheduler();
         let reserved: Vec<u64> = (0..5_u64)
             .map(|attempt| {
@@ -8350,8 +8353,8 @@ mod tests {
                 let usage = AttemptUsage {
                     cpu_time: Some(Duration::from_secs(13)),
                     wall_time: Duration::from_secs(8),
-                    window_quantile_cpu_millicores: None,
                     cpu_pressure: None,
+                    cpu_starved: false,
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),
                     oom_kills: 0,

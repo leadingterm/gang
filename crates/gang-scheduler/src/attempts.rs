@@ -202,13 +202,14 @@ pub struct AttemptUsage {
     /// Cumulative CPU time consumed by the action's processes, or `None` when the worker did not
     /// measure it. An unmeasured attempt teaches nothing about CPU.
     pub cpu_time: Option<Duration>,
-    /// The `[actions.cpu] window_quantile` quantile of the attempt's mean CPU burn in
-    /// millicores over each full trailing sustained window; `None` for attempts shorter than the
-    /// window. Learned alongside the lifetime average, whichever is larger.
-    pub window_quantile_cpu_millicores: Option<u64>,
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), or `None` when the
     /// kernel did not expose PSI or the worker did not report it. Never fabricated as zero.
     pub cpu_pressure: Option<Duration>,
+    /// True when co-residents denied this attempt its reserved CPU share for at least 15% of its
+    /// sampled lifetime (saturated worker under CPU PSI stall). The scheduler keeps `cpu_time` for
+    /// observability and still learns upward (`average >= assigned`), but skips learning a
+    /// depressed average below the assigned reservation.
+    pub cpu_starved: bool,
     /// Wall-clock execution duration on the worker.
     pub wall_time: Duration,
     /// Kernel `cgroup` `oom_kill` counter observed on the action's scope.
@@ -416,7 +417,6 @@ impl Attempt {
             peak_memory: usage.peak_memory,
             peak_disk: usage.peak_disk,
             cpu_time: usage.cpu_time,
-            window_quantile_cpu_millicores: usage.window_quantile_cpu_millicores,
             cpu_pressure: usage.cpu_pressure,
             wall_time: usage.wall_time,
             oom_kills: usage.oom_kills,
@@ -723,10 +723,16 @@ pub struct Attempts {
     active_by_op: HashMap<OperationKey, AttemptKey>,
     by_worker: HashMap<WorkerKey, Vec<AttemptKey>>,
     completed_count: u64,
+    cpu_starved_samples: u64,
     live: LiveIndex,
 }
 
 impl Attempts {
+    /// Drains how many naturally exited attempts skipped CPU learning because they were starved
+    /// below their assigned CPU reservation since the last collection.
+    pub fn take_cpu_starved_samples(&mut self) -> u64 {
+        std::mem::take(&mut self.cpu_starved_samples)
+    }
     pub(crate) fn attribution(
         &self,
         key: AttemptKey,
@@ -1142,7 +1148,11 @@ impl Attempts {
             };
         };
 
-        let kill = observe_execution(sketch, sketch_key, report, assigned, peaks);
+        let (kill, starved_dropped) =
+            observe_execution(sketch, sketch_key, report, assigned, peaks);
+        if starved_dropped {
+            self.cpu_starved_samples = self.cpu_starved_samples.saturating_add(1);
+        }
 
         if report.termination == Termination::DeadlineExceeded {
             self.detach_operation(key, operation);
@@ -1798,7 +1808,7 @@ fn observe_execution(
     report: &ExecutedReport<'_>,
     assigned: ActionResources,
     peaks: &mut OperationPeaks,
-) -> Option<KillCause> {
+) -> (Option<KillCause>, bool) {
     let kill = classify_kill(
         report.termination.kill(),
         report.usage.oom_kills,
@@ -1834,18 +1844,20 @@ fn observe_execution(
         (None, Termination::Exited) => Ending::Exited,
         (None, _) => Ending::Stopped,
     };
+    let (cpu_millicores, starved_dropped) =
+        attempt_cpu_millicores(&report.usage, assigned.cpu_millicores);
     sketch.observe(
         sketch_key,
         &Observation {
             peak_memory_kb: peak_memory_kb.unwrap_or(0),
-            cpu_millicores: attempt_cpu_millicores(&report.usage),
+            cpu_millicores,
             peak_disk_kb: peak_disk_kb.unwrap_or(0),
             ending,
             now_s: report.now.wall.as_unix_millis() / 1000,
         },
         peaks,
     );
-    kill
+    (kill, ending == Ending::Exited && starved_dropped)
 }
 
 fn executed_escalation_outcome(
@@ -2071,27 +2083,34 @@ fn finish_completion_failure(
     }
 }
 
-/// The CPU statistic an attempt contributes to learned history: the larger of its lifetime
-/// average and its worker-measured window quantile. `None` when CPU was not measured.
-fn attempt_cpu_millicores(usage: &AttemptUsage) -> Option<u64> {
-    let average = average_cpu_millicores(usage.cpu_time?, usage.wall_time)?;
-    Some(average.max(usage.window_quantile_cpu_millicores.unwrap_or(0)))
+/// The CPU statistic an attempt contributes to learned history: its lifetime average, or `None`
+/// when CPU was not measured or co-residents starved the attempt below its assigned CPU share.
+/// Upward learning (`average >= assigned_cpu_millicores`) is never suppressed.
+fn attempt_cpu_millicores(
+    usage: &AttemptUsage,
+    assigned_cpu_millicores: u64,
+) -> (Option<u64>, bool) {
+    let Some(cpu_time) = usage.cpu_time else {
+        return (None, false);
+    };
+    let Some(average) = average_cpu_millicores(cpu_time, usage.wall_time) else {
+        return (None, false);
+    };
+    if usage.cpu_starved && average < assigned_cpu_millicores {
+        return (None, true);
+    }
+    (Some(average), false)
 }
 
 fn average_cpu_millicores(cpu_time: Duration, wall_time: Duration) -> Option<u64> {
-    if wall_time.is_zero() {
+    let wall_ns = wall_time.as_nanos();
+    if wall_ns == 0 {
         return None;
     }
     let millicores = cpu_time
-        .as_millis()
+        .as_nanos()
         .saturating_mul(1_000)
-        .checked_div(wall_time.as_millis())
-        .or_else(|| {
-            cpu_time
-                .as_nanos()
-                .saturating_mul(1_000)
-                .checked_div(wall_time.as_nanos())
-        })?;
+        .checked_div(wall_ns)?;
     Some(u64::try_from(millicores).unwrap_or(u64::MAX))
 }
 
@@ -2300,8 +2319,8 @@ mod tests {
 
     fn normal_usage() -> AttemptUsage {
         AttemptUsage {
-            window_quantile_cpu_millicores: None,
             cpu_pressure: None,
+            cpu_starved: false,
             peak_memory: Some(Bytes::gib(2)),
             peak_disk: Some(Bytes::gib(1)),
             cpu_time: Some(Duration::from_secs(12)),
@@ -3099,15 +3118,10 @@ mod tests {
     }
 
     /// Learned CPU reservation after one executed attempt with the given CPU readings.
-    fn learned_cpu_millicores(
-        cpu_time: Duration,
-        wall_time: Duration,
-        window_quantile_cpu_millicores: Option<u64>,
-    ) -> u64 {
+    fn learned_cpu_millicores(cpu_time: Duration, wall_time: Duration) -> u64 {
         let mut env = setup_env();
         let usage = AttemptUsage {
             cpu_time: Some(cpu_time),
-            window_quantile_cpu_millicores,
             wall_time,
             ..normal_usage()
         };
@@ -3116,15 +3130,146 @@ mod tests {
     }
 
     #[test]
-    fn learned_cpu_is_the_larger_of_window_quantile_and_lifetime_average() {
-        let (cpu, wall) = (Duration::from_secs(1), Duration::from_secs(4));
-        // 250m average hiding an 8-core sustained phase: the window quantile is learned (+20%).
-        assert_eq!(learned_cpu_millicores(cpu, wall, Some(8_000)), 9_600);
-        // No window reading: the 250m lifetime average is learned.
-        assert_eq!(learned_cpu_millicores(cpu, wall, None), 300);
-        // A window quantile below the lifetime average never lowers it.
-        let (cpu, wall) = (Duration::from_secs(4), Duration::from_secs(4));
-        assert_eq!(learned_cpu_millicores(cpu, wall, Some(500)), 1_200);
+    fn learned_cpu_is_lifetime_average_plus_headroom() {
+        // 250m lifetime average + 20% headroom = 300m.
+        assert_eq!(
+            learned_cpu_millicores(Duration::from_secs(1), Duration::from_secs(4)),
+            300
+        );
+        // 1,000m lifetime average + 20% headroom = 1,200m.
+        assert_eq!(
+            learned_cpu_millicores(Duration::from_secs(4), Duration::from_secs(4)),
+            1_200
+        );
+        // Near-zero measured CPU still reserves the configured minimum floor (25m).
+        assert_eq!(
+            learned_cpu_millicores(Duration::from_millis(1), Duration::from_secs(10)),
+            25
+        );
+    }
+
+    #[test]
+    fn starved_attempt_teaches_nothing_about_cpu_while_keeping_memory_and_disk() {
+        let mut env = setup_env();
+        let uncontended = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(24)),
+            wall_time: Duration::from_secs(6),
+            peak_memory: Some(Bytes::gib(2)),
+            peak_disk: Some(Bytes::gib(1)),
+            ..normal_usage()
+        };
+        execute_with_usage(&mut env, 2, uncontended);
+        let learned = learned_cpu(&mut env);
+        assert_eq!(learned, 4_800, "4,000m lifetime mean + 20% headroom");
+
+        // A starved attempt that got 500m instead of its 2,000m reservation must not pull the CPU
+        // reservation down, while still retaining cpu_time and teaching its larger memory and disk
+        // peaks.
+        let starved = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(24)),
+            wall_time: Duration::from_secs(48),
+            cpu_pressure: None,
+            cpu_starved: true,
+            peak_memory: Some(Bytes::gib(5)),
+            peak_disk: Some(Bytes::gib(3)),
+            oom_kills: 0,
+        };
+        execute_with_usage(&mut env, 3, starved);
+        assert_eq!(
+            learned_cpu(&mut env),
+            learned,
+            "starved attempt must not depress learned CPU"
+        );
+        let starved_key = env
+            .attempts
+            .lookup_id(&AttemptId::from_random_bytes([3; 16]))
+            .expect("executed starved attempt");
+        assert_eq!(
+            env.attempts.get(starved_key).expect("attempt").cpu_time,
+            Some(Duration::from_secs(24)),
+            "cpu_time remains recorded on the attempt for observability"
+        );
+        assert_eq!(env.attempts.take_cpu_starved_samples(), 1);
+        assert_eq!(env.attempts.take_cpu_starved_samples(), 0);
+        let shaped = env
+            .sk
+            .lookup(
+                &SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd"),
+                11,
+            )
+            .map(|entry| env.sk.shape(&entry, LiveUsage::default()))
+            .expect("entry");
+        assert!(
+            shaped.memory_kb >= 5 * GIB_KB,
+            "memory peak from a starved attempt is still learned"
+        );
+        assert!(
+            shaped.disk_kb >= 3 * GIB_KB,
+            "disk peak from a starved attempt is still learned"
+        );
+    }
+
+    #[test]
+    fn cold_starved_attempt_leaves_cpu_unlearned() {
+        let mut env = setup_env();
+        let starved = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(1)),
+            wall_time: Duration::from_secs(10),
+            cpu_pressure: None,
+            cpu_starved: true,
+            peak_memory: Some(Bytes::gib(2)),
+            peak_disk: Some(Bytes::gib(1)),
+            oom_kills: 0,
+        };
+        execute_with_usage(&mut env, 2, starved);
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        let entry = env.sk.lookup(&key, 11).expect("entry from memory/disk");
+        let shaped = env.sk.shape(&entry, LiveUsage::default());
+        assert_eq!(
+            shaped.cpu_count, None,
+            "a cold starved attempt must leave CPU unlearned rather than flooring at 25m"
+        );
+        assert_eq!(env.attempts.take_cpu_starved_samples(), 1);
+    }
+
+    #[test]
+    fn starved_attempt_still_learns_upward_above_assigned() {
+        let mut env = setup_env();
+        // execute_with_usage assigns 2,000m. Even with cpu_starved set, a 4,000m lifetime average
+        // is above assigned and must still teach upward (4,800m with +20% headroom).
+        let upward = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(24)),
+            wall_time: Duration::from_secs(6),
+            cpu_starved: true,
+            ..normal_usage()
+        };
+        execute_with_usage(&mut env, 2, upward);
+        assert_eq!(learned_cpu(&mut env), 4_800);
+        assert_eq!(env.attempts.take_cpu_starved_samples(), 0);
+    }
+
+    #[test]
+    fn zero_wall_time_teaches_nothing_and_sub_millisecond_uses_nanos() {
+        let mut env = setup_env();
+        let zero_wall = AttemptUsage {
+            cpu_time: Some(Duration::from_millis(5)),
+            wall_time: Duration::ZERO,
+            ..normal_usage()
+        };
+        execute_with_usage(&mut env, 2, zero_wall);
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        let shaped = env
+            .sk
+            .lookup(&key, 11)
+            .map(|entry| env.sk.shape(&entry, LiveUsage::default()))
+            .expect("entry");
+        assert_eq!(shaped.cpu_count, None);
+
+        // 900us CPU in 1ms wall = 900m (+20% headroom = 1,080m); as_millis() would truncate to 0.
+        assert_eq!(
+            learned_cpu_millicores(Duration::from_micros(900), Duration::from_millis(1)),
+            1_080
+        );
     }
 
     #[test]
@@ -3141,7 +3286,7 @@ mod tests {
 
         let unmeasured = AttemptUsage {
             cpu_time: None,
-            window_quantile_cpu_millicores: None,
+            cpu_starved: false,
             ..measured
         };
         execute_with_usage(&mut env, 3, unmeasured);
@@ -3605,8 +3750,8 @@ mod tests {
                 attempt_id: &aid1,
                 now: now(5),
                 usage: AttemptUsage {
-                    window_quantile_cpu_millicores: None,
                     cpu_pressure: None,
+                    cpu_starved: false,
                     peak_memory: Some(Bytes::gib(4)),
                     peak_disk: None,
                     cpu_time: Some(Duration::from_secs(2)),

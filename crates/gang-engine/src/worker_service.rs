@@ -898,17 +898,17 @@ fn parse_executed_frame(
     let timestamps = parse_timestamp_pair(started_proto, finished_proto);
     let wall_time = wall_duration_between(started_proto, finished_proto).unwrap_or(Duration::ZERO);
 
-    let (peak_memory, peak_disk, cpu_time, window_quantile_cpu_millicores, cpu_pressure, oom_kills) =
+    let (peak_memory, peak_disk, cpu_time, cpu_pressure, cpu_starved, oom_kills) =
         match executed.usage {
             Some(usage) => (
                 usage.peak_memory_bytes.map(Bytes::new),
                 usage.peak_disk_bytes.map(Bytes::new),
                 usage.cpu_time.as_ref().and_then(proto_to_duration),
-                usage.window_quantile_cpu_millicores,
                 usage.cpu_pressure.as_ref().and_then(proto_to_duration),
+                usage.cpu_starved,
                 usage.oom_kills,
             ),
-            None => (None, None, None, None, None, 0),
+            None => (None, None, None, None, false, 0),
         };
 
     let termination = parse_termination(executed.kill.as_ref(), &attempt_id, oom_kills)?;
@@ -924,8 +924,8 @@ fn parse_executed_frame(
             peak_memory,
             peak_disk,
             cpu_time,
-            window_quantile_cpu_millicores,
             cpu_pressure,
+            cpu_starved,
             wall_time,
             oom_kills,
         },
@@ -1816,9 +1816,10 @@ mod tests {
     }
 
     #[test]
-    fn window_quantile_cpu_reaches_scheduler_executed_report() {
+    fn cpu_starved_flag_reaches_scheduler_executed_report() {
         let mut usage = crate::worker_sampling::AttemptUsage::default();
-        usage.window_quantile_cpu_millicores = Some(1_500);
+        usage.cpu_time = Some(Duration::from_secs(10));
+        usage.cpu_starved = true;
         let id = AttemptId::from_random_bytes([24; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
@@ -1826,7 +1827,8 @@ mod tests {
             ..Default::default()
         })
         .expect("executed");
-        assert_eq!(executed.usage.window_quantile_cpu_millicores, Some(1_500));
+        assert_eq!(executed.usage.cpu_time, Some(Duration::from_secs(10)));
+        assert!(executed.usage.cpu_starved);
     }
 
     #[test]
@@ -1843,7 +1845,7 @@ mod tests {
             ..Default::default()
         })
         .expect("executed");
-        assert_eq!(executed.usage.window_quantile_cpu_millicores, None);
+        assert!(!executed.usage.cpu_starved);
         assert_eq!(
             executed.usage.cpu_time, None,
             "unmeasured CPU stays unmeasured"
@@ -1851,31 +1853,43 @@ mod tests {
     }
 
     #[test]
-    fn legacy_report_carries_only_the_lifetime_average_into_learning() {
-        // A v0.4.10 worker: field 6 holds an instant-rise 15-core burst, field 7 is absent, and
-        // the 8 s attempt burned 13 s of CPU.
-        #[allow(deprecated)]
-        let usage = proto::ResourceUsage {
+    fn cpu_starved_encodes_on_field_nine_and_omits_field_seven() {
+        use prost::Message;
+
+        let encoded = proto::ResourceUsage {
+            cpu_starved: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // Field 9, wire type 0 (varint) => tag (9 << 3) | 0 = 0x48, value 1 = 0x01.
+        assert_eq!(encoded, vec![0x48, 0x01]);
+    }
+
+    #[test]
+    fn retired_field_seven_from_previous_worker_is_ignored_on_wire() {
+        use prost::Message;
+
+        // A v0.4.11 worker writes field 1 (`cpu_time` = 13 s) and retired field 7
+        // (`window_quantile_cpu_millicores` = 15,000, tag 7 varint = 0x38, value varint = 0x98 0x75).
+        let base = proto::ResourceUsage {
             cpu_time: Some(prost_types::Duration {
                 seconds: 13,
                 nanos: 0,
             }),
-            peak_window_cpu_millicores: Some(15_000),
-            window_quantile_cpu_millicores: None,
             ..Default::default()
         };
+        let mut wire = base.encode_to_vec();
+        wire.extend_from_slice(&[7 << 3, 0x98, 0x75]);
+        let decoded = proto::ResourceUsage::decode(wire.as_slice()).expect("decode v0.4.11 usage");
         let id = AttemptId::from_random_bytes([26; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
-            usage: Some(usage),
+            usage: Some(decoded),
             ..Default::default()
         })
         .expect("executed");
         assert_eq!(executed.usage.cpu_time, Some(Duration::from_secs(13)));
-        assert_eq!(
-            executed.usage.window_quantile_cpu_millicores, None,
-            "field 6 must not appear in the parsed usage"
-        );
+        assert!(!executed.usage.cpu_starved);
     }
 
     #[test]
@@ -2249,7 +2263,6 @@ mod tests {
                 peak_disk_bytes: Some(128 << 20),
                 oom_kills: 0,
                 sampled: true,
-                window_quantile_cpu_millicores: Some(1_500),
                 ..Default::default()
             }),
             kill: None,

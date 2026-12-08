@@ -18,6 +18,122 @@ pub const GRAVEYARD_CREDIT_CAP_PERCENT: u64 = 10;
 /// Below this floor, disk pressure triggers without any graveyard credit.
 pub const DISK_EMERGENCY_FLOOR_PERCENT: u64 = 2;
 
+/// Minimum fraction of an attempt's sampled lifetime that must be reservation-denied before
+/// [`CpuStarvationMonitor`] marks the attempt starved (15%, just below the 16.7% budget absorbed
+/// by 20% reservation headroom).
+pub const CPU_STARVATION_TIME_PERCENT: u128 = 15;
+
+/// Minimum per-interval `cpu.pressure` PSI percentage required to classify an interval as
+/// externally starved (25%, above normal 10–15% saturated-host wake-up latency so shrinking
+/// actions step down cleanly without lock-in).
+pub const CPU_STARVATION_MIN_PSI_PERCENT: u32 = 25;
+
+/// Margin fraction (10%) below `effective_reserved` and above `physical - effective_reserved`
+/// required to tolerate sequential `cpu.stat` read-order skew, balanced CFS jitter, and solo
+/// whole-worker attempts.
+const CPU_STARVATION_MARGIN_DIVISOR: u64 = 10;
+
+/// One sampling interval observed by [`CpuStarvationMonitor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStarvationSample {
+    /// Worker physical CPU capacity in millicores.
+    pub physical_millicores: u64,
+    /// Attempt reserved CPU in millicores.
+    pub reserved_millicores: u64,
+    /// Attempt CPU burn rate over this interval in millicores.
+    pub attempt_millicores: u64,
+    /// Total worker CPU burn rate over this interval in millicores.
+    pub total_millicores: u64,
+    /// Attempt `cpu.pressure` `some` stall percentage over this interval, when measured.
+    pub psi_percent: Option<u32>,
+    /// Worker CPU utilization percentage that indicates saturation.
+    pub saturate_utilization_percent: Percent,
+    /// Configured CPU PSI saturation threshold (floored at [`CPU_STARVATION_MIN_PSI_PERCENT`]).
+    pub saturate_psi_percent: Percent,
+    /// Positive duration of this sampling interval in microseconds.
+    pub elapsed_us: u128,
+}
+
+/// Cumulative per-attempt CPU starvation monitor (ADR-73).
+///
+/// Counts an interval as reservation-denied when the worker is CPU-saturated, co-residents
+/// consume materially more than `physical - effective_reserved`, the attempt receives materially
+/// less than `effective_reserved`, and the attempt experiences meaningful CPU PSI stall.
+/// Marks the attempt starved only once denied intervals cover at least
+/// [`CPU_STARVATION_TIME_PERCENT`] of its sampled lifetime, so transient blips never discard a
+/// run while sustained cross-tier preemption cannot spiral reservations downward.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuStarvationMonitor {
+    sampled_us: u128,
+    starved_us: u128,
+    last_starved: bool,
+}
+
+impl CpuStarvationMonitor {
+    /// Returns whether a single sampling interval was externally starved below its reservation.
+    #[must_use]
+    pub fn interval_starved(sample: CpuStarvationSample) -> bool {
+        if sample.elapsed_us == 0
+            || sample.physical_millicores == 0
+            || sample.reserved_millicores == 0
+        {
+            return false;
+        }
+        let saturated = u128::from(sample.total_millicores).saturating_mul(100)
+            >= u128::from(sample.physical_millicores)
+                .saturating_mul(u128::from(sample.saturate_utilization_percent.get()));
+        if !saturated {
+            return false;
+        }
+        let psi_floor =
+            u32::from(sample.saturate_psi_percent.get()).max(CPU_STARVATION_MIN_PSI_PERCENT);
+        if sample.psi_percent.is_none_or(|psi| psi < psi_floor) {
+            return false;
+        }
+        let effective_reserved = sample.reserved_millicores.min(sample.physical_millicores);
+        let margin = (effective_reserved / CPU_STARVATION_MARGIN_DIVISOR).max(1);
+        let other = sample
+            .total_millicores
+            .saturating_sub(sample.attempt_millicores);
+        let other_threshold = sample
+            .physical_millicores
+            .saturating_sub(effective_reserved)
+            .saturating_add(margin);
+        sample.attempt_millicores <= effective_reserved.saturating_sub(margin)
+            && other >= other_threshold
+    }
+
+    /// Incorporates one sampling interval and returns whether that interval was starved.
+    pub fn observe(&mut self, sample: CpuStarvationSample) -> bool {
+        if sample.elapsed_us == 0 {
+            return false;
+        }
+        let starved = Self::interval_starved(sample);
+        self.sampled_us = self.sampled_us.saturating_add(sample.elapsed_us);
+        self.last_starved = starved;
+        if starved {
+            self.starved_us = self.starved_us.saturating_add(sample.elapsed_us);
+        }
+        starved
+    }
+
+    /// Returns `true` when cumulative starvation reached [`CPU_STARVATION_TIME_PERCENT`] of the
+    /// attempt's sampled lifetime.
+    #[must_use]
+    pub const fn is_starved(&self) -> bool {
+        self.sampled_us > 0
+            && self.starved_us.saturating_mul(100)
+                >= self.sampled_us.saturating_mul(CPU_STARVATION_TIME_PERCENT)
+    }
+
+    /// Returns `true` when either the latest interval was starved or cumulative starvation
+    /// reached the threshold, used to gate in-flight CPU broadcasts.
+    #[must_use]
+    pub const fn is_currently_starved(&self) -> bool {
+        self.last_starved || self.is_starved()
+    }
+}
+
 /// Parses the cumulative `PSI` stall time in microseconds from `memory.pressure` text, preferring
 /// `some` and falling back to `full`.
 #[must_use]
@@ -588,5 +704,163 @@ mod tests {
         assert!(!gate.is_settled());
         gate.on_graveyard_processed(&"attempt-1");
         assert!(gate.is_settled());
+    }
+
+    fn base_cpu_sample() -> CpuStarvationSample {
+        CpuStarvationSample {
+            physical_millicores: 15_000,
+            reserved_millicores: 4_000,
+            attempt_millicores: 1_500,
+            total_millicores: 15_000,
+            psi_percent: Some(50),
+            saturate_utilization_percent: Percent::from_percent(85),
+            saturate_psi_percent: Percent::from_percent(10),
+            elapsed_us: 1_000_000,
+        }
+    }
+
+    #[test]
+    fn cpu_starvation_rejects_idle_worker_jitter_missing_psi_and_degenerate_bounds() {
+        let base = base_cpu_sample();
+        assert!(CpuStarvationMonitor::interval_starved(base));
+
+        // Missing PSI teaches nothing about starvation.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                psi_percent: None,
+                ..base
+            }
+        ));
+        // Zero physical or zero reserved never flags starvation.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                physical_millicores: 0,
+                ..base
+            }
+        ));
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 0,
+                ..base
+            }
+        ));
+        // Non-saturated worker (38% busy / 62% idle) with high reserved and high PSI must not trip.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 12_000,
+                attempt_millicores: 1_500,
+                total_millicores: 5_700,
+                psi_percent: Some(80),
+                ..base
+            }
+        ));
+        // Whole-worker / memory-promoted attempt (reserved >= physical) running solo with small
+        // read-order skew (other = 200m < 1,500m margin) must not trip.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 15_000,
+                attempt_millicores: 13_000,
+                total_millicores: 13_200,
+                psi_percent: Some(80),
+                ..base
+            }
+        ));
+        // Whole-worker attempt genuinely pushed down by co-residents burning >= 1,500m DOES trip.
+        assert!(CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 16_000,
+                attempt_millicores: 12_000,
+                total_millicores: 15_000,
+                psi_percent: Some(50),
+                ..base
+            }
+        ));
+        // Balanced saturated worker (3 x 5,000m on 15,000m) with minor 100m CFS/read-order skew
+        // stays inside the 10% margin and does not trip.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 5_000,
+                attempt_millicores: 4_900,
+                total_millicores: 15_050,
+                psi_percent: Some(40),
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn cpu_starvation_psi_floor_allows_step_down_under_wakeup_noise() {
+        let base = base_cpu_sample();
+        // Shrinking action (8 cores -> 2 cores) on a saturated host with 15% wake-up PSI noise
+        // stays below the 25% PSI floor so it is not locked at 8 cores.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 8_000,
+                attempt_millicores: 2_000,
+                total_millicores: 15_000,
+                psi_percent: Some(24),
+                ..base
+            }
+        ));
+        assert!(CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                reserved_millicores: 8_000,
+                attempt_millicores: 2_000,
+                total_millicores: 15_000,
+                psi_percent: Some(25),
+                ..base
+            }
+        ));
+        // When saturate_psi_percent is configured above 25%, the configured threshold governs.
+        assert!(!CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                saturate_psi_percent: Percent::from_percent(40),
+                psi_percent: Some(39),
+                ..base
+            }
+        ));
+        assert!(CpuStarvationMonitor::interval_starved(
+            CpuStarvationSample {
+                saturate_psi_percent: Percent::from_percent(40),
+                psi_percent: Some(40),
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn cpu_starvation_requires_cumulative_share_not_one_transient_blip() {
+        let starved = base_cpu_sample();
+        let healthy = CpuStarvationSample {
+            attempt_millicores: 4_000,
+            total_millicores: 8_000,
+            psi_percent: Some(0),
+            ..starved
+        };
+
+        // 1 s startup blip out of 100 s (1% < 15%): currently starved during tick 1, but final
+        // attempt is NOT starved.
+        let mut blip = CpuStarvationMonitor::default();
+        assert!(blip.observe(starved));
+        assert!(blip.is_currently_starved());
+        for _ in 0..99 {
+            assert!(!blip.observe(healthy));
+        }
+        assert!(!blip.is_currently_starved());
+        assert!(!blip.is_starved());
+
+        // 14 s starved out of 100 s (14% < 15%) -> not starved; 15th starved second (15/100) ->
+        // starved.
+        let mut threshold = CpuStarvationMonitor::default();
+        for _ in 0..14 {
+            assert!(threshold.observe(starved));
+        }
+        for _ in 0..85 {
+            assert!(!threshold.observe(healthy));
+        }
+        assert!(!threshold.is_starved());
+        assert!(threshold.observe(starved));
+        assert!(threshold.is_starved());
+        assert!(threshold.is_currently_starved());
     }
 }

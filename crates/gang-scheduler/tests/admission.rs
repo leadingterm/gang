@@ -450,8 +450,8 @@ fn adversarial_escalation_kill_sample_and_disk_shortage_cycles() {
         WorkerEvent::Executed(WorkerExecuted {
             attempt_id: att2_id.clone(),
             usage: AttemptUsage {
-                window_quantile_cpu_millicores: None,
                 cpu_pressure: None,
+                cpu_starved: false,
                 peak_memory: Some(Bytes::gib(18)),
                 peak_disk: Some(Bytes::gib(2)),
                 cpu_time: Some(Duration::from_secs(2)),
@@ -559,7 +559,7 @@ fn run_memory_step_simulation(half_life_hours: u64) -> Bytes {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: AttemptUsage {
-                    window_quantile_cpu_millicores: Some(1_000),
+                    cpu_starved: false,
                     peak_memory: Some(Bytes::mib(peak_mib)),
                     peak_disk: Some(Bytes::mib(32)),
                     cpu_time: Some(Duration::from_secs(1)),

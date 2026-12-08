@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashSet;
+#[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::future::Future;
@@ -28,7 +29,8 @@ use gang_config::MemoryEnforcement;
 use gang_config::MemoryTuning;
 use gang_os::cgroup::smallest_memory_limit;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
-use gang_scheduler::CpuHist;
+use gang_scheduler::CpuStarvationMonitor;
+use gang_scheduler::CpuStarvationSample;
 use gang_scheduler::DiskPressureMonitor;
 use gang_scheduler::DiskSample;
 use gang_scheduler::MemoryPressureMonitor;
@@ -42,7 +44,6 @@ use gang_scheduler::pick_pressure_victim;
 use gang_scheduler::reclaimable_bytes;
 use gang_scheduler::soft_ceiling;
 use gang_types::AttemptId;
-use gang_types::Percent;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -71,11 +72,10 @@ pub struct AttemptUsage {
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), when measured.
     /// `None` when `cpu.pressure` is absent or unreadable; never fabricated as zero.
     pub cpu_pressure: Option<Duration>,
-    /// The `[actions.cpu] window_quantile` quantile of the attempt's mean CPU burn in millicores
-    /// over each full trailing `[actions.cpu] sustained_window`, so the load the attempt spent
-    /// most of its time at rather than its peak; `None` until the attempt has run for at least
-    /// one window.
-    pub window_quantile_cpu_millicores: Option<u64>,
+    /// True when co-residents denied this attempt its reserved CPU share for at least
+    /// [`gang_scheduler::CPU_STARVATION_TIME_PERCENT`] of its sampled lifetime (on a saturated
+    /// worker under CPU PSI stall).
+    pub cpu_starved: bool,
     /// Peak memory of the attempt, in bytes: its largest sampled working set (`memory.current`
     /// less inactive file cache), so reclaimable page cache is not counted. The scope's
     /// `memory.peak` or the sandbox's report stands in only when no working set was sampled. The
@@ -140,8 +140,8 @@ impl AttemptUsage {
     pub fn to_proto(&self) -> proto::ResourceUsage {
         proto::ResourceUsage {
             cpu_time: self.cpu_time.map(duration_to_proto),
-            window_quantile_cpu_millicores: self.window_quantile_cpu_millicores,
             cpu_pressure: self.cpu_pressure.map(duration_to_proto),
+            cpu_starved: self.cpu_starved,
             peak_memory_bytes: self.peak_memory_bytes,
             peak_disk_bytes: self.peak_disk_bytes,
             oom_kills: self.oom_kills,
@@ -770,9 +770,11 @@ struct TrackedAttempt {
     last_reported_cpu_millicores: u64,
     last_reported_memory_bytes: u64,
     last_working_set_bytes: u64,
+    cpu_first: Option<(Tick, Duration)>,
     cpu_previous: Option<(Tick, Duration)>,
     cpu_interval: Option<(Tick, Tick, u64)>,
-    cpu_window: CpuWindow,
+    cpu_starvation: CpuStarvationMonitor,
+    cpu_starvation_last_end: Option<Tick>,
     observed_cpu_millicores: u64,
     reserved_disk_bytes: u64,
     /// Working set from the latest sample, falling back to `memory.current` only when none was
@@ -788,100 +790,20 @@ struct TrackedAttempt {
 }
 
 impl TrackedAttempt {
-    /// The usage measured so far, with the window quantile read from the window means.
-    fn usage_snapshot(&self, quantile: Percent) -> AttemptUsage {
-        AttemptUsage {
-            window_quantile_cpu_millicores: self.cpu_window.quantile(quantile),
-            ..self.usage
+    /// Running lifetime mean CPU burn in millicores over the attempt's sampled span so far, or
+    /// `None` before the sampled span reaches `min_span`.
+    fn running_mean_cpu_millicores(&self, min_span: Duration) -> Option<u64> {
+        let (first_at, first_cpu) = self.cpu_first?;
+        let (last_at, last_cpu) = self.cpu_previous?;
+        let span = last_at.saturating_duration_since(first_at);
+        if span.is_zero() || span < min_span {
+            return None;
         }
-    }
-}
-
-/// Bounded trailing window of cumulative `CPU` readings for one attempt, and the distribution of
-/// the mean burn over every full window so far.
-///
-/// Holds the newest reading and the latest one at or before `window` ago, so the mean burn over
-/// the trailing window is available without per-sample allocation. Each sample interval that
-/// ends a full window adds that mean to a fixed [`CpuHist`], so the histogram weighs every
-/// window by the time the attempt spent at that load.
-#[derive(Debug)]
-pub(crate) struct CpuWindow {
-    window: Duration,
-    samples: VecDeque<(Tick, Duration)>,
-    means: CpuHist,
-    peak_mean: u64,
-}
-
-impl CpuWindow {
-    pub(crate) fn new(window: Duration, sample_interval: Duration) -> Self {
-        let intervals = window
-            .as_nanos()
-            .div_ceil(sample_interval.as_nanos().max(1));
-        let capacity = usize::try_from(intervals).unwrap_or(usize::MAX - 2) + 2;
-        Self {
-            window,
-            samples: VecDeque::with_capacity(capacity),
-            means: CpuHist::default(),
-            peak_mean: 0,
-        }
-    }
-
-    /// Records a cumulative reading and, once the readings span a full window, folds the mean
-    /// burn in millicores over the trailing window into the distribution.
-    pub(crate) fn record(&mut self, now: Tick, cpu: Duration) {
-        if self.samples.len() == self.samples.capacity() {
-            self.samples.pop_front();
-        }
-        self.samples.push_back((now, cpu));
-        while self.samples.len() >= 2
-            && now.saturating_duration_since(self.samples[1].0) >= self.window
-        {
-            self.samples.pop_front();
-        }
-        let Some(&(start, base)) = self.samples.front() else {
-            return;
-        };
-        let elapsed = now.saturating_duration_since(start).as_micros();
-        if elapsed < self.window.as_micros() {
-            return;
-        }
-        let Some(consumed) = cpu.checked_sub(base) else {
-            return;
-        };
-        let mean =
-            u64::try_from(consumed.as_micros().saturating_mul(1_000) / elapsed).unwrap_or(u64::MAX);
-        self.means.add(mean, 1);
-        self.peak_mean = self.peak_mean.max(mean);
-    }
-
-    /// The `quantile` of the window means recorded so far, never above the largest of them, or
-    /// `None` while no full window has elapsed.
-    pub(crate) fn quantile(&self, quantile: Percent) -> Option<u64> {
-        (self.means.total() > 0).then(|| {
-            self.means
-                .percentile_midpoint_with(&CpuHist::default(), quantile)
-                .min(self.peak_mean)
-        })
-    }
-
-    /// Like [`Self::quantile`], but `None` until the attempt has enough windows for the quantile
-    /// to exclude at least one of them: `ceil(100 / (100 - quantile))`, so 20 at 95. Before
-    /// that the nearest-rank quantile is the maximum, which is the peak this statistic replaces.
-    /// A quantile of 100 can never exclude a window.
-    fn settled_quantile(&self, quantile: Percent) -> Option<u64> {
-        let excluded = 100_u64.checked_sub(u64::from(quantile.get()))?;
-        let needed = 100_u64.checked_div(excluded)? + u64::from(100 % excluded != 0);
-        (self.means.total() >= needed).then(|| self.quantile(quantile))?
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.samples.capacity()
+        let consumed = last_cpu.checked_sub(first_cpu)?;
+        Some(
+            u64::try_from(consumed.as_nanos().saturating_mul(1_000) / span.as_nanos())
+                .unwrap_or(u64::MAX),
+        )
     }
 }
 
@@ -982,16 +904,19 @@ impl SamplingRegistry {
     }
 
     /// Returns the live usage that changed materially since the last report: the attempt's
-    /// current CPU estimate, up or down, once it has enough windows to be a quantile and not
-    /// the peak, and its working set when it grew.
+    /// running lifetime mean CPU, up or down, once its sampled span reaches five CPU sample
+    /// intervals and the attempt is not currently CPU-starved, and its working set when it grew.
     #[must_use]
     pub fn inflight_updates(&self) -> Vec<proto::AttemptUsageUpdate> {
         let mut state = self.state.lock();
         let percent = u64::from(state.cpu_policy.inflight_report_delta_percent.get());
-        let quantile = state.cpu_policy.window_quantile;
+        let min_span = state.cpu_policy.sample_interval.get().saturating_mul(5);
         let mut updates = Vec::new();
         for attempt in &mut state.attempts {
-            let cpu = attempt.cpu_window.settled_quantile(quantile);
+            let cpu = (!attempt.cpu_starvation.is_currently_starved())
+                .then(|| attempt.running_mean_cpu_millicores(min_span))
+                .flatten()
+                .filter(|&cpu| cpu > 0);
             let cpu_changed = cpu.is_some_and(|cpu| {
                 let delta = cpu.abs_diff(attempt.last_reported_cpu_millicores);
                 delta > 0
@@ -1106,10 +1031,6 @@ impl SamplingRegistry {
                 .map(|limit| SoftCeilingMonitor::new(limit, state.disk_policy.soft_samples, None))
             })
             .flatten();
-        let cpu_window = CpuWindow::new(
-            state.cpu_policy.sustained_window.get(),
-            state.cpu_policy.sample_interval.get(),
-        );
         state.attempts.retain(|entry| entry.attempt != attempt);
         state.attempts.push(TrackedAttempt {
             attempt: registration.attempt,
@@ -1129,9 +1050,11 @@ impl SamplingRegistry {
             last_reported_cpu_millicores: registration.reserved_cpu_millicores,
             last_reported_memory_bytes: registration.reserved_memory_bytes,
             last_working_set_bytes: 0,
+            cpu_first: None,
             cpu_previous: None,
             cpu_interval: None,
-            cpu_window,
+            cpu_starvation: CpuStarvationMonitor::default(),
+            cpu_starvation_last_end: None,
             observed_cpu_millicores: 0,
             reserved_disk_bytes: registration.reserved_disk_bytes,
             last_memory_bytes: 0,
@@ -1179,13 +1102,12 @@ impl SamplingRegistry {
     #[must_use]
     pub fn finish(&self, attempt: &AttemptId) -> AttemptUsage {
         let mut state = self.state.lock();
-        let quantile = state.cpu_policy.window_quantile;
         let usage = state
             .attempts
             .iter()
             .position(|entry| &entry.attempt == attempt)
             .map_or_else(AttemptUsage::default, |index| {
-                state.attempts.remove(index).usage_snapshot(quantile)
+                state.attempts.remove(index).usage
             });
         state.quiescence.on_victim_removed(attempt);
         usage
@@ -1217,12 +1139,11 @@ impl SamplingRegistry {
     #[must_use]
     pub fn current_usage(&self, attempt: &AttemptId) -> Option<AttemptUsage> {
         let state = self.state.lock();
-        let quantile = state.cpu_policy.window_quantile;
         state
             .attempts
             .iter()
             .find(|entry| &entry.attempt == attempt)
-            .map(|entry| entry.usage_snapshot(quantile))
+            .map(|entry| entry.usage)
     }
 
     /// Returns the number of currently registered active attempts.
@@ -1330,31 +1251,34 @@ impl<P: SampleProbe> WorkerSampler<P> {
             self.cpu_session_generation = session_generation;
         }
         let sample = self.probe.read_cpu_pool(self.config.memory_pool.as_deref());
-        self.sample_attempt_cpu(now);
-        if sample.usage_usec.is_none() {
+        let Some(current) = sample.usage_usec else {
             self.cpu_previous = None;
             self.registry.state.lock().load = None;
+            self.sample_attempt_cpu(now, None);
             return;
-        }
+        };
         let Some((previous_at, previous, observed_assign_seq)) =
             self.cpu_previous.replace((now, sample, admitted))
         else {
+            self.sample_attempt_cpu(now, None);
             return;
         };
         let elapsed = now.saturating_duration_since(previous_at).as_micros();
-        let Some((current, before)) = sample.usage_usec.zip(previous.usage_usec) else {
+        let Some(delta) = previous
+            .usage_usec
+            .and_then(|before| current.checked_sub(before))
+        else {
             self.registry.state.lock().load = None;
-            return;
-        };
-        let Some(delta) = current.checked_sub(before) else {
-            self.registry.state.lock().load = None;
+            self.sample_attempt_cpu(now, None);
             return;
         };
         if elapsed == 0 {
+            self.sample_attempt_cpu(now, None);
             return;
         }
         let instant =
             u64::try_from(u128::from(delta).saturating_mul(1000) / elapsed).unwrap_or(u64::MAX);
+        self.sample_attempt_cpu(now, Some((previous_at, now, instant)));
         let old = self
             .cpu_load
             .map_or(instant, |load| load.observed_cpu_millicores);
@@ -1464,7 +1388,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
         }
     }
 
-    fn sample_attempt_cpu(&self, now: Tick) {
+    fn sample_attempt_cpu(&self, now: Tick, pool_interval: Option<(Tick, Tick, u64)>) {
         for target in self.collect_targets() {
             let Some(cgroup) = target.cgroup.or_else(|| {
                 self.probe
@@ -1474,13 +1398,21 @@ impl<P: SampleProbe> WorkerSampler<P> {
             };
             let sample = self.probe.read_attempt_cgroup(&cgroup);
             let mut state = self.registry.state.lock();
-            let Some(entry) = state
+            let index = state
                 .attempts
-                .get_mut(target.index)
-                .filter(|entry| entry.attempt == target.attempt)
-            else {
+                .get(target.index)
+                .is_some_and(|entry| entry.attempt == target.attempt)
+                .then_some(target.index)
+                .or_else(|| {
+                    state
+                        .attempts
+                        .iter()
+                        .position(|entry| entry.attempt == target.attempt)
+                });
+            let Some(index) = index else {
                 continue;
             };
+            let entry = &mut state.attempts[index];
             if sample.observed() {
                 entry.usage.sampled = true;
             }
@@ -1512,7 +1444,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             let Some(cpu) = sample.cpu_time else { continue };
             entry.usage.record_cpu_time(cpu);
-            entry.cpu_window.record(now, cpu);
+            entry.cpu_first.get_or_insert((now, cpu));
             let Some((previous_at, previous)) = entry.cpu_previous.replace((now, cpu)) else {
                 continue;
             };
@@ -1540,6 +1472,51 @@ impl<P: SampleProbe> WorkerSampler<P> {
                         .saturating_add(elapsed);
                 old.saturating_sub(u64::try_from(decay).unwrap_or(u64::MAX))
             };
+        }
+        self.update_cpu_starvation(now, pool_interval);
+    }
+
+    fn update_cpu_starvation(&self, now: Tick, pool_interval: Option<(Tick, Tick, u64)>) {
+        let mut state = self.registry.state.lock();
+        let intervals: Vec<(Tick, Tick, u64)> = state
+            .attempts
+            .iter()
+            .filter_map(|entry| entry.cpu_interval.filter(|(_, end, _)| *end == now))
+            .collect();
+        let physical = self.config.physical_cpu_millicores;
+        let saturate_utilization_percent = state.cpu_policy.saturate_utilization_percent;
+        let saturate_psi_percent = state.cpu_policy.saturate_psi_percent;
+        for entry in &mut state.attempts {
+            let Some((start, end, instant)) = entry.cpu_interval else {
+                continue;
+            };
+            if end != now
+                || entry
+                    .cpu_starvation_last_end
+                    .is_some_and(|last| end <= last)
+            {
+                continue;
+            }
+            entry.cpu_starvation_last_end = Some(end);
+            let sum_same_span = intervals
+                .iter()
+                .filter(|(s, e, _)| (*s, *e) == (start, end))
+                .fold(0_u64, |sum, (_, _, cpu)| sum.saturating_add(*cpu));
+            let pool_matched = pool_interval
+                .filter(|(ps, pe, _)| (*ps, *pe) == (start, end))
+                .map(|(_, _, pool_cpu)| pool_cpu);
+            let total_millicores = pool_matched.unwrap_or(0).max(sum_same_span);
+            let _ = entry.cpu_starvation.observe(CpuStarvationSample {
+                physical_millicores: physical,
+                reserved_millicores: entry.reserved_cpu_millicores,
+                attempt_millicores: instant,
+                total_millicores,
+                psi_percent: entry.cpu_psi_percent,
+                saturate_utilization_percent,
+                saturate_psi_percent,
+                elapsed_us: end.saturating_duration_since(start).as_micros(),
+            });
+            entry.usage.cpu_starved = entry.cpu_starvation.is_starved();
         }
     }
 
@@ -2361,6 +2338,7 @@ mod tests {
         );
         sampler.sample_cpu(t(0));
         assert!(registry.inflight_updates().is_empty());
+        // Before 5 * sample_interval (5 s), memory still reports while CPU waits for a stable span.
         probe.set_attempt_cgroup(
             Path::new("/cg/live"),
             AttemptCgroupSample {
@@ -2376,91 +2354,24 @@ mod tests {
         assert_eq!(updates[0].observed_cpu_millicores, 0);
         assert_eq!(updates[0].working_set_memory_bytes, 1_300);
         assert!(registry.inflight_updates().is_empty());
-        Ok(())
-    }
 
-    /// Runs one attempt through `(ms, cumulative cpu ms)` readings and returns its final usage.
-    fn window_quantile_after(readings: &[(u64, u64)]) -> Option<u64> {
-        window_quantile_at(95, readings)
-    }
-
-    /// [`window_quantile_after`] with `[actions.cpu] window_quantile` set to `quantile`.
-    fn window_quantile_at(quantile: u8, readings: &[(u64, u64)]) -> Option<u64> {
-        let probe = FakeProbe::default();
-        let config = SamplingConfig {
-            cpu: CpuTuning {
-                window_quantile: Percent::from_percent(quantile),
-                ..CpuTuning::default()
+        // At 5 s elapsed, the running mean (10 s / 5 s = 2,000 m) is emitted.
+        probe.set_attempt_cgroup(
+            Path::new("/cg/live"),
+            AttemptCgroupSample {
+                current_memory_bytes: Some(1_300),
+                cpu_time: Some(Duration::from_secs(10)),
+                ..AttemptCgroupSample::default()
             },
-            ..base_config()
-        };
-        let mut sampler = WorkerSampler::new(config, probe.clone());
-        let registry = sampler.registry();
-        let (kill, _receiver) = kill_channel();
-        let guard = registry.register(AttemptRegistration {
-            attempt: AttemptId::try_new("windowed").expect("attempt id"),
-            attempt_dir: PathBuf::from("/work/windowed"),
-            side_channel_dir: PathBuf::from("/side/windowed"),
-            reserved_cpu_millicores: 0,
-            guaranteed: false,
-            priority: None,
-            reserved_memory_bytes: 0,
-            reserved_disk_bytes: 0,
-            kill,
-        });
-        probe.set_cgroup_path(Path::new("/side/windowed"), PathBuf::from("/cg/windowed"));
-        for &(ms, cpu_ms) in readings {
-            probe.set_attempt_cgroup(
-                Path::new("/cg/windowed"),
-                AttemptCgroupSample {
-                    cpu_time: Some(Duration::from_millis(cpu_ms)),
-                    ..AttemptCgroupSample::default()
-                },
-            );
-            sampler.sample_cpu(t(ms));
-        }
-        guard.finish().window_quantile_cpu_millicores
-    }
-
-    #[test]
-    fn window_quantile_dilutes_a_one_second_burst_inside_a_long_attempt() {
-        // 500m for 60 s with a 15-core burst during the 30th second.
-        let mut cpu_ms = 0;
-        let readings: Vec<(u64, u64)> = (0..=60)
-            .map(|second| {
-                cpu_ms += if second == 0 {
-                    0
-                } else if second == 30 {
-                    15_500
-                } else {
-                    500
-                };
-                (second * 1_000, cpu_ms)
-            })
-            .collect();
-        // Any 10 s window holding the burst second burns 15500 + 9 * 500 ms of CPU.
-        assert_eq!(window_quantile_after(&readings), Some(2_000));
-    }
-
-    #[test]
-    fn window_quantile_reports_sustained_use_after_a_quiet_start() {
-        // Idle for 5 s, then 8 cores for 15 s.
-        let readings: Vec<(u64, u64)> = (0..=20_u64)
-            .map(|second| (second * 1_000, second.saturating_sub(5) * 8_000))
-            .collect();
-        let peak = window_quantile_after(&readings).expect("window quantile");
-        assert!(
-            (7_600..=8_400).contains(&peak),
-            "sustained 8 cores must report about 8000, got {peak}"
         );
-    }
-
-    #[test]
-    fn window_quantile_is_absent_for_an_attempt_shorter_than_the_window() {
-        // The final second burned 3 cores, but the run's whole-run mean is 2 cores and the
-        // scheduler learns that mean: no window mean exists before one full window has elapsed.
-        let peak = window_quantile_after(&[(0, 0), (1_000, 3_000), (2_000, 4_000)]);
-        assert_eq!(peak, None);
+        sampler.sample_cpu(t(5_000));
+        let updates = registry.inflight_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].attempt, attempt.as_str());
+        assert_eq!(updates[0].observed_cpu_millicores, 2_000);
+        assert_eq!(updates[0].working_set_memory_bytes, 1_300);
+        assert!(registry.inflight_updates().is_empty());
+        Ok(())
     }
 
     /// `seconds` of cumulative readings at `baseline` millicores, with `bursts` as
@@ -2480,75 +2391,6 @@ mod tests {
                 (second * 1_000, cpu_ms)
             })
             .collect()
-    }
-
-    /// A 1010 s attempt that burns `baseline` millicores except for `burst_seconds` at 12 cores
-    /// starting at second 101. It has 1001 full 10 s windows, and the burst alters
-    /// `burst_seconds + 9` of them, of which `burst_seconds - 9` are entirely burst.
-    fn bursty_quantile(quantile: u8, baseline: u64, burst_seconds: u64) -> Option<u64> {
-        let burst = (101..101 + burst_seconds).map(|second| (second, 12_000));
-        window_quantile_at(quantile, &readings_with_bursts(1_010, baseline, burst))
-    }
-
-    #[test]
-    fn a_burst_in_four_percent_of_windows_learns_the_baseline() {
-        // 31 burst seconds alter 40 of 1001 windows (4.0%), below the 5% the quantile leaves out.
-        let learned = bursty_quantile(95, 2_000, 31).expect("window quantile");
-        assert!(
-            (2_000..=2_400).contains(&learned),
-            "a 2-core baseline must be learned, got {learned}"
-        );
-    }
-
-    #[test]
-    fn a_steady_profile_learns_its_load() {
-        assert_eq!(bursty_quantile(95, 8_000, 0), Some(8_000));
-    }
-
-    #[test]
-    fn a_burst_in_ten_percent_of_windows_learns_the_burst() {
-        // 91 burst seconds alter 100 of 1001 windows and fill 82 completely (8.2%), above 5%.
-        assert_eq!(bursty_quantile(95, 2_000, 91), Some(12_000));
-    }
-
-    #[test]
-    fn the_configured_quantile_decides_what_a_burst_costs() {
-        // 61 burst seconds alter 70 windows (7.0%) and fill 52 entirely (5.2%): the 95th
-        // percentile lands in the burst, the 90th still in the baseline.
-        assert_eq!(bursty_quantile(95, 2_000, 61), Some(12_000));
-        let ninetieth = bursty_quantile(90, 2_000, 61).expect("window quantile");
-        assert!(
-            (2_000..=2_400).contains(&ninetieth),
-            "a quantile of 90 must leave the burst out, got {ninetieth}"
-        );
-    }
-
-    #[test]
-    fn a_single_window_is_its_own_quantile() {
-        assert_eq!(
-            window_quantile_after(&readings_with_bursts(10, 2_000, [])),
-            Some(2_000)
-        );
-    }
-
-    #[test]
-    fn the_quantile_excludes_exactly_one_window_of_twenty() {
-        // The last second lifts only the final window to 3,000m. Of 20 windows the nearest rank
-        // of 95% is the 19th, which leaves it out; of 19 windows it is the 19th, which is it.
-        let twenty = window_quantile_after(&readings_with_bursts(29, 2_000, [(29, 12_000)]));
-        let nineteen = window_quantile_after(&readings_with_bursts(28, 2_000, [(28, 12_000)]));
-        assert_eq!(twenty, Some(2_180), "the bucket midpoint of the baseline");
-        assert_eq!(nineteen, Some(3_000));
-    }
-
-    #[test]
-    fn the_reported_value_is_the_bucket_midpoint_below_the_maximum() {
-        // Windows between 4,900m and 5,500m all fall in the [4756, 5656) bucket. Its geometric
-        // midpoint is 5,186m: not the maximum (5,500m), the upper edge (5,656m), the arithmetic
-        // midpoint (5,206m) or the baseline (4,900m).
-        let burst = (101..=120).map(|second| (second, 5_500));
-        let readings = readings_with_bursts(1_010, 4_900, burst);
-        assert_eq!(window_quantile_after(&readings), Some(5_186));
     }
 
     /// Runs one attempt through `(ms, cumulative cpu ms)` readings, asking for the in-flight
@@ -2588,88 +2430,448 @@ mod tests {
     }
 
     #[test]
-    fn inflight_cpu_waits_until_the_quantile_can_exclude_a_window() {
-        // A 15-core second at second 1 lifts only the first window, at second 10, to 3,300m.
-        // With 19 windows the 95th percentile still is that maximum; with 20 it is not.
-        let reports = inflight_cpu_reports(&readings_with_bursts(29, 2_000, [(1, 15_000)]));
-        assert_eq!(
-            reports.len(),
-            1,
-            "nothing may be reported before 20 windows, got {reports:?}"
-        );
-        let (second, cpu) = reports[0];
-        assert_eq!(second, 29, "reported on the 20th window");
-        assert!(
-            (2_000..=2_400).contains(&cpu),
-            "the baseline, not the 3,300m burst window, must be reported, got {cpu}"
-        );
-    }
-
-    #[test]
-    fn inflight_cpu_follows_the_estimate_down() {
-        // 40 s at 8 cores, then 2 cores: the quantile falls once the busy windows are under 5%.
+    fn inflight_cpu_reports_running_mean_and_follows_it_down() {
+        // 40 s at 8 cores, then 2 cores: first report waits for 5 * sample_interval (5 s), starts
+        // at 8 cores, and falls toward 2 cores as the quieter phase dilutes the burst.
         let busy = (1..=40).map(|second| (second, 8_000));
-        let reports = inflight_cpu_reports(&readings_with_bursts(1_000, 2_000, busy));
-        let highest = reports.iter().map(|&(_, cpu)| cpu).max().expect("reports");
+        let reports = inflight_cpu_reports(&readings_with_bursts(400, 2_000, busy));
+        assert_eq!(reports[0], (5, 8_000));
         let last = reports.last().expect("reports").1;
         assert!(
-            last < highest,
-            "a lower estimate must be reported after a higher one, got {reports:?}"
+            last <= 2_800,
+            "running mean must fall toward the 2-core baseline, got {reports:?}"
         );
     }
 
     #[test]
-    fn window_quantile_ignores_a_burst_at_the_start_of_the_attempt() {
-        // 15 cores in the first second, then 500m: the burst is diluted once the window fills.
-        let readings: Vec<(u64, u64)> = (0..=60_u64)
-            .map(|second| {
-                (
-                    second * 1_000,
-                    if second == 0 {
-                        0
-                    } else {
-                        14_500 + second * 500
-                    },
-                )
-            })
-            .collect();
-        let peak = window_quantile_after(&readings).expect("window quantile");
-        assert!(peak <= 2_000, "start burst must be diluted, got {peak}");
-    }
-
-    #[test]
-    fn window_quantile_stays_bounded_over_a_one_hour_attempt() {
+    fn inflight_cpu_suppresses_starved_attempt_while_reporting_memory()
+    -> Result<(), Box<dyn std::error::Error>> {
         let probe = FakeProbe::default();
-        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let config = SamplingConfig {
+            physical_cpu_millicores: 15_000,
+            ..base_config()
+        };
+        let mut sampler = WorkerSampler::new(config, probe.clone());
         let registry = sampler.registry();
+        let attempt = AttemptId::try_new("starved-inflight")?;
         let (kill, _receiver) = kill_channel();
         let _guard = registry.register(AttemptRegistration {
-            attempt: AttemptId::try_new("hour").expect("attempt id"),
-            attempt_dir: PathBuf::from("/work/hour"),
-            side_channel_dir: PathBuf::from("/side/hour"),
-            reserved_cpu_millicores: 0,
+            attempt: attempt.clone(),
+            attempt_dir: PathBuf::from("/work/starved"),
+            side_channel_dir: PathBuf::from("/side/starved"),
+            reserved_cpu_millicores: 4_000,
             guaranteed: false,
-            priority: None,
-            reserved_memory_bytes: 0,
+            priority: Some(0),
+            reserved_memory_bytes: 1_000,
             reserved_disk_bytes: 0,
             kill,
         });
-        probe.set_cgroup_path(Path::new("/side/hour"), PathBuf::from("/cg/hour"));
-        let capacity = registry.state.lock().attempts[0].cpu_window.capacity();
-        for second in 0..=3_600_u64 {
+        probe.set_cgroup_path(Path::new("/side/starved"), PathBuf::from("/cg/starved"));
+        for second in 0..=5_u64 {
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(second * 15_000_000),
+                psi_total_usec: Some(second * 500_000),
+            });
             probe.set_attempt_cgroup(
-                Path::new("/cg/hour"),
+                Path::new("/cg/starved"),
                 AttemptCgroupSample {
-                    cpu_time: Some(Duration::from_secs(second)),
+                    current_memory_bytes: Some(if second == 5 { 1_400 } else { 1_000 }),
+                    cpu_time: Some(Duration::from_millis(second * 1_500)),
+                    cpu_psi_total_usec: Some(second * 500_000),
                     ..AttemptCgroupSample::default()
                 },
             );
             sampler.sample_cpu(t(second * 1_000));
-            let state = registry.state.lock();
-            let window = &state.attempts[0].cpu_window;
-            assert!(window.len() <= capacity, "ring grew past {capacity}");
-            assert_eq!(window.capacity(), capacity, "ring reallocated");
         }
+        let updates = registry.inflight_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].observed_cpu_millicores, 0,
+            "starved attempt must not broadcast depressed CPU to queued siblings"
+        );
+        assert_eq!(
+            updates[0].working_set_memory_bytes, 1_400,
+            "memory growth is still reported while CPU is suppressed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_starved_triggers_only_when_coresidents_deny_reserved_share_under_stall() {
+        // 15-core worker. Attempt reserves 4 cores.
+        let run_case = |attempt_cpu_ms: u64, pool_cpu_ms: u64, psi_us: u64| -> bool {
+            let probe = FakeProbe::default();
+            let config = SamplingConfig {
+                physical_cpu_millicores: 15_000,
+                ..base_config()
+            };
+            let mut sampler = WorkerSampler::new(config, probe.clone());
+            let registry = sampler.registry();
+            let (kill, _receiver) = kill_channel();
+            let guard = registry.register(AttemptRegistration {
+                attempt: AttemptId::try_new("starve-check").expect("attempt id"),
+                attempt_dir: PathBuf::from("/work/starve"),
+                side_channel_dir: PathBuf::from("/side/starve"),
+                reserved_cpu_millicores: 4_000,
+                guaranteed: false,
+                priority: Some(0),
+                reserved_memory_bytes: 0,
+                reserved_disk_bytes: 0,
+                kill,
+            });
+            probe.set_cgroup_path(Path::new("/side/starve"), PathBuf::from("/cg/starve"));
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(0),
+                psi_total_usec: Some(0),
+            });
+            probe.set_attempt_cgroup(
+                Path::new("/cg/starve"),
+                AttemptCgroupSample {
+                    cpu_time: Some(Duration::ZERO),
+                    cpu_psi_total_usec: Some(0),
+                    ..AttemptCgroupSample::default()
+                },
+            );
+            sampler.sample_cpu(t(0));
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(pool_cpu_ms * 1_000),
+                psi_total_usec: Some(psi_us),
+            });
+            probe.set_attempt_cgroup(
+                Path::new("/cg/starve"),
+                AttemptCgroupSample {
+                    cpu_time: Some(Duration::from_millis(attempt_cpu_ms)),
+                    cpu_psi_total_usec: Some(psi_us),
+                    ..AttemptCgroupSample::default()
+                },
+            );
+            sampler.sample_cpu(t(1_000));
+            guard.finish().cpu_starved
+        };
+
+        // Co-residents burn 13.5 cores (> 15 - 4 = 11 cores + 10% margin), attempt gets 1.5 cores
+        // (<= 4 - 10% margin) with 50% CPU PSI stall -> starved.
+        assert!(run_case(1_500, 15_000, 500_000));
+        // Running alone with 100% self-contention PSI (other = 0) -> NOT starved.
+        assert!(!run_case(3_000, 3_000, 1_000_000));
+        // Saturated worker where attempt still gets its 4-core share -> NOT starved.
+        assert!(!run_case(4_000, 15_000, 500_000));
+        // Co-residents burn 13 cores, attempt only uses 1.5 cores with 15% wake-up PSI (step-down)
+        // -> NOT starved.
+        assert!(!run_case(1_500, 14_500, 150_000));
+    }
+
+    #[test]
+    fn cpu_starved_uses_same_span_sum_without_pool() -> Result<(), Box<dyn std::error::Error>> {
+        // Without a pool reading, two co-resident attempts sharing span (0, 1s) still detect
+        // starvation via their summed CPU.
+        let probe = FakeProbe::default();
+        let config = SamplingConfig {
+            physical_cpu_millicores: 15_000,
+            ..base_config()
+        };
+        let mut sampler = WorkerSampler::new(config, probe.clone());
+        let registry = sampler.registry();
+        let (kill_a, _) = kill_channel();
+        let (kill_b, _) = kill_channel();
+        let victim = registry.register(AttemptRegistration {
+            attempt: AttemptId::try_new("victim")?,
+            attempt_dir: PathBuf::from("/work/victim"),
+            side_channel_dir: PathBuf::from("/side/victim"),
+            reserved_cpu_millicores: 4_000,
+            guaranteed: false,
+            priority: Some(0),
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill: kill_a,
+        });
+        let _bully = registry.register(AttemptRegistration {
+            attempt: AttemptId::try_new("bully")?,
+            attempt_dir: PathBuf::from("/work/bully"),
+            side_channel_dir: PathBuf::from("/side/bully"),
+            reserved_cpu_millicores: 12_000,
+            guaranteed: true,
+            priority: Some(200),
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill: kill_b,
+        });
+        probe.set_cgroup_path(Path::new("/side/victim"), PathBuf::from("/cg/victim"));
+        probe.set_cgroup_path(Path::new("/side/bully"), PathBuf::from("/cg/bully"));
+        probe.set_cpu_pool(CpuPoolSample::default());
+        probe.set_attempt_cgroup(
+            Path::new("/cg/victim"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::ZERO),
+                cpu_psi_total_usec: Some(0),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        probe.set_attempt_cgroup(
+            Path::new("/cg/bully"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::ZERO),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        sampler.sample_cpu(t(0));
+        probe.set_attempt_cgroup(
+            Path::new("/cg/victim"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::from_millis(1_500)),
+                cpu_psi_total_usec: Some(500_000),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        probe.set_attempt_cgroup(
+            Path::new("/cg/bully"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::from_millis(13_500)),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        sampler.sample_cpu(t(1_000));
+        assert!(
+            victim.finish().cpu_starved,
+            "co-resident sum on matching span must detect starvation even when pool reading is absent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_starved_ignores_mismatched_pool_span() -> Result<(), Box<dyn std::error::Error>> {
+        // When an attempt misses a tick (span 0..2s) while the pool samples 1s..2s, the mismatched
+        // pool interval must not be subtracted from the attempt's 2s average.
+        let probe = FakeProbe::default();
+        let config = SamplingConfig {
+            physical_cpu_millicores: 15_000,
+            ..base_config()
+        };
+        let mut sampler = WorkerSampler::new(config, probe.clone());
+        let registry = sampler.registry();
+        let (kill, _) = kill_channel();
+        let missed = registry.register(AttemptRegistration {
+            attempt: AttemptId::try_new("missed-tick")?,
+            attempt_dir: PathBuf::from("/work/missed"),
+            side_channel_dir: PathBuf::from("/side/missed"),
+            reserved_cpu_millicores: 4_000,
+            guaranteed: false,
+            priority: Some(0),
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill,
+        });
+        probe.set_cgroup_path(Path::new("/side/missed"), PathBuf::from("/cg/missed"));
+        probe.set_cpu_pool(CpuPoolSample {
+            usage_usec: Some(0),
+            psi_total_usec: Some(0),
+        });
+        probe.set_attempt_cgroup(
+            Path::new("/cg/missed"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::ZERO),
+                cpu_psi_total_usec: Some(0),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        sampler.sample_cpu(t(0));
+        // Tick 1: pool advances, attempt cgroup temporarily unreadable (cpu_time = None).
+        probe.set_cpu_pool(CpuPoolSample {
+            usage_usec: Some(1_000_000),
+            psi_total_usec: Some(0),
+        });
+        probe.set_attempt_cgroup(Path::new("/cg/missed"), AttemptCgroupSample::default());
+        sampler.sample_cpu(t(1_000));
+        // Tick 2: pool bursts to 15 cores over 1..2s; attempt spans 0..2s.
+        probe.set_cpu_pool(CpuPoolSample {
+            usage_usec: Some(16_000_000),
+            psi_total_usec: Some(500_000),
+        });
+        probe.set_attempt_cgroup(
+            Path::new("/cg/missed"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::from_secs(3)),
+                cpu_psi_total_usec: Some(1_000_000),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        sampler.sample_cpu(t(2_000));
+        assert!(
+            !missed.finish().cpu_starved,
+            "mismatched pool span must not trigger false starvation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_starved_does_not_double_count_repeated_non_advancing_tick()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let probe = FakeProbe::default();
+        let config = SamplingConfig {
+            physical_cpu_millicores: 15_000,
+            ..base_config()
+        };
+        let mut sampler = WorkerSampler::new(config, probe.clone());
+        let registry = sampler.registry();
+        let (kill, _) = kill_channel();
+        let guard = registry.register(AttemptRegistration {
+            attempt: AttemptId::try_new("repeat-tick")?,
+            attempt_dir: PathBuf::from("/work/repeat"),
+            side_channel_dir: PathBuf::from("/side/repeat"),
+            reserved_cpu_millicores: 4_000,
+            guaranteed: false,
+            priority: Some(0),
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill,
+        });
+        probe.set_cgroup_path(Path::new("/side/repeat"), PathBuf::from("/cg/repeat"));
+        probe.set_cpu_pool(CpuPoolSample {
+            usage_usec: Some(0),
+            psi_total_usec: Some(0),
+        });
+        probe.set_attempt_cgroup(
+            Path::new("/cg/repeat"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::ZERO),
+                cpu_psi_total_usec: Some(0),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        sampler.sample_cpu(t(0));
+        // Tick 1 (0..1 s): genuinely starved.
+        probe.set_cpu_pool(CpuPoolSample {
+            usage_usec: Some(15_000_000),
+            psi_total_usec: Some(500_000),
+        });
+        probe.set_attempt_cgroup(
+            Path::new("/cg/repeat"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::from_millis(1_500)),
+                cpu_psi_total_usec: Some(500_000),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        sampler.sample_cpu(t(1_000));
+        // Repeated non-advancing calls at t(1_000) must not re-observe the starved interval.
+        for _ in 0..9 {
+            sampler.sample_cpu(t(1_000));
+        }
+        // 9 healthy seconds (1..10 s) dilute the single 1 s blip to 1/10 (10% < 15%).
+        for second in 2..=10_u64 {
+            let healthy_secs = second - 1;
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(15_000_000 + healthy_secs * 4_000_000),
+                psi_total_usec: Some(500_000),
+            });
+            probe.set_attempt_cgroup(
+                Path::new("/cg/repeat"),
+                AttemptCgroupSample {
+                    cpu_time: Some(Duration::from_millis(1_500 + healthy_secs * 4_000)),
+                    cpu_psi_total_usec: Some(500_000),
+                    ..AttemptCgroupSample::default()
+                },
+            );
+            sampler.sample_cpu(t(second * 1_000));
+        }
+        assert!(
+            !guard.finish().cpu_starved,
+            "repeated non-advancing ticks must not inflate starved lifetime share"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sample_attempt_cpu_survives_concurrent_attempt_removal_shifting_indices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct RemovingProbe {
+            inner: FakeProbe,
+            registry: SamplingRegistry,
+            remove_on: PathBuf,
+            to_remove: AttemptId,
+        }
+
+        impl SampleProbe for RemovingProbe {
+            fn read_attempt_cgroup_path(&self, dir: &Path) -> Option<PathBuf> {
+                self.inner.read_attempt_cgroup_path(dir)
+            }
+
+            fn read_attempt_cgroup(&self, cgroup: &Path) -> AttemptCgroupSample {
+                if cgroup == self.remove_on {
+                    let _ = self.registry.finish(&self.to_remove);
+                }
+                self.inner.read_attempt_cgroup(cgroup)
+            }
+
+            fn read_attempt_disk(&self, dir: &Path) -> Option<u64> {
+                self.inner.read_attempt_disk(dir)
+            }
+
+            fn read_memory_pool(&self, pool: &Path) -> MemoryPoolSample {
+                self.inner.read_memory_pool(pool)
+            }
+
+            fn read_cpu_pool(&self, pool: Option<&Path>) -> CpuPoolSample {
+                self.inner.read_cpu_pool(pool)
+            }
+
+            fn read_disk_space(&self, dir: &Path) -> Option<DiskSample> {
+                self.inner.read_disk_space(dir)
+            }
+        }
+
+        let config = base_config();
+        let registry = SamplingRegistry::new(config.cpu, config.memory, config.disk);
+        let first = AttemptId::try_new("first")?;
+        let second = AttemptId::try_new("second")?;
+        let inner = FakeProbe::default();
+        inner.set_cgroup_path(Path::new("/side/first"), PathBuf::from("/cg/first"));
+        inner.set_cgroup_path(Path::new("/side/second"), PathBuf::from("/cg/second"));
+        inner.set_attempt_cgroup(
+            Path::new("/cg/second"),
+            AttemptCgroupSample {
+                cpu_time: Some(Duration::from_secs(3)),
+                ..AttemptCgroupSample::default()
+            },
+        );
+        let (kill_1, _) = kill_channel();
+        let (kill_2, _) = kill_channel();
+        let _g1 = registry.register(AttemptRegistration {
+            attempt: first.clone(),
+            attempt_dir: PathBuf::from("/work/first"),
+            side_channel_dir: PathBuf::from("/side/first"),
+            reserved_cpu_millicores: 1_000,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill: kill_1,
+        });
+        let g2 = registry.register(AttemptRegistration {
+            attempt: second,
+            attempt_dir: PathBuf::from("/work/second"),
+            side_channel_dir: PathBuf::from("/side/second"),
+            reserved_cpu_millicores: 1_000,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill: kill_2,
+        });
+        let probe = RemovingProbe {
+            inner,
+            registry: registry.clone(),
+            remove_on: PathBuf::from("/cg/first"),
+            to_remove: first,
+        };
+        let mut sampler = WorkerSampler::with_registry(config, registry, probe);
+        sampler.sample_cpu(t(1_000));
+        assert_eq!(
+            g2.finish().cpu_time,
+            Some(Duration::from_secs(3)),
+            "second attempt must still be updated after first attempt is removed mid-pass"
+        );
+        Ok(())
     }
 
     #[test]

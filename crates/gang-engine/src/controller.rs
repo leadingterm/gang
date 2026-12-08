@@ -1283,8 +1283,8 @@ mod tests {
                 WorkerEvent::Executed(WorkerExecuted {
                     attempt_id: attempt_id.clone(),
                     usage: AttemptUsage {
-                        window_quantile_cpu_millicores: None,
                         cpu_pressure: None,
+                        cpu_starved: false,
                         peak_memory: Some(Bytes::mib(256)),
                         peak_disk: Some(Bytes::mib(32)),
                         cpu_time: Some(Duration::from_secs(exec_secs)),
@@ -1314,8 +1314,9 @@ mod tests {
     }
 
     /// A bursty attempt's usage as the worker measures it and sends it sizes the next attempt of
-    /// its key from the baseline it spent its time at. The 12-core burst fills 4% of its windows,
-    /// so a maximum would reserve it (14,400m, bounded by the worker's 8,000m ceiling).
+    /// its key from its lifetime average plus headroom, not its peak. A 1,010 s run at 2 cores
+    /// with 100 s at 12 cores (~10% burst) averages 2,990 m (reserving ~3,588 m), whereas v0.4.11's
+    /// p95 trailing-window quantile would land inside the burst and reserve up to 8,000 m.
     #[tokio::test(flavor = "current_thread")]
     async fn a_bursty_attempt_sizes_the_next_one_from_its_baseline() {
         capture_operation_logs();
@@ -1332,23 +1333,11 @@ mod tests {
             .await
             .expect("register");
 
-        // The worker's side: 1,010 s at 2 cores with a 12-core burst for 31 s.
-        let mut window =
-            crate::worker_sampling::CpuWindow::new(Duration::from_secs(10), Duration::from_secs(1));
-        let mut cpu = Duration::ZERO;
-        for second in 0..=1_010_u64 {
-            if second > 0 {
-                cpu += Duration::from_millis(if (101..132).contains(&second) {
-                    12_000
-                } else {
-                    2_000
-                });
-            }
-            window.record(gang_clock::Tick::ORIGIN + Duration::from_secs(second), cpu);
-        }
+        // 1,010 s at 2 cores with a 12-core burst for 100 s: 3,020 CPU-seconds over 1,010 s.
+        let cpu = Duration::from_secs(910 * 2 + 100 * 12);
         let measured = AttemptUsage {
-            window_quantile_cpu_millicores: window.quantile(gang_types::Percent::from_percent(95)),
             cpu_pressure: None,
+            cpu_starved: false,
             peak_memory: Some(Bytes::mib(256)),
             peak_disk: Some(Bytes::mib(32)),
             cpu_time: Some(cpu),
@@ -1413,11 +1402,101 @@ mod tests {
         };
         let reserved = next.reservation.expect("reservation").cpu_millicores;
         assert!(
-            (2_400..=2_900).contains(&reserved),
-            "the baseline plus headroom, not the burst, must be reserved, got {reserved}m"
+            (3_200..=3_900).contains(&reserved),
+            "the lifetime mean plus headroom, not the burst quantile, must be reserved, got {reserved}m"
         );
 
         assert_attempt_end_line(&assign);
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn starved_cpu_samples_increment_metric_only_when_below_assigned() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exports = Exports::default();
+        let provider = exports.provider();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            ControllerRuntime {
+                meter: provider.meter("gang.scheduler"),
+                ..crate::actor::test_runtime()
+            },
+        );
+        let mut worker = handle
+            .register_worker(worker_reg("i-starve", 4))
+            .await
+            .expect("register");
+
+        // Request an explicit 2-core floor so assigned CPU is 2,000 m.
+        // 5 s / 10 s = 500 m (< 2,000 m) is dropped and counted; 40 s / 10 s = 4,000 m (>= 2,000 m)
+        // learns upward and does not increment the counter.
+        for (name, seed, cpu_secs) in [
+            ("operations/starve-low", b"starve-low".as_slice(), 5_u64),
+            ("operations/starve-high", b"starve-high".as_slice(), 40_u64),
+        ] {
+            let mut req = exec_req(name, seed, 100);
+            req.platform_properties
+                .insert("cpu_count".into(), "2".into());
+            let mut watch = handle
+                .execute(ExecuteSpec::new(req))
+                .await
+                .expect("execute");
+            let assign = next_assign(&mut worker).await;
+            let aid: AttemptId = assign.attempt.parse().expect("attempt id");
+            handle
+                .worker_event(
+                    worker.key,
+                    WorkerEvent::Accept {
+                        attempt_id: aid.clone(),
+                    },
+                )
+                .await
+                .expect("accept");
+            watch.changed().await.expect("executing");
+            handle
+                .worker_event(
+                    worker.key,
+                    WorkerEvent::Executed(WorkerExecuted {
+                        attempt_id: aid.clone(),
+                        usage: AttemptUsage {
+                            cpu_time: Some(Duration::from_secs(cpu_secs)),
+                            wall_time: Duration::from_secs(10),
+                            cpu_pressure: None,
+                            cpu_starved: true,
+                            peak_memory: Some(Bytes::mib(256)),
+                            peak_disk: Some(Bytes::mib(32)),
+                            oom_kills: 0,
+                        },
+                        termination: Termination::Exited,
+                        side_channel_memory_failure: false,
+                    }),
+                )
+                .await
+                .expect("executed");
+            handle
+                .worker_event(
+                    worker.key,
+                    WorkerEvent::Completed(WorkerCompleted {
+                        attempt_id: aid,
+                        status: CompletionStatus::Ok,
+                        execution_timestamps: None,
+                    }),
+                )
+                .await
+                .expect("completed");
+        }
+
+        provider.force_flush().expect("flush");
+        let points = exports.latest("gang.scheduler.cpu.starved_samples");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].value, Reading::Count(1));
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
@@ -2191,8 +2270,8 @@ mod tests {
     }
 
     /// The line of the finished attempt of the bursty scenario puts what the worker measured next
-    /// to what it was assigned: a 256 MiB peak, 2,330 CPU-seconds over 1,010 s, and the window
-    /// quantile of 2,180 m, which stays under the 31 s burst.
+    /// to what it was assigned: a 256 MiB peak and 3,020 CPU-seconds over 1,010 s (2,990 m mean),
+    /// with no retired `cpu_window_millicores` field.
     fn assert_attempt_end_line(assign: &gang_reapi::leadingterm::gang::worker::v1::Assign) {
         let assigned_cpu = assign
             .reservation
@@ -2213,14 +2292,17 @@ mod tests {
             .unwrap_or_else(|| panic!("the attempt's end is logged: {events:?}"));
         for (field, expected) in [
             ("peak_memory_bytes", "268435456"),
-            ("cpu_mean_millicores", "2306"),
-            ("cpu_window_millicores", "2180"),
+            ("cpu_mean_millicores", "2990"),
             ("wall_ms", "1010000"),
             ("oom_kills", "0"),
             ("assigned_cpu_millicores", &assigned_cpu.to_string()),
         ] {
             assert_eq!(ended[field], expected, "{field} of {ended:?}");
         }
+        assert!(
+            !ended.contains_key("cpu_window_millicores"),
+            "retired cpu_window_millicores must not be logged: {ended:?}"
+        );
     }
 
     /// The fields of every `gang::scheduler::operation` event logged by any test in this process.
@@ -2739,8 +2821,8 @@ mod tests {
                 WorkerEvent::Executed(WorkerExecuted {
                     attempt_id: attempt.clone(),
                     usage: AttemptUsage {
-                        window_quantile_cpu_millicores: None,
                         cpu_pressure: None,
+                        cpu_starved: false,
                         peak_memory: Some(Bytes::mib(256)),
                         peak_disk: Some(Bytes::mib(32)),
                         cpu_time: Some(Duration::from_secs(40)),

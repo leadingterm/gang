@@ -80,10 +80,11 @@ pub use placement::{
     scan_queue_for_worker, select_worker_for_operation,
 };
 pub use pressure::{
-    DISK_EMERGENCY_FLOOR_PERCENT, DiskPressureMonitor, DiskSample, GRAVEYARD_CREDIT_CAP_PERCENT,
-    MemoryPressureMonitor, PressureCandidate, QuiescenceGate, SoftCeilingMonitor, SoftVerdict,
-    disk_free_percent, disk_under_pressure, effective_free_bytes, graveyard_credit,
-    parse_psi_total_us, pick_pressure_victim, reclaimable_bytes, soft_ceiling,
+    CPU_STARVATION_MIN_PSI_PERCENT, CPU_STARVATION_TIME_PERCENT, CpuStarvationMonitor,
+    CpuStarvationSample, DISK_EMERGENCY_FLOOR_PERCENT, DiskPressureMonitor, DiskSample,
+    GRAVEYARD_CREDIT_CAP_PERCENT, MemoryPressureMonitor, PressureCandidate, QuiescenceGate,
+    SoftCeilingMonitor, SoftVerdict, disk_free_percent, disk_under_pressure, effective_free_bytes,
+    graveyard_credit, parse_psi_total_us, pick_pressure_victim, reclaimable_bytes, soft_ceiling,
 };
 pub use qos::{
     GATE_PRIORITY_THRESHOLD, GateAudit, INTERACTIVE_PRIORITY_THRESHOLD, PriorityTier, classify,

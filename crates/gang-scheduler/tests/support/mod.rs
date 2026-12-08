@@ -992,8 +992,8 @@ impl Sim {
             Termination::Exited | Termination::Killed(_) => self.metrics.executed_kills += 1,
         }
         let usage = AttemptUsage {
-            window_quantile_cpu_millicores: None,
             cpu_pressure: None,
+            cpu_starved: false,
             peak_memory: Some(Bytes::gib(peak_mem_gib)),
             peak_disk: Some(Bytes::gib(peak_disk_gib)),
             cpu_time: Some(Duration::from_millis(self.rng.range_u64(500, 4_000))),
@@ -2481,8 +2481,8 @@ pub(crate) fn quiesce_event_for(
         AttemptPhase::Running => WorkerEvent::Executed(WorkerExecuted {
             attempt_id,
             usage: AttemptUsage {
-                window_quantile_cpu_millicores: None,
                 cpu_pressure: None,
+                cpu_starved: false,
                 peak_memory: Some(Bytes::gib(1)),
                 peak_disk: Some(Bytes::gib(1)),
                 cpu_time: Some(Duration::from_secs(1)),

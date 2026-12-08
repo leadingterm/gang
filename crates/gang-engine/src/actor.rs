@@ -781,6 +781,7 @@ struct ControllerActor<C> {
     metrics_interval: Duration,
     dispatch_segments: Counter<u64>,
     scan_entries: Counter<u64>,
+    cpu_starved_samples: Counter<u64>,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
     backfill_fence_refused: Counter<u64>,
@@ -839,6 +840,17 @@ fn scan_entries_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
     meter
         .u64_counter("gang.scheduler.scan.entries")
         .with_description("Queued entries the dispatch scans evaluated, by segment and outcome")
+        .build()
+}
+
+/// Naturally exited attempts whose CPU sample was skipped because co-residents starved them below
+/// their assigned CPU reservation.
+fn cpu_starved_samples_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
+    meter
+        .u64_counter("gang.scheduler.cpu.starved_samples")
+        .with_description(
+            "Naturally exited attempts whose CPU sample was skipped because co-residents starved them below their assigned reservation",
+        )
         .build()
 }
 
@@ -915,6 +927,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 .with_description("Dispatches by the part of the queue scan that found them")
                 .build(),
             scan_entries: scan_entries_counter(&meter),
+            cpu_starved_samples: cpu_starved_samples_counter(&meter),
             backfill_assignments: meter
                 .u64_counter("gang.scheduler.backfill.assignments")
                 .build(),
@@ -1904,9 +1917,6 @@ impl<C: Clock + 'static> ControllerActor<C> {
             cpu_mean_millicores = attempt
                 .measured
                 .and_then(|measured| measured.mean_cpu_millicores()),
-            cpu_window_millicores = attempt
-                .measured
-                .and_then(|measured| measured.window_quantile_cpu_millicores),
             cpu_pressure_ms = attempt
                 .measured
                 .and_then(|measured| measured.cpu_pressure)
@@ -1956,6 +1966,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
                     );
                 }
             }
+        }
+        let cpu_starved_samples = self.scheduler.take_cpu_starved_samples();
+        if cpu_starved_samples != 0 {
+            self.cpu_starved_samples.add(cpu_starved_samples, &[]);
         }
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
