@@ -571,7 +571,10 @@ pub(crate) fn map_port_error(error: &PortError) -> Status {
             ..
         } => Status::unauthenticated(error.to_string()),
         PortError::Rejected {
-            reason: Rejection::WorkerRetiring | Rejection::RetirementUnsupported,
+            reason:
+                Rejection::WorkerRetiring
+                | Rejection::RetirementUnsupported
+                | Rejection::CacheDirectoryLocked,
             ..
         } => Status::failed_precondition(error.to_string()),
         PortError::Unsupported { .. } => Status::unimplemented(error.to_string()),
@@ -608,7 +611,10 @@ pub(crate) fn port_error_to_rpc_status(error: &PortError) -> RpcStatus {
             ..
         } => RpcCode::Unauthenticated,
         PortError::Rejected {
-            reason: Rejection::WorkerRetiring | Rejection::RetirementUnsupported,
+            reason:
+                Rejection::WorkerRetiring
+                | Rejection::RetirementUnsupported
+                | Rejection::CacheDirectoryLocked,
             ..
         } => RpcCode::FailedPrecondition,
         PortError::Unsupported { .. } => RpcCode::Unimplemented,

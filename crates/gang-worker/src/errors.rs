@@ -83,6 +83,7 @@ pub enum WorkerError {
     },
     /// A provisioner, cache, sandbox, or limits port failed.
     #[error("a provisioner, cache, sandbox, or limits port failed")]
+    #[fix(source)]
     Port(#[from] PortError),
     /// Enrollment with the certificate authority failed.
     #[error("cannot enroll with the certificate authority")]
@@ -109,6 +110,7 @@ pub enum WorkerError {
     },
     /// The scheduler stopped the worker with an error.
     #[error("the worker stopped")]
+    #[fix(source)]
     Scheduler(#[source] PortError),
     /// A filesystem operation on the scratch volume failed.
     #[error(transparent)]
@@ -274,6 +276,15 @@ mod tests {
         ] {
             assert_eq!(fix_of(&error), None, "{error}");
         }
+    }
+
+    #[test]
+    fn locked_cache_directory_scheduler_error_forwards_its_fix() {
+        let error = WorkerError::Scheduler(PortError::refused(
+            gang_spi::Rejection::CacheDirectoryLocked,
+        ));
+        let fix = fix_of(&error).expect("locked cache directory carries a fix");
+        assert!(!fix.is_empty() && !fix.contains('\n'));
     }
 
     #[test]

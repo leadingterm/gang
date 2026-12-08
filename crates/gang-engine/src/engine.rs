@@ -3,7 +3,8 @@
 //! [`Engine`] wires together the single-owner [`Scheduler`] actor (`controller` + `actor`),
 //! REAPI v2 and `leadingterm.gang.worker.v1` gRPC services, the `serve` HTTP/1.1 + HTTP/2
 //! connection loop with `RequestGate` admission, `BuildObserverLayer`, `HandOff`, term-spanning
-//! [`LearnedSlot`] persistence, and the native [`run_worker`] runtime with `gang-tls` dialing.
+//! [`LearnedSlot`] persistence, and the process-lifetime [`EngineWorker`] runtime with
+//! `gang-tls` dialing.
 
 use gang_spi::UploadSessionStore;
 use std::convert::Infallible;
@@ -23,7 +24,8 @@ use gang_spi::{
     ActionStore, ActionsView, ApiRequestBody, ApiService, BoxedError, ContentStore,
     ControllerConnections, ControllerDrain, ControllerEndpoints, ControllerReady, ControllerSpec,
     ControllerStores, EngineStore, FleetSupply, LearnedHistory, ListingLimits, ObservationSink,
-    PortError, RequestGate, SchedulerPort, SchedulerSnapshot, WorkerSpec, WorkerStores, WorkerTls,
+    PortError, RequestGate, SchedulerPort, SchedulerSnapshot, SchedulerWorker, WorkerSpec,
+    WorkerStores, WorkerTls,
 };
 use gang_tls::{Alpn, ClientIdentity, ConnectorSettings, Dialer, ServerTrust, TlsConnector};
 use gang_types::{
@@ -622,65 +624,82 @@ impl Engine {
         spec.stores.content.shutdown().await;
         serve_result
     }
+}
 
-    /// Connects a native worker to [`Self::endpoints`] using `tls` and runs it until `stop`
-    /// completes, a single-use worker finishes, or a fatal revocation/auth error occurs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Config`] if `tls.scheme()` does not match the configured endpoint or
-    /// TLS files cannot be loaded, or [`PortError`] if worker setup or session fails fatally.
-    pub async fn run_worker<C: ContentStore, A: ActionStore>(
-        &self,
-        spec: &WorkerRuntimeSpec,
-        stores: WorkerStores<C, A>,
+/// Process-lifetime worker opened by [`Engine::open_worker`] (`SchedulerPort::Worker`).
+pub struct EngineWorker {
+    worker: crate::worker::Worker<SystemClock>,
+    worker_endpoint: Url,
+}
+
+impl SchedulerWorker for EngineWorker {
+    async fn run<C: ContentStore, Ac: ActionStore>(
+        self,
+        stores: WorkerStores<C, Ac>,
         tls: WorkerTls<'_>,
         stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError> {
-        raise_open_file_limit(self.config.max_open_files);
-        let connect_timeout = NonZeroDuration::from(spec.worker.connect_timeout);
-        let connector = TlsSessionConnector::from_tls(
-            &self.worker_endpoint,
+    ) -> Result<Self, PortError> {
+        let Self {
+            worker,
+            worker_endpoint,
+        } = self;
+        let connect_timeout = NonZeroDuration::from(worker.spec().worker.connect_timeout);
+        let keepalive_interval = worker.spec().worker.keepalive_interval.get();
+        let connector = match TlsSessionConnector::from_tls(
+            &worker_endpoint,
             tls,
             connect_timeout,
-            spec.worker.keepalive_interval.get(),
-        )
-        .map_err(PortError::from)?;
-        self.run_worker_with_connector(spec, stores, connector, SystemClock::new(), stop)
-            .await
-    }
-
-    /// Runs a native worker with an explicit [`SessionConnector`] and [`Clock`] (supporting
-    /// in-memory `tokio::io::duplex` channels and deterministic clocks in tests).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError`] mapped from [`WorkerError`](crate::WorkerError).
-    pub async fn run_worker_with_connector<Conn, C, A>(
-        &self,
-        spec: &WorkerRuntimeSpec,
-        stores: WorkerStores<C, A>,
-        connector: Conn,
-        clock: impl Clock + Clone + 'static,
-        stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError>
-    where
-        Conn: SessionConnector + 'static,
-        C: ContentStore,
-        A: ActionStore,
-    {
-        raise_open_file_limit(self.config.max_open_files);
+            keepalive_interval,
+        ) {
+            Ok(connector) => connector,
+            Err(error) => {
+                worker.close().await;
+                return Err(PortError::from(error));
+            }
+        };
         let direct_content = match &stores {
             WorkerStores::Direct { content, .. } => Some(Arc::clone(content)),
             WorkerStores::ViaController => None,
         };
-        let result = crate::worker::run_worker(spec, stores, connector, &clock, stop)
+        let result = worker
+            .run(stores, connector, stop)
             .await
             .map_err(PortError::from);
         if let Some(content) = direct_content {
             content.shutdown().await;
         }
-        result
+        result.map(|worker| Self {
+            worker,
+            worker_endpoint,
+        })
+    }
+
+    async fn close(self) {
+        self.worker.close().await;
+    }
+}
+
+impl Engine {
+    /// Opens one process-lifetime native worker bound to [`Self::endpoints`].
+    ///
+    /// Takes the exclusive `DiskCas` directory lock once, sweeps crash leftovers under
+    /// `spec.work_directory` once, and returns an [`EngineWorker`] whose local caches stay warm
+    /// across certificate-renewal generations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Rejected`] with [`gang_spi::Rejection::CacheDirectoryLocked`]
+    /// immediately when another live worker holds the cache directory lock, or [`PortError`] if
+    /// worker setup fails.
+    pub async fn open_worker(&self, spec: &WorkerRuntimeSpec) -> Result<EngineWorker, PortError> {
+        raise_open_file_limit(self.config.max_open_files);
+        let worker = crate::worker::Worker::open(spec.clone(), SystemClock::new())
+            .await
+            .map_err(PortError::from)?;
+        Ok(EngineWorker {
+            worker,
+            worker_endpoint: self.worker_endpoint.clone(),
+        })
     }
 
     fn live_controller(&self) -> Result<LiveController, PortError> {
@@ -692,6 +711,8 @@ impl Engine {
 }
 
 impl SchedulerPort for Engine {
+    type Worker = EngineWorker;
+
     async fn operation_attribution(
         &self,
         id: gang_types::OperationId,
@@ -826,13 +847,7 @@ impl SchedulerPort for Engine {
         Self::hand_off(self, into).await
     }
 
-    async fn run_worker<C: ContentStore, Ac: ActionStore>(
-        &self,
-        spec: &WorkerSpec,
-        stores: WorkerStores<C, Ac>,
-        tls: WorkerTls<'_>,
-        stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError> {
+    async fn open_worker(&self, spec: &WorkerSpec) -> Result<Self::Worker, PortError> {
         let runtime_spec = WorkerRuntimeSpec {
             actions: Arc::clone(&spec.actions),
             input_trees: spec.input_trees,
@@ -866,7 +881,7 @@ impl SchedulerPort for Engine {
                 .max(DEFAULT_WORKER_MAX_MESSAGE_SIZE),
             remote_compression: gang_cas::Compression::Zstd,
         };
-        Self::run_worker(self, &runtime_spec, stores, tls, stop).await
+        Self::open_worker(self, &runtime_spec).await
     }
 }
 
@@ -1804,29 +1819,35 @@ mod tests {
         // `grpc://` endpoint rejects TLS.
         let plain_engine = Engine::try_new(worker_config_with_endpoint("grpc://127.0.0.1:9100")?)?;
         let err = plain_engine
-            .run_worker(
-                &spec,
+            .open_worker(&spec)
+            .await?
+            .run(
                 stores.clone(),
                 WorkerTls::ServerOnly { server_ca: None },
                 pending(),
             )
             .await
-            .expect_err("scheme mismatch must fail");
+            .err()
+            .expect("scheme mismatch must fail");
         assert!(matches!(err, PortError::Config(_)));
 
         // `grpcs://` endpoint rejects Plain.
         let tls_engine = Engine::try_new(worker_config_with_endpoint("grpcs://127.0.0.1:9100")?)?;
         let err = tls_engine
-            .run_worker(&spec, stores.clone(), WorkerTls::Plain, pending())
+            .open_worker(&spec)
+            .await?
+            .run(stores.clone(), WorkerTls::Plain, pending())
             .await
-            .expect_err("scheme mismatch must fail");
+            .err()
+            .expect("scheme mismatch must fail");
         assert!(matches!(err, PortError::Config(_)));
 
         // Missing TLS file returns PortError::Config.
         let missing_ca = root.join("missing-ca.pem");
         let err = tls_engine
-            .run_worker(
-                &spec,
+            .open_worker(&spec)
+            .await?
+            .run(
                 stores.clone(),
                 WorkerTls::ServerOnly {
                     server_ca: Some(&missing_ca),
@@ -1834,15 +1855,17 @@ mod tests {
                 pending(),
             )
             .await
-            .expect_err("missing ca file must fail");
+            .err()
+            .expect("missing ca file must fail");
         assert!(matches!(err, PortError::Config(_)));
 
         // Malformed PEM file returns PortError::Config.
         let bad_pem = root.join("bad.pem");
         fs::write(&bad_pem, "not a pem")?;
         let err = tls_engine
-            .run_worker(
-                &spec,
+            .open_worker(&spec)
+            .await?
+            .run(
                 stores,
                 WorkerTls::Mutual(ClientTls {
                     certificate: &bad_pem,
@@ -1852,7 +1875,8 @@ mod tests {
                 pending(),
             )
             .await
-            .expect_err("malformed pem must fail");
+            .err()
+            .expect("malformed pem must fail");
         assert!(matches!(err, PortError::Config(_)));
 
         // IPv6 grpcs endpoint builds connector cleanly without error.
@@ -2488,16 +2512,18 @@ mod tests {
         let worker_spec = build_roundtrip_worker_spec(root, props)?;
         let (stop_worker_tx, stop_worker_rx) = oneshot::channel::<()>();
         let worker_task = tokio::spawn(async move {
-            worker_engine
-                .run_worker(
-                    &worker_spec,
+            let worker = worker_engine.open_worker(&worker_spec).await?;
+            let worker = worker
+                .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
                     WorkerTls::Plain,
                     async move {
                         let _ = stop_worker_rx.await;
                     },
                 )
-                .await
+                .await?;
+            worker.close().await;
+            Ok(())
         });
         Ok((stop_worker_tx, worker_task))
     }

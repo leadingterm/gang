@@ -293,7 +293,7 @@ impl QueueState {
 #[derive(Default)]
 struct PoolShared {
     pending: Arc<GraveyardPending>,
-    sampling: Option<SamplingRegistry>,
+    sampling: Mutex<Option<SamplingRegistry>>,
     failures: AtomicU64,
     cgroup_cleanup: CgroupCleanup,
     cgroup_deferred: AtomicU64,
@@ -389,7 +389,7 @@ impl Graveyard {
 
         let shared = Arc::new(PoolShared {
             pending,
-            sampling,
+            sampling: Mutex::new(sampling),
             cgroup_cleanup,
             ..PoolShared::default()
         });
@@ -529,6 +529,12 @@ impl Graveyard {
 
     pub(crate) async fn cgroup_cordon_requested(&self) {
         self.inner.shared.cgroup_cordon.notified().await;
+    }
+
+    /// Replaces the generation-scoped [`SamplingRegistry`] notified as retired attempt
+    /// directories finish unlinking.
+    pub(crate) fn set_sampling(&self, sampling: Option<SamplingRegistry>) {
+        *self.inner.shared.sampling.lock() = sampling;
     }
 
     /// Waits until every currently queued or active graveyard unlink finishes (or fails and records
@@ -737,7 +743,8 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
 
 fn attempt_processed(shared: &PoolShared, attempt: Option<&AttemptId>, removed: bool) {
     let Some(attempt) = attempt else { return };
-    if let Some(sampling) = &shared.sampling {
+    let sampling = shared.sampling.lock().clone();
+    if let Some(sampling) = sampling {
         sampling.on_graveyard_processed(attempt);
     }
     tracing::debug!(target: "gang_engine::graveyard", attempt = attempt.as_str(), removed,

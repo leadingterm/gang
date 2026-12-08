@@ -32,8 +32,8 @@ use gang_spi::{
     Accepted, ActionStore, Admitted, ApiRequestBody, ApiResponseBody, ApiService, Authenticated,
     BlobStream, ByteRange, ClientTls, ContentStore, ControllerConnections, ControllerReady,
     ControllerSpec, ControllerStores, EngineStore, GateDecision, Listening, ObservationSink, Peer,
-    PortError, Rejection, RequestGate, RequestScope, SchedulerPort, SchedulerSnapshot, StoreKind,
-    WorkerSpec, WorkerState, WorkerStores, WorkerTls, full_body,
+    PortError, Rejection, RequestGate, RequestScope, SchedulerPort, SchedulerSnapshot,
+    SchedulerWorker, StoreKind, WorkerSpec, WorkerState, WorkerStores, WorkerTls, full_body,
 };
 use gang_testkit::{
     ChildTest, ExtendedKeyUsagePurpose, MemoryActionStore, MemoryContentStore, TestAuthority,
@@ -826,16 +826,18 @@ fn spawn_worker_with_input(
             retirement_marker: None,
             evacuation: None,
         };
-        SchedulerPort::run_worker(
-            plugin.as_ref(),
-            &spec,
-            WorkerStores::<TrackedContentStore, TrackedActionStore>::ViaController,
-            WorkerTls::Plain,
-            async {
-                let _ = stop.await;
-            },
-        )
-        .await
+        let worker = SchedulerPort::open_worker(plugin.as_ref(), &spec).await?;
+        let worker = worker
+            .run(
+                WorkerStores::<TrackedContentStore, TrackedActionStore>::ViaController,
+                WorkerTls::Plain,
+                async {
+                    let _ = stop.await;
+                },
+            )
+            .await?;
+        worker.close().await;
+        Ok(())
     })
 }
 
@@ -1129,11 +1131,10 @@ async fn a_worker_whose_certificate_is_revoked_ends_instead_of_reconnecting() ->
         evacuation: None,
     };
     let stores = memory_stores();
+    let worker = SchedulerPort::open_worker(&plugin, &spec).await?;
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        SchedulerPort::run_worker(
-            &plugin,
-            &spec,
+        worker.run(
             WorkerStores::Direct {
                 content: stores.content,
                 actions: stores.actions,
@@ -1148,7 +1149,9 @@ async fn a_worker_whose_certificate_is_revoked_ends_instead_of_reconnecting() ->
     )
     .await
     .expect("a revoked worker terminates after receiving the TLS alert");
-    let error = result.expect_err("a revoked worker ends with an error instead of reconnecting");
+    let error = result
+        .err()
+        .expect("a revoked worker ends with an error instead of reconnecting");
     assert!(
         std::iter::successors(Some(&error as &(dyn Error + 'static)), |&e| e.source())
             .any(<dyn Error>::is::<CertificateRevoked>),

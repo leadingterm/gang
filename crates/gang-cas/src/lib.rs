@@ -24,7 +24,7 @@ pub use codec::{
     compress_zstd, compress_zstd_stream, decompress_zstd_bounded, decompress_zstd_stream,
     max_frame_budget, verify_identity_stream, zstd_bound,
 };
-pub use disk::{DiskCas, WriteOutcome};
+pub use disk::{CacheDirectoryLocked, DiskCas, WriteOutcome};
 pub use fastcdc::{
     AVG_CHUNK_SIZE, CHUNK_THRESHOLD, FastCdcChunker, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
 };

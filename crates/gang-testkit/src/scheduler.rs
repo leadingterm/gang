@@ -19,8 +19,8 @@ use gang_spi::{
     BoxedConnection, ContentStore, ControllerConnections, ControllerDrain, ControllerEndpoints,
     ControllerReady, ControllerSpec, ControllerStores, DrainingWorker, FleetSupply, GateDecision,
     LeaderUnavailable, LearnedHistory, Listening, ListingLimits, Peer, PortError, RecordKind,
-    Rejection, RequestGate, RequestScope, SchedulerPort, SchedulerSnapshot, StoreAccess,
-    WorkerSpec, WorkerStores, WorkerTls, full_body,
+    Rejection, RequestGate, RequestScope, SchedulerPort, SchedulerSnapshot, SchedulerWorker,
+    StoreAccess, WorkerSpec, WorkerStores, WorkerTls, full_body,
 };
 use gang_types::{Bytes, FleetName, FleetProperties, InstanceId, NonZeroDuration, WorkerLifetime};
 use parking_lot::Mutex;
@@ -320,6 +320,8 @@ struct Failing {
     controller: bool,
     /// Cancelling a drain after the worker has entered irreversible retirement.
     cancel_drain: Option<(FleetName, InstanceId)>,
+    /// `open_worker`, failing immediately with the configured rejection.
+    open_worker: Option<Rejection>,
 }
 
 type DrainRetention = (Tick, Duration, Vec<(FleetName, InstanceId)>);
@@ -351,7 +353,7 @@ struct SchedulerState {
     connections: Option<mpsc::UnboundedSender<Received>>,
     /// How the next worker behaves.
     behaviour: Behaviour,
-    /// Every spec `run_worker` has been asked to run.
+    /// Every spec `FakeWorker::run` has been asked to run.
     specs: Vec<RecordedSpec>,
     /// The `set_draining` calls that succeeded, in order, with their flags.
     draining_calls: Vec<(FleetName, InstanceId, bool)>,
@@ -494,10 +496,14 @@ pub struct FakeScheduler {
     draining: Arc<AtomicBool>,
     /// Successfully published controller terms.
     controller_runs: CallCount,
-    /// Calls to `run_worker`, counted once each call's spec is recorded.
+    /// Calls to `open_worker` that succeeded.
+    worker_opens: CallCount,
+    /// Calls to `FakeWorker::run`, counted once each generation's spec is recorded.
     worker_starts: CallCount,
-    /// Pending workers that returned after their stop signal completed.
+    /// Pending worker generations that returned after their stop signal completed.
     worker_stops: CallCount,
+    /// Calls to `FakeWorker::close`.
+    worker_closes: CallCount,
     /// Calls to `actions`, counted before each answers.
     actions_calls: CallCount,
     /// Calls to `snapshot`, counted before each answers.
@@ -614,8 +620,10 @@ impl FakeScheduler {
             published: Arc::new(watch::channel::<Option<Controller>>(None).0),
             draining: Arc::new(AtomicBool::new(false)),
             controller_runs: CallCount::new(),
+            worker_opens: CallCount::new(),
             worker_starts: CallCount::new(),
             worker_stops: CallCount::new(),
+            worker_closes: CallCount::new(),
             actions_calls: CallCount::new(),
             snapshots: CallCount::new(),
             drains: CallCount::new(),
@@ -791,27 +799,44 @@ impl FakeScheduler {
         (*ready).clone()
     }
 
-    /// Sets how the next worker behaves.
+    /// Sets how the next worker generation behaves.
     pub fn set_behaviour(&self, behaviour: Behaviour) {
         self.state.lock().behaviour = behaviour;
     }
 
-    /// The specs recorded so far, one per `run_worker` call.
+    /// Fails `open_worker` immediately with `rejection`.
+    pub fn fail_open_worker(&self, rejection: Rejection) {
+        self.state.lock().failing.open_worker = Some(rejection);
+    }
+
+    /// The specs recorded so far, one per worker generation run.
     #[must_use]
     pub fn specs(&self) -> Vec<RecordedSpec> {
         self.state.lock().specs.clone()
     }
 
-    /// The `run_worker` calls made so far, counted once each call's spec is recorded.
+    /// Successful `open_worker` calls made so far.
+    #[must_use]
+    pub fn worker_opens(&self) -> CallCount {
+        self.worker_opens.clone()
+    }
+
+    /// Worker generation `run` calls made so far, counted once each generation's spec is recorded.
     #[must_use]
     pub fn worker_starts(&self) -> CallCount {
         self.worker_starts.clone()
     }
 
-    /// Counts pending workers that stopped after their stop signal completed.
+    /// Counts pending worker generations that stopped after their stop signal completed.
     #[must_use]
     pub fn worker_stops(&self) -> CallCount {
         self.worker_stops.clone()
+    }
+
+    /// Counts opened workers that were closed via [`SchedulerWorker::close`].
+    #[must_use]
+    pub fn worker_closes(&self) -> CallCount {
+        self.worker_closes.clone()
     }
 
     /// Successful physical drain requests in call order, with their requested flags.
@@ -841,7 +866,93 @@ impl FakeScheduler {
     }
 }
 
+/// Owned spec snapshot held by a [`FakeWorker`] across generations.
+#[derive(Clone)]
+struct OpenedWorkerSpec {
+    actions: Arc<gang_config::ActionsConfig>,
+    input_trees: gang_config::InputTrees,
+    memory_pool: Option<gang_spi::ActionMemoryPool>,
+    instance: InstanceId,
+    properties: FleetProperties,
+    lifetime: WorkerLifetime,
+    work_directory: PathBuf,
+    fast_cas_directory: PathBuf,
+    fast_cas_budget: Bytes,
+    trees_directory: Option<PathBuf>,
+    entrypoint: PathBuf,
+}
+
+/// Process-lifetime worker handle returned by [`FakeScheduler::open_worker`].
+pub struct FakeWorker {
+    scheduler: FakeScheduler,
+    spec: OpenedWorkerSpec,
+}
+
+impl SchedulerWorker for FakeWorker {
+    async fn run<C: ContentStore, Ac: ActionStore>(
+        self,
+        stores: WorkerStores<C, Ac>,
+        tls: WorkerTls<'_>,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Self, PortError> {
+        let store_access = match stores {
+            WorkerStores::Direct { .. } => StoreAccess::Direct,
+            WorkerStores::ViaController => StoreAccess::ViaController,
+        };
+        let behaviour = {
+            let mut state = self.scheduler.state.lock();
+            if tls.scheme() != state.endpoint.scheme() {
+                return Err(PortError::config(io::Error::other(
+                    "worker transport scheme does not match scheduler endpoint",
+                )));
+            }
+            state.specs.push(RecordedSpec {
+                actions: Arc::clone(&self.spec.actions),
+                input_trees: self.spec.input_trees,
+                memory_pool: self.spec.memory_pool.clone(),
+                instance: self.spec.instance.clone(),
+                properties: self.spec.properties.clone(),
+                lifetime: self.spec.lifetime,
+                work_directory: self.spec.work_directory.clone(),
+                fast_cas_directory: self.spec.fast_cas_directory.clone(),
+                fast_cas_budget: self.spec.fast_cas_budget,
+                trees_directory: self.spec.trees_directory.clone(),
+                tls: match tls {
+                    WorkerTls::Plain => RecordedTls::Plain,
+                    WorkerTls::ServerOnly { server_ca } => {
+                        RecordedTls::ServerOnly(server_ca.map(Path::to_path_buf))
+                    }
+                    WorkerTls::Mutual(tls) => RecordedTls::Mutual {
+                        certificate: tls.certificate.to_path_buf(),
+                        private_key: tls.private_key.to_path_buf(),
+                        server_ca: tls.server_ca.to_path_buf(),
+                    },
+                },
+                stops_before_start: self.scheduler.worker_stops.get(),
+                store_access,
+                entrypoint: self.spec.entrypoint.clone(),
+            });
+            state.behaviour
+        };
+        self.scheduler.worker_starts.bump();
+        match behaviour {
+            Behaviour::Pending => {
+                stop.await;
+                self.scheduler.worker_stops.bump();
+                Ok(self)
+            }
+            Behaviour::Finish => Ok(self),
+            Behaviour::Fail => Err(PortError::backend(io::Error::other("scheduler broke"))),
+        }
+    }
+
+    async fn close(self) {
+        self.scheduler.worker_closes.bump();
+    }
+}
+
 impl SchedulerPort for FakeScheduler {
+    type Worker = FakeWorker;
     async fn operation_attribution(
         &self,
         id: gang_types::OperationId,
@@ -1279,25 +1390,14 @@ impl SchedulerPort for FakeScheduler {
         Ok(())
     }
 
-    async fn run_worker<C: ContentStore, Ac: ActionStore>(
-        &self,
-        spec: &WorkerSpec,
-        stores: WorkerStores<C, Ac>,
-        tls: WorkerTls<'_>,
-        stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError> {
-        let store_access = match stores {
-            WorkerStores::Direct { .. } => StoreAccess::Direct,
-            WorkerStores::ViaController => StoreAccess::ViaController,
-        };
-        let behaviour = {
-            let mut state = self.state.lock();
-            if tls.scheme() != state.endpoint.scheme() {
-                return Err(PortError::config(io::Error::other(
-                    "worker transport scheme does not match scheduler endpoint",
-                )));
-            }
-            state.specs.push(RecordedSpec {
+    async fn open_worker(&self, spec: &WorkerSpec) -> Result<Self::Worker, PortError> {
+        if let Some(rejection) = self.state.lock().failing.open_worker {
+            return Err(PortError::refused(rejection));
+        }
+        self.worker_opens.bump();
+        Ok(FakeWorker {
+            scheduler: self.clone(),
+            spec: OpenedWorkerSpec {
                 actions: Arc::clone(&spec.actions),
                 input_trees: spec.input_trees,
                 memory_pool: spec.memory_pool.clone(),
@@ -1308,33 +1408,9 @@ impl SchedulerPort for FakeScheduler {
                 fast_cas_directory: spec.fast_cas_directory.clone(),
                 fast_cas_budget: spec.fast_cas_budget,
                 trees_directory: spec.trees_directory.clone(),
-                tls: match tls {
-                    WorkerTls::Plain => RecordedTls::Plain,
-                    WorkerTls::ServerOnly { server_ca } => {
-                        RecordedTls::ServerOnly(server_ca.map(Path::to_path_buf))
-                    }
-                    WorkerTls::Mutual(tls) => RecordedTls::Mutual {
-                        certificate: tls.certificate.to_path_buf(),
-                        private_key: tls.private_key.to_path_buf(),
-                        server_ca: tls.server_ca.to_path_buf(),
-                    },
-                },
-                stops_before_start: self.worker_stops.get(),
-                store_access,
                 entrypoint: spec.entrypoint.clone(),
-            });
-            state.behaviour
-        };
-        self.worker_starts.bump();
-        match behaviour {
-            Behaviour::Pending => {
-                stop.await;
-                self.worker_stops.bump();
-                Ok(())
-            }
-            Behaviour::Finish => Ok(()),
-            Behaviour::Fail => Err(PortError::backend(io::Error::other("scheduler broke"))),
-        }
+            },
+        })
     }
 }
 
@@ -2008,17 +2084,21 @@ mod tests {
         let fixture = WorkerFixture::new()?;
         let spec = fixture.spec();
         scheduler.set_behaviour(Behaviour::Finish);
+        let worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
         assert!(matches!(
-            scheduler
-                .run_worker(
-                    &spec,
+            worker
+                .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
                     WorkerTls::Plain,
                     std::future::pending()
                 )
                 .now_or_never(),
-            Some(Ok(()))
+            Some(Ok(_))
         ));
+        assert_eq!(scheduler.worker_opens().get(), 1);
         assert_eq!(starts.get(), 1);
         assert!(starts.reached(1).now_or_never().is_some());
         Ok(())
@@ -2030,16 +2110,19 @@ mod tests {
         let spec = fixture.spec();
         let scheduler = FakeScheduler::plain()?;
         scheduler.set_behaviour(Behaviour::Finish);
+        let worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
         assert!(matches!(
-            scheduler
-                .run_worker(
-                    &spec,
+            worker
+                .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
                     WorkerTls::Plain,
                     std::future::pending()
                 )
                 .now_or_never(),
-            Some(Ok(()))
+            Some(Ok(_))
         ));
 
         let recorded = scheduler.specs();
@@ -2058,10 +2141,13 @@ mod tests {
         let spec = fixture.spec();
         let scheduler = FakeScheduler::plain()?;
         scheduler.set_behaviour(Behaviour::Fail);
+        let worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
         assert!(matches!(
-            scheduler
-                .run_worker(
-                    &spec,
+            worker
+                .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
                     WorkerTls::Plain,
                     std::future::pending()
@@ -2078,10 +2164,13 @@ mod tests {
         let spec = fixture.spec();
         let scheduler = FakeScheduler::plain()?;
         scheduler.set_behaviour(Behaviour::Pending);
+        let worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
         assert!(
-            scheduler
-                .run_worker(
-                    &spec,
+            worker
+                .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
                     WorkerTls::Plain,
                     std::future::pending()
@@ -2098,19 +2187,23 @@ mod tests {
         let fixture = WorkerFixture::new()?;
         let spec = fixture.spec();
         let scheduler = FakeScheduler::plain()?;
-        assert!(matches!(
-            scheduler
-                .run_worker(
-                    &spec,
-                    WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
-                    WorkerTls::Plain,
-                    std::future::ready(())
-                )
-                .now_or_never(),
-            Some(Ok(()))
-        ));
+        let worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
+        let worker = worker
+            .run(
+                WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
+                WorkerTls::Plain,
+                std::future::ready(()),
+            )
+            .now_or_never()
+            .ok_or("run parked")??;
+        assert!(worker.close().now_or_never().is_some());
+        assert_eq!(scheduler.worker_opens().get(), 1);
         assert_eq!(scheduler.worker_starts().get(), 1);
         assert_eq!(scheduler.worker_stops().get(), 1);
+        assert_eq!(scheduler.worker_closes().get(), 1);
         Ok(())
     }
 
@@ -2119,10 +2212,13 @@ mod tests {
         let fixture = WorkerFixture::new()?;
         let spec = fixture.spec();
         let scheduler = FakeScheduler::new()?;
+        let worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
         assert!(matches!(
-            scheduler
-                .run_worker(
-                    &spec,
+            worker
+                .run(
                     WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
                     WorkerTls::Plain,
                     std::future::ready(())
@@ -2145,6 +2241,10 @@ mod tests {
         let ca = Path::new("/ca");
         let certificate = Path::new("/cert");
         let private_key = Path::new("/key");
+        let mut worker = scheduler
+            .open_worker(&spec)
+            .now_or_never()
+            .ok_or("open_worker parked")??;
         for tls in [
             WorkerTls::ServerOnly { server_ca: None },
             WorkerTls::ServerOnly {
@@ -2156,18 +2256,17 @@ mod tests {
                 server_ca: ca,
             }),
         ] {
-            assert!(matches!(
-                scheduler
-                    .run_worker(
-                        &spec,
-                        WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
-                        tls,
-                        std::future::pending()
-                    )
-                    .now_or_never(),
-                Some(Ok(()))
-            ));
+            worker = worker
+                .run(
+                    WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
+                    tls,
+                    std::future::pending(),
+                )
+                .now_or_never()
+                .ok_or("run parked")??;
         }
+        assert!(worker.close().now_or_never().is_some());
+        assert_eq!(scheduler.worker_opens().get(), 1);
         let recorded = scheduler.specs();
         let tls: Vec<_> = recorded.into_iter().map(|spec| spec.tls).collect();
         assert_eq!(

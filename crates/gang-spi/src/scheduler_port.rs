@@ -69,6 +69,10 @@ pub struct WorkerRetirementApproval {
 /// future a method returns.
 #[port]
 pub trait SchedulerPort: Send + Sync {
+    /// A process-lifetime worker opened by [`Self::open_worker`] that holds local caches and
+    /// locks across session generations.
+    type Worker: SchedulerWorker;
+
     /// Looks up live or retained attribution by the parent operation's UUID.
     ///
     /// # Errors
@@ -244,31 +248,76 @@ pub trait SchedulerPort: Send + Sync {
     /// Returns an error if the controller cannot start or observe its drain.
     async fn hand_off(&self, into: &mut ControllerDrain) -> Result<(), PortError>;
 
-    /// Builds one worker, connects it to the controller's worker listener, and runs it until
-    /// `stop` completes, the worker fails, or a [`WorkerLifetime::SingleUse`] worker has
-    /// finished its one action and uploaded the result.
+    /// Opens one process-lifetime worker on the local scratch volume described by `spec`.
     ///
-    /// Once `stop` completes the worker takes no new action, ends every action it runs (the
-    /// action's whole process group) and removes their directories, then returns `Ok(())`, so
-    /// the next worker may use the same `work_directory` at once. Dropping the returned future
-    /// instead abandons the running actions; callers stop a worker through `stop`.
+    /// Takes the exclusive lock on `spec.fast_cas_directory` once for the lifetime of the
+    /// returned [`Self::Worker`], sweeps pre-existing crash leftovers under `spec.work_directory`
+    /// once, and initializes the process-scoped local caches, graveyard, scratch ledger, and
+    /// durable retirement state. A second live holder of `spec.fast_cas_directory` is refused at
+    /// once with [`PortError::Rejected`] ([`crate::Rejection::CacheDirectoryLocked`]).
+    ///
+    /// # Errors
+    ///
+    /// [`PortError::Config`] when `spec` cannot form a valid worker;
+    /// [`PortError::Rejected`] with [`crate::Rejection::CacheDirectoryLocked`] when another live
+    /// worker holds the cache directory lock; [`PortError`] when local storage or host limits
+    /// cannot be prepared.
+    async fn open_worker(&self, spec: &WorkerSpec) -> Result<Self::Worker, PortError>;
+}
+
+/// A process-lifetime worker opened by [`SchedulerPort::open_worker`].
+///
+/// # Generation-boundary invariant
+///
+/// - **Process-scoped state** (owned by `Self` across generations): only committed,
+///   content-addressed, or ledger-owned state — the exclusive local CAS directory lock and
+///   resident blob store, immutable input tree and directory caches, the graveyard pool, the
+///   scratch ledger, lazy-mount helper broker, and durable retirement marker. The startup work
+///   sweep runs only in [`SchedulerPort::open_worker`] for crash leftovers; it is never a
+///   per-generation reset.
+/// - **Generation-scoped state** (created in [`Self::run`] and dropped before it returns):
+///   everything tied to a controller session or execution attempt — the TLS connector and
+///   controller channel, the generation's slow-store wiring, resource sampling and telemetry,
+///   admission watch state, active kill latches, and attempt tasks.
+/// - **Boundary drainage**: before [`Self::run`] returns `Ok(self)` on a clean generation end,
+///   every running attempt is stopped and drained, in-flight slow CAS fetches are cancelled and
+///   verified transfers drained, detached tree builds for drained attempts finish or are
+///   cancelled and cleaned, and queued graveyard work finishes.
+/// - **Failure split (wrong states unrepresentable)**: [`Self::run`] consumes `self` by value.
+///   A clean generation end (`stop` completing or a [`WorkerLifetime::SingleUse`] worker
+///   finishing its action, with process-scoped state intact) hands `self` back as `Ok(self)` so
+///   the caller can run the next generation with rotated credentials or call [`Self::close`].
+///   Any fatal session failure or error indicating that process-scoped state may be corrupt
+///   (such as cgroup cleanup exhaustion, stuck VFS helpers, or durable retirement write failure)
+///   shuts down and drops `self` before returning `Err(PortError)`, making it unrepresentable at
+///   compile time for an unsafe or failed worker to reach a subsequent [`Self::run`].
+pub trait SchedulerWorker: Send + 'static {
+    /// Connects to the controller's worker listener using `tls` and runs one session generation
+    /// until `stop` completes, a [`WorkerLifetime::SingleUse`] worker finishes its action and
+    /// uploads its result, or a fatal error occurs.
     ///
     /// `tls` is how the worker secures its connection to the worker endpoint of
     /// [`SchedulerPort::endpoints`]: [`WorkerTls::scheme`] must be that endpoint's URL scheme.
     ///
     /// # Errors
     ///
-    /// [`PortError::Config`] when the inputs cannot form a valid worker, including a `tls` whose
-    /// scheme is not the endpoint's; [`PortError`] when the worker cannot be started or fails.
-    /// [`PortError::Backend`] when the controller refuses the worker's certificate as revoked;
-    /// the worker then never reconnects.
-    async fn run_worker<C: ContentStore, Ac: ActionStore>(
-        &self,
-        spec: &WorkerSpec,
+    /// [`PortError::Config`] when `tls` cannot form a valid connector (including a scheme
+    /// mismatch); [`PortError::Backend`] when the controller refuses the worker's certificate as
+    /// revoked or process-scoped cleanup/retirement fails; [`PortError::Unavailable`] when a
+    /// lazy-mount helper remains stuck past its reap deadline. On any `Err`, `self` has already
+    /// been shut down and dropped.
+    fn run<C: ContentStore, Ac: ActionStore>(
+        self,
         stores: WorkerStores<C, Ac>,
         tls: WorkerTls<'_>,
         stop: impl Future<Output = ()> + Send,
-    ) -> Result<(), PortError>;
+    ) -> impl Future<Output = Result<Self, PortError>> + Send
+    where
+        Self: Sized;
+
+    /// Shuts down process-scoped caches, drains pending graveyard work, and releases the cache
+    /// directory lock.
+    fn close(self) -> impl Future<Output = ()> + Send;
 }
 
 /// A physical worker retaining attempts dispatched by the old controller.
@@ -843,7 +892,7 @@ impl<C, A, U> Clone for ControllerStores<C, A, U> {
     }
 }
 
-/// Slow-store wiring passed to [`SchedulerPort::run_worker`].
+/// Slow-store wiring passed to [`SchedulerWorker::run`].
 #[derive(Debug)]
 pub enum WorkerStores<C, A> {
     /// Worker connects directly to shared content and action stores (for example S3).

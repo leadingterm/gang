@@ -144,6 +144,29 @@ pub enum Rejection {
         /// Total live scratch bytes required by the attempt.
         required_bytes: u64,
     },
+    /// Another live worker already holds the exclusive lock on the cache directory.
+    #[error("the cache directory is already locked by another worker")]
+    CacheDirectoryLocked,
+}
+
+impl gang_types::Fix for Rejection {
+    fn fix(&self) -> Option<std::borrow::Cow<'static, str>> {
+        match self {
+            Self::CacheDirectoryLocked => Some(std::borrow::Cow::Borrowed(
+                "stop the other worker using this cache directory, or give each worker its own scratch directory",
+            )),
+            _ => None,
+        }
+    }
+}
+
+impl gang_types::Fix for PortError {
+    fn fix(&self) -> Option<std::borrow::Cow<'static, str>> {
+        match self {
+            Self::Rejected { reason, .. } => reason.fix(),
+            _ => None,
+        }
+    }
 }
 
 /// A plugin failed to build from its configuration. The cause is the [`PortError`] the plugin
@@ -200,5 +223,15 @@ mod tests {
             error_chain(&error).to_string(),
             "cannot build the cache plugin: invalid plugin configuration: bad"
         );
+    }
+
+    #[test]
+    fn cache_directory_locked_rejection_carries_fix() {
+        use gang_types::Fix as _;
+
+        let error = PortError::refused(super::Rejection::CacheDirectoryLocked);
+        let fix = error.fix().expect("locked cache directory carries a fix");
+        assert!(!fix.is_empty() && !fix.contains('\n'));
+        assert_eq!(PortError::backend("other").fix(), None);
     }
 }

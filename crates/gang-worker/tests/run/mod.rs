@@ -699,7 +699,9 @@ async fn shutdown_stops_a_running_generation() {
     run.await
         .expect("worker task does not panic")
         .expect("shutdown succeeds");
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
     assert_eq!(harness.scheduler.worker_stops().get(), 1);
+    assert_eq!(harness.scheduler.worker_closes().get(), 1);
 }
 
 #[tokio::test]
@@ -707,6 +709,7 @@ async fn refresh_point_starts_a_new_generation_with_fresh_credentials() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     harness.scheduler.set_behaviour(Behaviour::Pending);
     let run = spawn_run(&harness, harness.settings(), true).await;
+    assert_eq!(harness.scheduler.worker_opens().get(), 1);
     assert_eq!(harness.scheduler.specs().len(), 1);
     assert_eq!(harness.enroller.calls(), 1);
 
@@ -715,6 +718,16 @@ async fn refresh_point_starts_a_new_generation_with_fresh_credentials() {
         .run_until(|| harness.scheduler.worker_starts().get() >= 2)
         .await;
     assert_eq!(at, Duration::from_secs(75));
+    assert_eq!(
+        harness.scheduler.worker_opens().get(),
+        1,
+        "certificate renewal reuses the process-lifetime worker without reopening"
+    );
+    assert_eq!(
+        harness.scheduler.worker_closes().get(),
+        0,
+        "process-lifetime worker stays open across generations"
+    );
     assert_eq!(
         harness.scheduler.worker_stops().get(),
         1,
@@ -1791,4 +1804,31 @@ async fn lifecycle_poll_interval_3s_polls_the_parked_node_every_three_seconds() 
     let at = harness.run_until(|| polls.get() >= 3).await;
     assert_eq!(at, Duration::from_secs(6));
     run.abort();
+}
+
+#[tokio::test]
+async fn locked_cache_directory_stops_the_worker_immediately_with_a_fix() {
+    let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
+    harness
+        .scheduler
+        .fail_open_worker(gang_spi::Rejection::CacheDirectoryLocked);
+    let error = gang_worker::run(
+        harness.parts(false),
+        harness.settings(),
+        harness.build_limits(),
+        harness.build_sandbox(),
+        future::pending(),
+    )
+    .await
+    .expect_err("a locked cache directory must fail immediately");
+    assert!(matches!(
+        error,
+        WorkerError::Scheduler(gang_spi::PortError::Rejected {
+            reason: gang_spi::Rejection::CacheDirectoryLocked,
+            ..
+        })
+    ));
+    let fix = gang_types::Fix::fix(&error).expect("locked cache directory carries a fix");
+    assert!(!fix.is_empty() && !fix.contains('\n'));
+    assert_eq!(harness.scheduler.worker_starts().get(), 0);
 }

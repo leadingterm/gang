@@ -771,12 +771,14 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         evacuation: None,
     };
     let worker_stores = WorkerStores::<CacheContent, CacheActions>::ViaController;
-    ready(scheduler.run_worker(
-        &worker_spec,
+    let worker = ready(scheduler.open_worker(&worker_spec))?;
+    let worker = ready(gang_spi::SchedulerWorker::run(
+        worker,
         worker_stores,
         WorkerTls::Plain,
         std::future::ready(()),
     ))?;
+    ready(gang_spi::SchedulerWorker::close(worker));
     Ok(())
 }
 

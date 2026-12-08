@@ -10,8 +10,8 @@ use gang_clock::{Clock, Timestamp};
 use gang_config::{InputTrees, PluginSet, SandboxFile, SandboxSelection, WorkerConfig};
 use gang_spi::{
     ActionLimitsPort, CacheStorePort, ClientTls, NodeLifecyclePort, PluginContext, PortError,
-    ProvisionerPort, SchedulerPort, ScratchVolumePort, StoreAccess, WorkerEvacuation, WorkerSpec,
-    WorkerStores, WorkerTls, WorkloadCredentialPort,
+    ProvisionerPort, SchedulerPort, SchedulerWorker, ScratchVolumePort, StoreAccess,
+    WorkerEvacuation, WorkerSpec, WorkerStores, WorkerTls, WorkloadCredentialPort,
 };
 use gang_types::{ActionEnvironment, EnvironmentName};
 
@@ -113,6 +113,10 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
             }
         } => generation?,
     };
+    let mut worker = scheduler
+        .open_worker(&plan.spec)
+        .await
+        .map_err(WorkerError::Scheduler)?;
     loop {
         let tls = match &generation {
             Generation::Plain => WorkerTls::Plain,
@@ -140,14 +144,20 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
                 } => End::Renewed(next),
             });
         };
-        scheduler
-            .run_worker(&plan.spec, plan.stores.clone(), tls, stop)
+        worker = worker
+            .run(plan.stores.clone(), tls, stop)
             .await
             .map_err(WorkerError::Scheduler)?;
         match end {
-            None | Some(End::Shutdown | End::Preempted) => return Ok(()),
-            Some(End::Renewed(next)) => {
-                let next = next?;
+            None | Some(End::Shutdown | End::Preempted) => {
+                worker.close().await;
+                return Ok(());
+            }
+            Some(End::Renewed(Err(error))) => {
+                worker.close().await;
+                return Err(error);
+            }
+            Some(End::Renewed(Ok(next))) => {
                 tracing::info!("worker certificate renewed; starting a new generation");
                 if let Generation::Mutual { current, .. } = &mut generation {
                     let previous = std::mem::replace(current, next);
