@@ -89,7 +89,7 @@ pub use qos::{
     GATE_PRIORITY_THRESHOLD, GateAudit, INTERACTIVE_PRIORITY_THRESHOLD, PriorityTier, classify,
     gate_audit, is_gate, weight, weight_for_reservation,
 };
-pub use queue::{HeadroomEvents, OperationQueue, QueueKey};
+pub use queue::{HeadroomEvents, OperationQueue, QueueKey, ScanCounts};
 pub use rates::{RatesError, SourceRates, execution_timing};
 pub use scheduler::{
     Admission, ExecuteError, PolicyError, RegisterError, Scheduler, SchedulerPolicy,

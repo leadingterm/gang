@@ -2345,6 +2345,14 @@ mod tests {
             .find(|point| point.attributes["segment"] == "resume")
             .expect("a resume dispatch is counted");
         assert_eq!(resumed.value, Reading::Count(1));
+        let resume_placed = exports
+            .latest("gang.scheduler.scan.entries")
+            .into_iter()
+            .find(|point| {
+                point.attributes["segment"] == "resume" && point.attributes["outcome"] == "placed"
+            })
+            .expect("the resume segment's placement is counted as an evaluated entry");
+        assert_eq!(resume_placed.value, Reading::Count(1));
         let events = LOGGED.lock().clone();
         let dispatch = events
             .iter()
