@@ -505,3 +505,119 @@ fn adversarial_escalation_kill_sample_and_disk_shortage_cycles() {
     );
     sim.run_to_quiescence();
 }
+
+/// Runs a 160 -> 600 MiB memory step through the full scheduler under `half_life_hours`,
+/// returning the fitted memory reservation for the key 24 hours after the step begins.
+fn run_memory_step_simulation(half_life_hours: u64) -> Bytes {
+    let mut policy = sim_policy(229);
+    policy.worker_timeout = Duration::from_hours(120);
+    policy.attempt_budget = Duration::from_hours(1);
+    policy.client_action_timeout = Duration::from_hours(1);
+    policy.completion_timeout = Duration::from_hours(1);
+    policy.actions.history_window = gang_config::HistoryWindow::from_units(7);
+    policy.actions.history_half_life = gang_config::HistoryHalfLife::from_units(half_life_hours);
+
+    let mut sim = Sim::new(229, multi_fleet_catalog(), policy);
+    let worker = sim
+        .register_new_worker(
+            0,
+            Arc::new(InstanceId::try_new("i-step-worker").expect("id")),
+            false,
+            false,
+            None,
+        )
+        .expect("worker");
+    let target = Some(TargetLabel::try_new("//app:step_mem").expect("target"));
+    let mnemonic = Some(Mnemonic::try_new("Rustc").expect("mnemonic"));
+
+    let mut seq = 0_u64;
+    let mut run_one = |sim: &mut Sim, peak_mib: u64| -> Bytes {
+        seq += 1;
+        let name = format!("operations/step-{seq}");
+        let digest = format!("step-action-{seq}");
+        let op = sim
+            .execute_request(simple_request(
+                &name,
+                digest.as_bytes(),
+                100,
+                false,
+                target.clone(),
+                mnemonic.clone(),
+            ))
+            .expect("execute");
+        let reserved = sim
+            .scheduler
+            .operations()
+            .get(op)
+            .expect("op")
+            .reservation
+            .memory;
+        let (assigned_worker, attempt_id) = running_attempt(sim, op);
+        assert_eq!(assigned_worker, worker);
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: attempt_id.clone(),
+                usage: AttemptUsage {
+                    window_quantile_cpu_millicores: Some(1_000),
+                    peak_memory: Some(Bytes::mib(peak_mib)),
+                    peak_disk: Some(Bytes::mib(32)),
+                    cpu_time: Some(Duration::from_secs(1)),
+                    wall_time: Duration::from_secs(1),
+                    oom_kills: 0,
+                },
+                termination: Termination::Exited,
+                side_channel_memory_failure: false,
+            }),
+            "step_executed",
+            false,
+        );
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Ok,
+                execution_timestamps: None,
+            }),
+            "step_completed",
+            false,
+        );
+        reserved
+    };
+
+    // Phase 1: 200 operations at 160 MiB spread over 48 hours (all inside the first 84 h half).
+    for _ in 0..200 {
+        run_one(&mut sim, 160);
+        sim.advance_clock(864_000, false);
+    }
+    let baseline = run_one(&mut sim, 160);
+    assert!(
+        baseline <= Bytes::mib(256),
+        "baseline reservation after 160 MiB phase: {baseline:?}"
+    );
+
+    // Phase 2: 6 operations at 600 MiB (~2.9% of total count) spread over the next 24 hours.
+    // At 24 h half-life they carry ~7.4% of total weight (p95 converges to 600 MiB); at 168 h
+    // half-life they carry ~3.4% of total weight (p95 stays at 160 MiB).
+    for _ in 0..6 {
+        sim.advance_clock(14_400_000, false);
+        run_one(&mut sim, 600);
+    }
+
+    // Observe the reservation fitted for the next operation at +24 h after the step.
+    run_one(&mut sim, 600)
+}
+
+#[test]
+fn memory_step_160_to_600_mib_converges_at_24h_with_configured_half_life() {
+    let at_24h = run_memory_step_simulation(24);
+    assert!(
+        at_24h >= Bytes::mib(600),
+        "24 h half-life must converge a 160 -> 600 MiB step within 24 h; got {at_24h:?}"
+    );
+    let at_168h = run_memory_step_simulation(168);
+    assert!(
+        at_168h < Bytes::mib(600),
+        "168 h half-life keeps old samples dominant at < 5% new count; got {at_168h:?}"
+    );
+}

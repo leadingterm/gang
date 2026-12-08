@@ -11,7 +11,7 @@ use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Digest;
 
 use crate::durations::ActionDurations;
-use crate::sketch::{RESOURCE_GENERATION, ResourceSketch, SketchError, SketchKey, Snapshot};
+use crate::sketch::{ResourceGenerations, ResourceSketch, SketchError, SketchKey, Snapshot};
 
 const VERSION: u8 = 1;
 const HISTORY_KEY_DOMAIN: &[u8] = b"gang-learned-history-key-v1\0";
@@ -125,7 +125,7 @@ impl Histories {
                 body.extend_from_slice(&window.to_be_bytes());
                 Snapshot::encode_single_into(
                     &mut body,
-                    RESOURCE_GENERATION,
+                    ResourceGenerations::CURRENT,
                     entry.last_seen_s,
                     key,
                     entry,
@@ -151,7 +151,17 @@ impl Histories {
         now: Timestamp,
         records: &[LearnedHistory],
     ) -> Result<(), SketchError> {
+        self.restore_for_generations(now, records, ResourceGenerations::CURRENT)
+    }
+
+    pub(crate) fn restore_for_generations(
+        &mut self,
+        now: Timestamp,
+        records: &[LearnedHistory],
+        expected: ResourceGenerations,
+    ) -> Result<(), SketchError> {
         let window = self.resource.window().as_secs();
+        let half_life = self.resource.half_life();
         let mut entries = Vec::new();
         for record in records {
             if record.key.kind != RecordKind::ResourceHistory
@@ -162,13 +172,13 @@ impl Histories {
             {
                 continue;
             }
-            let Ok(mut snapshot) = Snapshot::decode(&record.body[9..], 1) else {
+            let Ok(mut snapshot) = Snapshot::decode(&record.body[9..], 1, half_life) else {
                 continue;
             };
-            if snapshot.sampler_generation != RESOURCE_GENERATION || snapshot.entries.len() != 1 {
+            if !snapshot.generations.any_matches(expected) || snapshot.entries.len() != 1 {
                 continue;
             }
-            let (key, entry) = snapshot.entries.remove(0);
+            let (key, mut entry) = snapshot.entries.remove(0);
             if entry.seeded
                 || resource_key(&key) != record.key
                 || snapshot.written_at_s != entry.last_seen_s
@@ -180,16 +190,21 @@ impl Histories {
             {
                 continue;
             }
+            entry.retain_matching_generations(snapshot.generations, expected);
+            if entry.is_empty() {
+                continue;
+            }
             entries.push((key, entry));
         }
         self.resource.clear();
         entries.sort_by_key(|(_, entry)| entry.last_seen_s);
         let snapshot = Snapshot {
-            sampler_generation: RESOURCE_GENERATION,
+            generations: expected,
             written_at_s: 0,
             entries,
         };
-        self.resource.load(snapshot, now.as_unix_millis() / 1000)?;
+        self.resource
+            .load_for_generations(snapshot, now.as_unix_millis() / 1000, expected)?;
         self.resource.age_out(now.as_unix_millis() / 1000);
         self.durations.restore(now, records);
         Ok(())
@@ -226,6 +241,7 @@ mod tests {
                 probation: capacity,
             },
             Duration::from_secs(window_s),
+            Duration::from_hours(24),
             1,
         );
         Histories::new(
@@ -351,7 +367,7 @@ mod tests {
             .expect("restore ignores mismatched window");
         assert!(different_window.resource_mut().lookup(&key, 11).is_none());
 
-        for offset in [0, 9, 14] {
+        for offset in [0, 9, 13] {
             let mut broken = records.clone();
             broken[0].body[offset] ^= 0xff;
             let mut restored = histories(86_400, 4);
@@ -360,6 +376,17 @@ mod tests {
                 .expect("corrupt record ignored");
             assert!(restored.resource_mut().lookup(&key, 11).is_none());
         }
+        // Corrupting all three generation words (bytes 14..26) discards the record; corrupting
+        // only CPU generation (byte 14) clears CPU while preserving memory.
+        let mut all_bad = records.clone();
+        for byte in &mut all_bad[0].body[14..26] {
+            *byte ^= 0xff;
+        }
+        let mut restored = histories(86_400, 4);
+        restored
+            .restore(time(11), &all_bad)
+            .expect("all-generation mismatch ignored");
+        assert!(restored.resource_mut().lookup(&key, 11).is_none());
     }
 
     #[test]

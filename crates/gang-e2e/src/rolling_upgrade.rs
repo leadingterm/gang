@@ -1492,7 +1492,7 @@ impl Upgrade<'_> {
             self.client.remote.clone(),
         )?;
         let candidate_remote = self.candidate_remote()?;
-        let post = self.post_build(scope, hold, &self.builds.post, candidate_remote)?;
+        let post = self.post_build(scope, hold, &self.builds.post, candidate_remote.clone())?;
         let old_workers_remaining = self.old_workers_remaining(&old_binary)?;
         let rollout = RolloutWitness {
             workers: WorkerRollout {
@@ -1537,9 +1537,143 @@ impl Upgrade<'_> {
         checks.push(Check::passed(
             "original warm session and bound proof accepted by the successor while held and after old exit; original rc unchanged",
         ));
+        if self.releases.mode == Refresh::ReleaseUpgrade {
+            checks.push(self.verify_history_upgrade(promotion.index, &candidate_remote)?);
+        }
         Ok(checks)
     }
 
+    fn retire_cleanly(&self, index: usize, stop_timeout: Duration) -> Result<()> {
+        let retiring = self.cluster.begin_retire(index)?;
+        let _ = self.cluster.finish_retire_within(&retiring, stop_timeout)?;
+        Ok(())
+    }
+
+    fn verify_history_upgrade(
+        &self,
+        promoted_index: usize,
+        candidate_remote: &Remote,
+    ) -> Result<Check> {
+        let timeout = self.cluster.stack().settings().startup_timeout;
+        let stop_timeout = self.releases.candidate.controller.ecs_stop_timeout()?;
+        let before = self.cluster.observe_resource_history()?;
+        let v5_ids: BTreeSet<String> = before
+            .iter()
+            .filter(|(_, raw)| is_v5_resource_record(raw))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if v5_ids.is_empty() {
+            return Err(E2eError::system(format!(
+                "published N-1 controller persisted no NLHS v5 resource history records (found {})",
+                before.len()
+            )));
+        }
+
+        // Retire the promoted candidate so it flushes, then launch a fresh candidate that prepares
+        // after N-1 flushed and runs Probe::ControllerLoss1 (previously only seen by N-1).
+        self.retire_cleanly(promoted_index, stop_timeout)?;
+        let migrated = self
+            .cluster
+            .start_controller_release(self.releases.candidate_binary, &self.releases.candidate)?;
+        self.cluster
+            .wait_for_controller_leader_within(migrated, timeout)?;
+        self.cluster
+            .wait_for_controller_serve_within(migrated, timeout)?;
+        let migrate_run = Run::fresh()?;
+        self.builds
+            .journal
+            .prepare_attempts(migrate_run.as_ref(), [Probe::ControllerLoss1.as_str()])?;
+        let (_abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+        let outcome = self.cluster.stack().bazel().build_until(
+            candidate_remote,
+            &[Probe::ControllerLoss1],
+            Some(&migrate_run),
+            abort_rx,
+        )?;
+        if !outcome.succeeded() {
+            return Err(E2eError::system(format!(
+                "candidate history migration build failed: {}",
+                outcome.exit_summary()
+            )));
+        }
+        self.retire_cleanly(migrated, stop_timeout)?;
+
+        let after_upgrade: BTreeMap<String, Vec<u8>> = self
+            .cluster
+            .observe_resource_history()?
+            .into_iter()
+            .collect();
+        let migrated_v6: BTreeMap<String, Vec<u8>> = after_upgrade
+            .iter()
+            .filter(|(id, raw)| v5_ids.contains(*id) && is_v6_resource_record(raw))
+            .map(|(id, raw)| (id.clone(), raw.clone()))
+            .collect();
+        if migrated_v6.is_empty() {
+            return Err(E2eError::system(format!(
+                "no published N-1 v5 resource history key migrated in place to v6 (v5_ids={}, total={})",
+                v5_ids.len(),
+                after_upgrade.len()
+            )));
+        }
+
+        self.verify_rollback_preserves_v6(&migrated_v6, timeout, stop_timeout)?;
+        Ok(Check::passed(
+            "published N-1 resource history migrates v5 -> v6 under the same key and rollback preserves v6",
+        ))
+    }
+
+    fn verify_rollback_preserves_v6(
+        &self,
+        migrated_v6: &BTreeMap<String, Vec<u8>>,
+        timeout: Duration,
+        stop_timeout: Duration,
+    ) -> Result<()> {
+        let rollback = self
+            .cluster
+            .start_controller_release(&self.releases.old.binary, &self.releases.old_fixture)?;
+        self.cluster
+            .wait_for_controller_leader_within(rollback, timeout)?;
+        self.cluster
+            .wait_for_controller_serve_within(rollback, timeout)?;
+        self.retire_cleanly(rollback, stop_timeout)?;
+
+        let after_rollback: BTreeMap<String, Vec<u8>> = self
+            .cluster
+            .observe_resource_history()?
+            .into_iter()
+            .collect();
+        for (id, expected_body) in migrated_v6 {
+            if after_rollback.get(id) != Some(expected_body) {
+                return Err(E2eError::system(format!(
+                    "rollback to published N-1 altered or deleted v6 resource history key {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Strips the 56-byte `GH01` inline `LearnedHistoryStore` head envelope.
+fn inline_history_payload(raw: &[u8]) -> Option<&[u8]> {
+    const HEAD_HEADER_BYTES: usize = 56;
+    if raw.len() < HEAD_HEADER_BYTES || &raw[..4] != b"GH01" || raw[52..56] != [0, 0, 0, 0] {
+        return None;
+    }
+    Some(&raw[HEAD_HEADER_BYTES..])
+}
+
+fn is_v5_resource_record(raw: &[u8]) -> bool {
+    inline_history_payload(raw).is_some_and(|body| body.len() >= 14 && &body[9..14] == b"NLHS\x05")
+}
+
+fn is_v6_resource_record(raw: &[u8]) -> bool {
+    const CURRENT_GENS: [u8; 12] = [4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0];
+    inline_history_payload(raw).is_some_and(|body| {
+        body.len() >= 26 && &body[9..14] == b"NLHS\x06" && body[14..26] == CURRENT_GENS
+    })
+}
+
+impl Upgrade<'_> {
     fn old_workers_remaining(&self, old_binary: &Path) -> Result<usize> {
         let entries = process::snapshot();
         let workers =
@@ -2260,5 +2394,23 @@ mod tests {
         drain.release_started = Some(Duration::from_millis(111));
         assert!(!drain_credentials_ok(&drain, gap));
         assert!(remaining_budget(Instant::now(), Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn inline_history_envelope_distinguishes_v5_and_v6_records() {
+        let mut head = vec![0_u8; 56];
+        head[..4].copy_from_slice(b"GH01");
+        let mut v5 = head.clone();
+        v5.extend_from_slice(&[1, 0, 0, 0, 0, 0, 2, 163, 0]);
+        v5.extend_from_slice(b"NLHS\x05");
+        assert!(is_v5_resource_record(&v5));
+        assert!(!is_v6_resource_record(&v5));
+
+        let mut v6 = head;
+        v6.extend_from_slice(&[1, 0, 0, 0, 0, 0, 2, 163, 0]);
+        v6.extend_from_slice(b"NLHS\x06");
+        v6.extend_from_slice(&[4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0]);
+        assert!(is_v6_resource_record(&v6));
+        assert!(!is_v5_resource_record(&v6));
     }
 }

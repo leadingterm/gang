@@ -850,7 +850,7 @@ impl CpuWindow {
         };
         let mean =
             u64::try_from(consumed.as_micros().saturating_mul(1_000) / elapsed).unwrap_or(u64::MAX);
-        self.means.add(mean);
+        self.means.add(mean, 1);
         self.peak_mean = self.peak_mean.max(mean);
     }
 

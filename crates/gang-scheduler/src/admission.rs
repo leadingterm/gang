@@ -452,6 +452,7 @@ mod tests {
                 probation: 8,
             },
             Duration::from_hours(24),
+            Duration::from_hours(24),
             1,
         )
     }

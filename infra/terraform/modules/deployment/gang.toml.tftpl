@@ -66,6 +66,9 @@ time_zone = ${jsonencode(w.time_zone)}
 %{ endfor }
 
 [actions]
+%{ if gang_settings.history_half_life != null ~}
+history_half_life = ${jsonencode(gang_settings.history_half_life)}
+%{ endif ~}
 
 %{ if gang_settings.cpu == null ? false : length([for value in values(gang_settings.cpu) : value if value != null]) > 0 ~}
 [actions.cpu]

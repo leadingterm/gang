@@ -1054,6 +1054,39 @@ run "rejects_zero_cpu_min_reservation" {
   expect_failures = [var.gang_settings]
 }
 
+run "history_half_life_renders_verbatim" {
+  command = plan
+
+  variables {
+    gang_settings = { history_half_life = "12h" }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[actions]\nhistory_half_life = \"12h\"")
+    error_message = "A configured history half-life must render in [actions]."
+  }
+}
+
+run "rejects_zero_history_half_life" {
+  command = plan
+
+  variables {
+    gang_settings = { history_half_life = "0h" }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
+run "rejects_subhour_history_half_life" {
+  command = plan
+
+  variables {
+    gang_settings = { history_half_life = "30m" }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "rejects_cpu_window_quantile_zero" {
   command = plan
 

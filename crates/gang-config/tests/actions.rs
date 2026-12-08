@@ -113,6 +113,7 @@ const CUSTOM: &str = r#"
 reservation_headroom_percent = 25
 cpu_reservation_percentile = 75
 history_window = "9d"
+history_half_life = "12h"
 history_keys = 321
 history_memory_budget = "123MiB"
 history_flush_interval = "17s"
@@ -157,6 +158,7 @@ disk = "52MiB"
 #[test]
 fn memory_pressure_defaults_parse() {
     let config: ActionsConfig = toml::from_str("").expect("default action policy");
+    assert_eq!(config.history_half_life.as_units(), 24);
     assert_eq!(config.cpu_reservation_percentile.get(), 50);
     assert_eq!(config.cpu.headroom_percent, 15);
     assert_eq!(config.cpu.saturate_utilization_percent.get(), 85);
@@ -182,6 +184,7 @@ fn all_action_fields_parse_with_nondefault_values() {
     assert_eq!(config.reservation_headroom_percent.get(), 25);
     assert_eq!(config.cpu_reservation_percentile.get(), 75);
     assert_eq!(config.history_window.as_units(), 9);
+    assert_eq!(config.history_half_life.as_units(), 12);
     assert_eq!(config.history_keys.get(), 321);
     assert_eq!(config.history_memory_budget.as_units(), 123 * 1024 * 1024);
     assert_eq!(config.history_flush_interval.as_millis(), 17_000);
@@ -257,6 +260,10 @@ fn invalid_values_and_removed_fields_are_rejected() {
         "[cpu]\nunknown = 1",
         "history_window = \"0d\"",
         "history_window = \"25h\"",
+        "history_half_life = \"0h\"",
+        "history_half_life = \"30m\"",
+        "history_half_life = \"90m\"",
+        "history_half_life = \"1500ms\"",
         "history_keys = 0",
         "history_memory_budget = \"0B\"",
         "history_flush_interval = \"0ms\"",
@@ -472,6 +479,36 @@ fn sustained_window_must_span_two_to_six_hundred_sample_intervals() {
         "sample_interval = \"250ms\"\nsustained_window = \"500ms\"",
     ] {
         assert!(parse(fields).is_ok(), "rejected {fields}");
+    }
+}
+
+#[test]
+fn history_window_must_not_exceed_thirty_one_half_lives() {
+    let parse = |fields: &str| {
+        let text = format!("{CONFIG}\n[actions]\n{fields}\n");
+        text.parse::<gang_config::GangConfig<Plugins>>()
+    };
+    for fields in [
+        "",
+        "history_window = \"31d\"\nhistory_half_life = \"24h\"",
+        "history_window = \"7d\"\nhistory_half_life = \"6h\"",
+        "history_window = \"1d\"\nhistory_half_life = \"1h\"",
+        "history_window = \"7d\"\nhistory_half_life = \"7d\"",
+    ] {
+        assert!(parse(fields).is_ok(), "rejected {fields}");
+    }
+    for fields in [
+        "history_window = \"32d\"\nhistory_half_life = \"24h\"",
+        "history_window = \"7d\"\nhistory_half_life = \"5h\"",
+        "history_window = \"2d\"\nhistory_half_life = \"1h\"",
+    ] {
+        assert!(
+            matches!(
+                parse(fields),
+                Err(gang_config::ConfigError::HistoryHalfLifeTooShort { .. })
+            ),
+            "accepted {fields}"
+        );
     }
 }
 

@@ -11,9 +11,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{ColdStartTuning, CpuTuning, DiskTuning, MemoryTuning};
 
+const NANOS_PER_HOUR: u64 = 3_600 * NANOS_PER_SECOND;
 const NANOS_PER_DAY: u64 = 86_400 * NANOS_PER_SECOND;
 /// A positive whole number of days.
 pub type HistoryWindow = BoundedDuration<NANOS_PER_DAY, 1, { u64::MAX / NANOS_PER_DAY }>;
+/// A positive whole number of hours.
+pub type HistoryHalfLife = BoundedDuration<NANOS_PER_HOUR, 1, { u64::MAX / NANOS_PER_HOUR }>;
 /// Resource history budget in bytes, at least 1 MiB to cover fixed sketch storage.
 pub type HistoryMemoryBudget = BoundedBytes<1, { 1 << 20 }, { u64::MAX }>;
 /// A positive whole number of seconds.
@@ -156,6 +159,12 @@ pub struct ActionsConfig {
         controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)"
     )]
     pub history_window: HistoryWindow,
+    /// Age at which a retained resource sample counts half as much as a fresh one, in positive
+    /// whole hours. Default: `24h`.
+    #[worker_reads(
+        controller = "read only by the scheduler's resource sketches (gang-scheduler/src/sketch.rs:1126)"
+    )]
+    pub history_half_life: HistoryHalfLife,
     /// Maximum target/mnemonic duration-cache keys, at least one. Default: 65536.
     #[worker_reads(
         controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)"
@@ -227,6 +236,20 @@ pub struct ActionsConfig {
     pub headroom: HeadroomTuning,
 }
 impl ActionsConfig {
+    /// Maximum ratio of `history_window` to `history_half_life`.
+    ///
+    /// At `31` half-lives, a sample at the edge of the retention window still weighs at least
+    /// `2^32 >> 31 = 2` in fixed-point units, so no retained sample vanishes to zero before
+    /// expiring from its half-window.
+    pub const MAX_HISTORY_HALF_LIVES: u64 = 31;
+
+    /// Whether `history_window` spans at most [`Self::MAX_HISTORY_HALF_LIVES`] half-lives.
+    #[must_use]
+    pub const fn history_window_in_range(&self) -> bool {
+        (self.history_window.as_units() as u128) * 24
+            <= (self.history_half_life.as_units() as u128) * (Self::MAX_HISTORY_HALF_LIVES as u128)
+    }
+
     /// Total time from speculative preemption to fencing an unresponsive worker.
     #[must_use]
     pub fn backfill_cleanup_grace(&self) -> Duration {
@@ -243,6 +266,7 @@ impl Default for ActionsConfig {
             reservation_headroom_percent: HeadroomPercent::from_percent(20),
             cpu_reservation_percentile: Percent::from_percent(50),
             history_window: HistoryWindow::from_units(7),
+            history_half_life: HistoryHalfLife::from_units(24),
             history_keys: NonZeroUsize::MIN.saturating_add(65_535),
             history_memory_budget: HistoryMemoryBudget::from_units(512 << 20),
             history_siblings: SiblingHistoryTuning::default(),

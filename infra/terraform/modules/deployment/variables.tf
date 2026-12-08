@@ -531,6 +531,7 @@ variable "gang_settings" {
     poll_interval         = optional(string, "2s")
     client_action_timeout = optional(string, "2m")
     metrics_interval      = optional(string, "10s")
+    history_half_life     = optional(string)
     cpu = optional(object({
       headroom_percent              = optional(number)
       saturate_utilization_percent  = optional(number)
@@ -562,6 +563,7 @@ variable "gang_settings" {
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
     2s and 2m. metrics_interval controls EMF collection (10s by default).
+    history_half_life renders [actions] history_half_life (positive whole hours; gang's default is 24h).
     cpu and headroom render only the keys set, as [actions.cpu] and [actions.headroom]; once either
     renders, extra_config_toml cannot reopen that table.
     scaling.capacity_mismatch_percent renders [scaling] capacity_mismatch_percent: within one fleet, the
@@ -639,6 +641,17 @@ variable "gang_settings" {
       false
     )
     error_message = "gang_settings.poll_interval must be a non-zero duration in ms, s, m, h or d, such as 1s, of at most 18446744073709551615ms."
+  }
+
+  validation {
+    condition = var.gang_settings.history_half_life == null ? true : try(
+      (tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[0]) *
+      { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[1]]) % 3600000 == 0 &&
+      tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[0]) *
+      { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[1]] <= 18446742000000,
+      false
+    )
+    error_message = "gang_settings.history_half_life must be a positive whole number of hours in ms, s, m, h or d, such as 24h."
   }
 
   validation {
