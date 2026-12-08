@@ -88,6 +88,8 @@ jobs:
       - uses: ./.github/actions/setup-bazel
       - name: Build the release binary
         timeout-minutes: 55
+        # The devShell supplies Bazel and the `local` config that setup-bazel's rc names; this file's default shell is bash.
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
         run: bazel build --config=release --build_event_json_file="$RUNNER_TEMP/bazel-darwin-release.bep.json" --profile="$RUNNER_TEMP/bazel-darwin-release.profile.gz" //:gang
       - uses: ./.github/actions/upload-gang
         with:
