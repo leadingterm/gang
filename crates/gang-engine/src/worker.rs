@@ -514,9 +514,9 @@ where
 {
     /// Opens a process-lifetime native worker on the local scratch volume described by `spec`.
     ///
-    /// Validates `spec` and acquires (or adopts `fast_cas_lock`, verifying its path matches
-    /// `spec.fast_cas_directory`) the exclusive [`DiskCas`] directory lock **first**, refusing a
-    /// second live holder immediately with [`WorkerError::Cache`] carrying
+    /// Validates `spec` and acquires (or adopts `fast_cas_lock`, verifying its directory inode
+    /// matches `spec.fast_cas_directory`) the exclusive [`DiskCas`] directory lock **first**,
+    /// refusing a second live holder immediately with [`WorkerError::Cache`] carrying
     /// [`Rejection::CacheDirectoryLocked`] before touching `<work>`, `.graveyard`, or `<trees>`.
     /// Only after holding the exclusive lock does it start the orphan reaper, load the durable
     /// retirement marker, sweep pre-existing crash leftovers under `spec.work_directory` once,
@@ -524,24 +524,27 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`WorkerError`] if configuration, `fast_cas_lock` path, or host task/descriptor
-    /// limits are invalid, [`DiskCas`] opening fails (including immediate refusal on a locked
-    /// cache directory), loading the durable retirement marker fails, `<work>` / `.graveyard`
-    /// startup preparation fails, or [`TreeCache`] opening fails.
+    /// Returns [`WorkerError`] if configuration, `fast_cas_lock` directory identity, or host
+    /// task/descriptor limits are invalid, [`DiskCas`] opening fails (including immediate refusal
+    /// on a locked cache directory), loading the durable retirement marker fails, `<work>` /
+    /// `.graveyard` startup preparation fails, or [`TreeCache`] opening fails.
     pub async fn open(
         spec: WorkerRuntimeSpec,
         clock: K,
         fast_cas_lock: Option<gang_os::DirectoryLock>,
     ) -> Result<Self, WorkerError> {
         verify_input_sandbox(&spec)?;
-        if let Some(lock) = &fast_cas_lock
-            && lock.path() != spec.fast_cas_directory
-        {
-            return Err(WorkerError::Config(format!(
-                "cache directory lock `{}` does not match fast_cas_directory `{}`",
-                lock.path().display(),
-                spec.fast_cas_directory.display(),
-            )));
+        if let Some(lock) = &fast_cas_lock {
+            let same = lock
+                .same_directory(&spec.fast_cas_directory)
+                .map_err(|err| WorkerError::Cache(PortError::backend(err)))?;
+            if !same {
+                return Err(WorkerError::Config(format!(
+                    "cache directory lock `{}` does not match fast_cas_directory `{}`",
+                    lock.path().display(),
+                    spec.fast_cas_directory.display(),
+                )));
+            }
         }
 
         let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
@@ -4295,6 +4298,51 @@ pub(crate) mod tests {
             // Once the live worker closes, a fresh `Worker::open` succeeds immediately.
             let reopened = Worker::open(spec, SystemClock::new(), None).await?;
             reopened.close().await;
+            gang_os::fs::remove_dir_optional(tmp.path())?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_accepts_equivalent_lock_path_and_rejects_mismatched_or_replaced_lock()
+    -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+            fs::create_dir_all(&spec.fast_cas_directory)?;
+
+            // An equivalent path (symlink) to the same directory inode is accepted.
+            let cas_alias = root.join("fast-cas-alias");
+            std::os::unix::fs::symlink(&spec.fast_cas_directory, &cas_alias)?;
+            let alias_lock = gang_os::DirectoryLock::try_exclusive(&cas_alias)?
+                .ok_or("alias lock should succeed")?;
+            let worker = Worker::open(spec.clone(), SystemClock::new(), Some(alias_lock)).await?;
+            worker.close().await;
+
+            // A lock held on a different directory is rejected as invalid configuration.
+            let other_cas = root.join("other-fast-cas");
+            let other_lock = gang_os::DirectoryLock::try_exclusive(&other_cas)?
+                .ok_or("other lock should succeed")?;
+            let mismatch = Worker::open(spec.clone(), SystemClock::new(), Some(other_lock))
+                .await
+                .err()
+                .ok_or("lock on a different directory must be rejected")?;
+            assert!(matches!(mismatch, WorkerError::Config(_)));
+
+            // A lock whose directory was replaced after locking is also rejected.
+            let stale_lock = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
+                .ok_or("initial lock should succeed")?;
+            let moved_cas = root.join("fast-cas-moved");
+            fs::rename(&spec.fast_cas_directory, &moved_cas)?;
+            fs::create_dir_all(&spec.fast_cas_directory)?;
+            let replaced = Worker::open(spec, SystemClock::new(), Some(stale_lock))
+                .await
+                .err()
+                .ok_or("replaced directory inode must be rejected")?;
+            assert!(matches!(replaced, WorkerError::Config(_)));
+
             gang_os::fs::remove_dir_optional(tmp.path())?;
             Ok(())
         })

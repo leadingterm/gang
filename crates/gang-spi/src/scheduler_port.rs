@@ -307,6 +307,10 @@ pub trait SchedulerWorker: Sized + Send + 'static {
     /// `tls` is how the worker secures its connection to the worker endpoint of
     /// [`SchedulerPort::endpoints`]: [`WorkerTls::scheme`] must be that endpoint's URL scheme.
     ///
+    /// [`WorkerStores::Direct`] stores remain caller-owned across generations: neither
+    /// [`Self::run`] nor [`Self::close`] shuts them down, so the caller must invoke
+    /// [`ContentStore::shutdown`] once after the worker finishes or fails.
+    ///
     /// # Errors
     ///
     /// [`PortError::Config`] when `tls` cannot form a valid connector (including a scheme

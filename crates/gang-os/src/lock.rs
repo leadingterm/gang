@@ -10,6 +10,7 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use rustix::io::Errno;
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -186,6 +187,29 @@ impl DirectoryLock {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Reports whether `path` resolves to the same directory inode as this lock's open file
+    /// description.
+    ///
+    /// Equivalent spellings of the same directory (such as symlinks or relative vs canonical
+    /// paths) return `Ok(true)`. A missing, different, or replaced directory returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PathIo`] when metadata cannot be read for this lock's descriptor or for `path`
+    /// (other than [`io::ErrorKind::NotFound`]).
+    pub fn same_directory(&self, path: &Path) -> Result<bool, PathIo> {
+        let locked = self
+            .file
+            .metadata()
+            .map_err(PathIo::at("stat lock directory", &self.path))?;
+        let candidate = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(PathIo::new("stat directory", path, error)),
+        };
+        Ok(locked.dev() == candidate.dev() && locked.ino() == candidate.ino())
     }
 
     /// Consumes the lock and returns its path and locked directory descriptor without unlocking.
@@ -433,6 +457,40 @@ mod tests {
         let reopened = DirectoryLock::try_exclusive(&locked_dir)?
             .ok_or("dropping transferred descriptor released lock")?;
         drop(reopened);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_same_directory_matches_symlink_and_rejects_different_or_replaced()
+    -> TestResult {
+        let _guard = fork_gate::lock_user();
+        let dir = tempfile::tempdir()?;
+        let locked_dir = dir.path().join("fast-cas");
+        let lock = DirectoryLock::try_exclusive(&locked_dir)?.ok_or("directory lock was busy")?;
+
+        let alias = dir.path().join("fast-cas-link");
+        std::os::unix::fs::symlink(&locked_dir, &alias)?;
+        assert!(lock.same_directory(&locked_dir)?);
+        assert!(lock.same_directory(&alias)?);
+        assert!(lock.same_directory(&locked_dir.join("."))?);
+
+        let other_dir = dir.path().join("other-cas");
+        std::fs::create_dir(&other_dir)?;
+        assert!(!lock.same_directory(&other_dir)?);
+
+        // Removing or replacing the directory behind the path changes its inode.
+        let moved_dir = dir.path().join("fast-cas-moved");
+        std::fs::rename(&locked_dir, &moved_dir)?;
+        assert!(
+            !lock.same_directory(&locked_dir)?,
+            "missing directory path must return false"
+        );
+        std::fs::create_dir(&locked_dir)?;
+        assert!(
+            !lock.same_directory(&locked_dir)?,
+            "replaced directory inode must return false"
+        );
+        assert!(lock.same_directory(&moved_dir)?);
         Ok(())
     }
 }

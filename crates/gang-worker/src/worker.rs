@@ -960,4 +960,60 @@ mod tests {
             "direct content store must shut down once at process teardown"
         );
     }
+
+    #[tokio::test]
+    async fn direct_content_store_shuts_down_once_when_open_worker_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let volume = dir.path().join("scratch");
+        std::fs::create_dir(&volume).expect("scratch");
+        let cache = Arc::new(SpyCache::new(StoreAccess::Direct));
+        let scheduler = FakeScheduler::plain().expect("fake scheduler");
+        scheduler.fail_open_worker(gang_spi::Rejection::CacheDirectoryLocked);
+        let provisioner = FakeProvisioner::new(
+            gang_spi::InstanceIdentity {
+                instance: InstanceId::try_new("i-direct-err").expect("instance"),
+                instance_type: gang_types::InstanceType::LOCAL,
+                fleet: FleetName::try_new("example-fleet").expect("fleet"),
+                isa: Isa::X86_64,
+            },
+            WorkerLifetime::LongLived,
+            volume,
+            Bytes::new(256 * 1024 * 1024 * 1024),
+        );
+        let parts = WorkerParts::<SpyDeployment> {
+            provisioner,
+            cache: Arc::clone(&cache),
+            scheduler: scheduler.clone(),
+            clock: Arc::new(TestClock::default()),
+            transport: Transport::Plain,
+        };
+        let error = run(
+            parts,
+            test_settings(dir.path()),
+            |_, _| Ok(RecordingLimits::new(&gang_testkit::CallLog::default())),
+            |_, _| {
+                Ok(SandboxInfo {
+                    environment: "host:test".parse().expect("env"),
+                    supports_tree_cache: false,
+                    supports_lazy_inputs: false,
+                })
+            },
+            std::future::pending(),
+        )
+        .await
+        .expect_err("open_worker failure must surface");
+        assert!(matches!(
+            error,
+            WorkerError::Scheduler(PortError::Rejected {
+                reason: gang_spi::Rejection::CacheDirectoryLocked,
+                ..
+            })
+        ));
+        assert_eq!(scheduler.worker_starts().get(), 0);
+        assert_eq!(
+            cache.content.shutdown_calls(),
+            1,
+            "direct content store must shut down once even when open_worker fails"
+        );
+    }
 }
