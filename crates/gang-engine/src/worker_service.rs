@@ -898,16 +898,17 @@ fn parse_executed_frame(
     let timestamps = parse_timestamp_pair(started_proto, finished_proto);
     let wall_time = wall_duration_between(started_proto, finished_proto).unwrap_or(Duration::ZERO);
 
-    let (peak_memory, peak_disk, cpu_time, window_quantile_cpu_millicores, oom_kills) =
+    let (peak_memory, peak_disk, cpu_time, window_quantile_cpu_millicores, cpu_pressure, oom_kills) =
         match executed.usage {
             Some(usage) => (
                 usage.peak_memory_bytes.map(Bytes::new),
                 usage.peak_disk_bytes.map(Bytes::new),
                 usage.cpu_time.as_ref().and_then(proto_to_duration),
                 usage.window_quantile_cpu_millicores,
+                usage.cpu_pressure.as_ref().and_then(proto_to_duration),
                 usage.oom_kills,
             ),
-            None => (None, None, None, None, 0),
+            None => (None, None, None, None, None, 0),
         };
 
     let termination = parse_termination(executed.kill.as_ref(), &attempt_id, oom_kills)?;
@@ -924,6 +925,7 @@ fn parse_executed_frame(
             peak_disk,
             cpu_time,
             window_quantile_cpu_millicores,
+            cpu_pressure,
             wall_time,
             oom_kills,
         },
@@ -1862,6 +1864,42 @@ mod tests {
         assert_eq!(
             executed.usage.window_quantile_cpu_millicores, None,
             "field 6 must not appear in the parsed usage"
+        );
+    }
+
+    #[test]
+    fn cpu_pressure_parses_present_zero_and_absent_distinctly() {
+        let id = AttemptId::from_random_bytes([27; 16]);
+        let parse = |cpu_pressure| {
+            let (executed, _) = parse_executed_frame(proto::Executed {
+                attempt: id.as_str().to_owned(),
+                usage: Some(proto::ResourceUsage {
+                    cpu_pressure,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect("executed");
+            executed.usage.cpu_pressure
+        };
+        assert_eq!(
+            parse(Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 120_000_000,
+            })),
+            Some(Duration::from_millis(120))
+        );
+        assert_eq!(
+            parse(Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            })),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse(None),
+            None,
+            "absent wire cpu_pressure must decode as None, never zero"
         );
     }
 

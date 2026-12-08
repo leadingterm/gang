@@ -451,6 +451,7 @@ fn adversarial_escalation_kill_sample_and_disk_shortage_cycles() {
             attempt_id: att2_id.clone(),
             usage: AttemptUsage {
                 window_quantile_cpu_millicores: None,
+                cpu_pressure: None,
                 peak_memory: Some(Bytes::gib(18)),
                 peak_disk: Some(Bytes::gib(2)),
                 cpu_time: Some(Duration::from_secs(2)),

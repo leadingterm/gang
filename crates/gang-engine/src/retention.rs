@@ -313,6 +313,7 @@ mod tests {
                 input_fetch: None,
                 assigned: ActionResources::default(),
                 measured: None,
+                coresident_attempts: None,
             });
         }
         OperationAttribution {

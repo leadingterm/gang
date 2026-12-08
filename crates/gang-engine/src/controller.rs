@@ -1284,6 +1284,7 @@ mod tests {
                     attempt_id: attempt_id.clone(),
                     usage: AttemptUsage {
                         window_quantile_cpu_millicores: None,
+                        cpu_pressure: None,
                         peak_memory: Some(Bytes::mib(256)),
                         peak_disk: Some(Bytes::mib(32)),
                         cpu_time: Some(Duration::from_secs(exec_secs)),
@@ -1347,6 +1348,7 @@ mod tests {
         }
         let measured = AttemptUsage {
             window_quantile_cpu_millicores: window.quantile(gang_types::Percent::from_percent(95)),
+            cpu_pressure: None,
             peak_memory: Some(Bytes::mib(256)),
             peak_disk: Some(Bytes::mib(32)),
             cpu_time: Some(cpu),
@@ -2738,6 +2740,7 @@ mod tests {
                     attempt_id: attempt.clone(),
                     usage: AttemptUsage {
                         window_quantile_cpu_millicores: None,
+                        cpu_pressure: None,
                         peak_memory: Some(Bytes::mib(256)),
                         peak_disk: Some(Bytes::mib(32)),
                         cpu_time: Some(Duration::from_secs(40)),
@@ -3244,6 +3247,125 @@ mod tests {
         assert_eq!(
             pending.get("holder").map(String::as_str),
             Some(holder.name().as_str())
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    async fn finish_attempt_with_psi(
+        handle: &ControllerHandle,
+        worker: WorkerKey,
+        id: AttemptId,
+        cpu_pressure: Option<Duration>,
+    ) {
+        handle
+            .worker_event(
+                worker,
+                WorkerEvent::Executed(WorkerExecuted {
+                    attempt_id: id.clone(),
+                    usage: AttemptUsage {
+                        cpu_pressure,
+                        cpu_time: Some(Duration::from_secs(1)),
+                        wall_time: Duration::from_secs(1),
+                        ..AttemptUsage::default()
+                    },
+                    termination: Termination::Exited,
+                    side_channel_memory_failure: false,
+                }),
+            )
+            .await
+            .expect("executed");
+        handle
+            .worker_event(
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id: id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+            )
+            .await
+            .expect("completed");
+    }
+
+    async fn start_attempt_on(
+        handle: &ControllerHandle,
+        worker: &mut RegisteredWorker,
+        op: &str,
+        seed: &[u8],
+    ) -> (OperationWatch, String, AttemptId) {
+        let watch = handle
+            .execute(execute_from_client("psi", op, seed, 100))
+            .await
+            .expect("execute");
+        let assign = next_assign(worker).await;
+        let id: AttemptId = assign.attempt.parse().expect("attempt id");
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        (watch, assign.operation, id)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn attempt_ended_logs_cpu_pressure_only_when_present_and_coresident_count() {
+        capture_operation_logs();
+        let (handle, task, _clock) = controller_with_policy(test_policy());
+        let mut worker = handle
+            .register_worker(worker_reg("i-psi", 8))
+            .await
+            .expect("register");
+
+        // Two overlapping attempts on the same worker: positive PSI and explicit zero PSI.
+        let (_w1, op1, id1) =
+            start_attempt_on(&handle, &mut worker, "operations/psi-1", b"psi-1").await;
+        let (_w2, op2, id2) =
+            start_attempt_on(&handle, &mut worker, "operations/psi-2", b"psi-2").await;
+        finish_attempt_with_psi(&handle, worker.key, id1, Some(Duration::from_millis(75))).await;
+        finish_attempt_with_psi(&handle, worker.key, id2, Some(Duration::ZERO)).await;
+
+        // Third attempt runs alone with PSI absent (None): cpu_pressure_ms must be omitted.
+        let (_w3, op3, id3) =
+            start_attempt_on(&handle, &mut worker, "operations/psi-3", b"psi-3").await;
+        finish_attempt_with_psi(&handle, worker.key, id3, None).await;
+        sync(&handle).await;
+
+        let ended = logged("psi", "attempt_ended");
+        let line_for = |op: &str| {
+            ended
+                .iter()
+                .find(|event| event.get("operation").is_some_and(|name| name == op))
+                .unwrap_or_else(|| panic!("missing attempt_ended for {op}: {ended:?}"))
+        };
+
+        let first = line_for(&op1);
+        assert_eq!(first.get("cpu_pressure_ms").map(String::as_str), Some("75"));
+        assert_eq!(
+            first.get("coresident_attempts").map(String::as_str),
+            Some("1")
+        );
+
+        let second = line_for(&op2);
+        assert_eq!(second.get("cpu_pressure_ms").map(String::as_str), Some("0"));
+        assert_eq!(
+            second.get("coresident_attempts").map(String::as_str),
+            Some("1")
+        );
+
+        let third = line_for(&op3);
+        assert!(
+            !third.contains_key("cpu_pressure_ms"),
+            "absent PSI must omit cpu_pressure_ms, never log 0: {third:?}"
+        );
+        assert_eq!(
+            third.get("coresident_attempts").map(String::as_str),
+            Some("0")
         );
 
         handle.shutdown().await.expect("shutdown");

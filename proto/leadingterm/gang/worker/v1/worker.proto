@@ -352,6 +352,9 @@ message ResourceUsage {
   // its time at rather than its peak; present only for attempts that ran at least one window,
   // when measured.
   optional uint64 window_quantile_cpu_millicores = 7;
+  // Cumulative CPU pressure stall time (`cpu.pressure` `some` total) observed in the attempt's
+  // cgroup; absent when the kernel does not expose PSI or the worker did not measure it.
+  google.protobuf.Duration cpu_pressure = 8;
 }
 
 // Measurements from one worker's local fast store and slow store.

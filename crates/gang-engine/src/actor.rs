@@ -1871,6 +1871,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 input_fetch,
                 assigned: attempt.assigned,
                 measured: attempt.measurement(),
+                coresident_attempts: attempt.coresident_attempts(),
             },
         );
     }
@@ -1907,6 +1908,11 @@ impl<C: Clock + 'static> ControllerActor<C> {
             cpu_window_millicores = attempt
                 .measured
                 .and_then(|measured| measured.window_quantile_cpu_millicores),
+            cpu_pressure_ms = attempt
+                .measured
+                .and_then(|measured| measured.cpu_pressure)
+                .map(millis),
+            coresident_attempts = attempt.coresident_attempts,
             wall_ms = attempt.measured.map(|measured| millis(measured.wall_time)),
             oom_kills = attempt.measured.map(|measured| measured.oom_kills)
         );

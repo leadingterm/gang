@@ -717,6 +717,10 @@ pub struct ResourceUsage {
     /// when measured.
     #[prost(uint64, optional, tag = "7")]
     pub window_quantile_cpu_millicores: ::core::option::Option<u64>,
+    /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total) observed in the attempt's
+    /// cgroup; absent when the kernel does not expose PSI or the worker did not measure it.
+    #[prost(message, optional, tag = "8")]
+    pub cpu_pressure: ::core::option::Option<::prost_types::Duration>,
 }
 impl ::prost::Name for ResourceUsage {
     const NAME: &'static str = "ResourceUsage";
