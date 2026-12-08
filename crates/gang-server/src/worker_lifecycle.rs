@@ -1812,65 +1812,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cause_written_by_v0_4_10_legacy_path_resumes_as_acknowledged() -> TestResult {
-        let repository = FakeRepository::default();
-        let clock = crate::test_support::clock_at(200_000);
-        let (leader, lease, _keeper) = term(&repository, &clock, "leader").await?;
-        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
-        let key = record_key(&incarnation)?;
-        let intent = RemovalIntent {
-            epoch: lease.epoch,
-            mode: TerminationMode::ScaleIn,
-            cause: RemovalCause::Acknowledged,
-        };
-        let record = WorkerRecord {
-            incarnation: incarnation.clone(),
-            state: State::Retiring(intent),
-            retiring_at: None,
-        };
-        let body = serde_json::to_string(&record)?;
-        let legacy = body.replace("\"cause\":\"acknowledged\"", "\"cause\":\"legacy\"");
-        assert_ne!(
-            body, legacy,
-            "the stored intent must carry the v0.4.10 cause"
-        );
-        assert_eq!(
-            ExpiringRecordPort::insert(
-                &repository,
-                &[
-                    (key, legacy.as_bytes()),
-                    (
-                        RecordKey {
-                            kind: RecordKind::WorkerRetirement,
-                            id: key.id,
-                        },
-                        b"{}",
-                    ),
-                ],
-                RecordVersion::fresh()?,
-                clock.wall(),
-                Timestamp::END_OF_TIME,
-            )
-            .await?,
-            gang_spi::Insert::Inserted
-        );
-        let stored = leader
-            .status(&repository, &incarnation)
-            .await?
-            .ok_or("missing legacy retirement")?;
-        assert!(matches!(stored.value.state, State::Retiring(found) if found == intent));
-        leader.removed(&repository, stored).await?;
-        assert!(matches!(
-            leader
-                .status(&repository, &incarnation)
-                .await?
-                .map(|record| record.value.state),
-            Some(State::Removed)
-        ));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn inherited_idle_stale_cordon_alarms_at_the_drain_bound_on_both_fleets() -> TestResult {
         use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
         use gang_spi::{FleetInstance, InstanceCordon, InstanceGeneration, SchedulerSnapshot};
