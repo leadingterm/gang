@@ -67,6 +67,51 @@ accepts "a composite action step through nix develop" "$action"
 yq -i '.runs.steps[0].run = "bazel build //:gang" | .runs.steps[0].shell = "nix develop -c bash --noprofile --norc -euo pipefail {0}"' "$action"
 accepts "a composite action step in the devShell" "$action"
 
+# Scripts: one that runs bazel enters the devShell itself by sourcing devshell.sh, so no step has to.
+repo="$scratch/repo"
+mkdir -p "$repo/tools" "$repo/infra/scripts"
+script() { # PATH BODY
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$2" >"$repo/$1"
+}
+flags_script() { # NAME PATH BODY
+  script "$2" "$3"
+  if "$guard" --root "$repo" "$scratch/action.yml" >"$scratch/out" 2>&1; then echo accepted; else echo rejected; fi
+  rm -f "$repo/$2"
+}
+expect_script() { # EXPECTED NAME PATH BODY
+  local got
+  got=$(flags_script "$2" "$3" "$4")
+  [[ $got == "$1" ]] || { cat "$scratch/out" >&2; fail "$got, expected $1: $2"; }
+}
+ENTER=$'. "$(dirname "$0")/devshell.sh"'
+expect_script rejected "a script that runs bazel and does not enter the devShell" tools/builds.sh $'"${BAZEL:-bazel}" build //:gang'
+expect_script rejected "a script that runs bare bazel" tools/builds.sh 'bazel build //:gang'
+expect_script rejected "an exec of bazel" infra/scripts/execs.sh 'exec bazel test //...'
+expect_script rejected "bazel after a command separator" tools/builds.sh 'cd x && bazel build //:gang'
+expect_script rejected "bazel in a command substitution" tools/builds.sh $'out=$(bazel info output_base)'
+expect_script rejected "a mention of devshell.sh that does not source it" tools/builds.sh $'echo devshell.sh\nbazel build //:gang'
+expect_script accepted "a script that sources devshell.sh before bazel" tools/builds.sh "$ENTER"$'\n"${BAZEL:-bazel}" build //:gang'
+expect_script accepted "a script that sources devshell.sh with source" infra/scripts/execs.sh $'source "$(dirname "$0")/devshell.sh"\nexec bazel test //...'
+expect_script accepted "a script that only mentions bazel" tools/mentions.sh $'# bazel build is slow\necho "run bazel build"'
+expect_script accepted "a script that calls another script" tools/calls.sh 'tools/builds.sh'
+expect_script accepted "a selftest that runs a fake bazel" tools/builds_test.sh 'bazel build //:fake'
+# The one owner of the rule: devshell.sh enters the devShell unless it is in it or the caller names a bazel.
+printf '%s\n' 'name: t' >"$scratch/action.yml"
+cp "$script_dir/devshell.sh" "$scratch/devshell.sh"
+printf '#!/usr/bin/env bash\nset -euo pipefail\n. "%s/devshell.sh"\necho entered "$@"\n' "$scratch" >"$scratch/entry.sh"
+chmod +x "$scratch/entry.sh"
+mkdir "$scratch/nixbin"
+cat >"$scratch/nixbin/nix" <<'SH'
+#!/usr/bin/env bash
+[[ $1 == develop && $2 == -c ]] || exit 9
+shift 2
+IN_NIX_SHELL=impure exec "$@"
+SH
+chmod +x "$scratch/nixbin/nix"
+[[ $(env -u IN_NIX_SHELL -u BAZEL PATH="$scratch/nixbin:$PATH" "$scratch/entry.sh" a b) == "entered a b" ]] || fail "devshell.sh did not re-enter the devShell with the caller's arguments"
+[[ $(env -u BAZEL IN_NIX_SHELL=1 PATH="$scratch/missing:/usr/bin:/bin" "$scratch/entry.sh" a) == "entered a" ]] || fail "devshell.sh re-entered the devShell from inside it"
+[[ $(env -u IN_NIX_SHELL BAZEL=/fake PATH="$scratch/missing:/usr/bin:/bin" "$scratch/entry.sh" a) == "entered a" ]] || fail "devshell.sh entered the devShell for a caller that names its own bazel"
+
 # The workflows and actions checked in are the ones that must pass.
 "$guard" || fail "a checked-in workflow runs bazel outside the devShell"
 echo "check-devshell-bazel: a step that runs bazel outside the devShell is rejected, one inside it is not"

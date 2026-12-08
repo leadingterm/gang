@@ -6,6 +6,8 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir -p "$scratch/bin"
 export PATH="$scratch/bin:$PATH" GITHUB_RUN_ATTEMPT=2
+# The fake bazel on PATH stands in for the devShell's, so tools/devshell.sh must not enter one.
+export IN_NIX_SHELL=selftest
 export RUNNER_TEMP="$scratch/runner" BAZEL_DISK_CACHE="$scratch/disk"
 export BAZEL_REPOSITORY_CACHE="$scratch/repository" BAZEL_CACHE_SNAPSHOT="$scratch/snapshot"
 export COMMON_KEY SDK_KEY

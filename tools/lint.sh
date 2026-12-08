@@ -3,7 +3,7 @@
 # Rustfmt and Clippy for every x86 Rust target run in PR preflight and the full test shards.
 # Portable lint checks BUILD sync, infra, scripts, workflows and flake evaluation; no Darwin compilation.
 # With no arguments, run portable lint plus VM checks (x86_64 Linux/KVM).
-# Usage: nix develop -c tools/lint.sh [--portable|--nix-vm]
+# Usage: tools/lint.sh [--portable|--nix-vm]  (enters the devShell itself)
 # VM checks require GANG_CONTROLLER_BINARY to point to a qualified ARM64 static gang binary.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -199,5 +199,6 @@ main() {
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  . "$(dirname "$0")/devshell.sh"
   main "$@"
 fi

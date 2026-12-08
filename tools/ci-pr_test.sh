@@ -5,7 +5,9 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-pr-test.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/repo/tools" "$scratch/tmp"
-cp "$script_dir/ci-pr.sh" "$script_dir/ci-targets.sh" "$scratch/repo/tools/"
+cp "$script_dir/ci-pr.sh" "$script_dir/ci-targets.sh" "$script_dir/devshell.sh" "$scratch/repo/tools/"
+# The fake bazel on PATH stands in for the devShell's, so tools/devshell.sh must not enter one.
+export IN_NIX_SHELL=selftest
 mkdir "$scratch/nix"
 cat > "$scratch/nix/nix" <<'SH'
 #!/usr/bin/env bash

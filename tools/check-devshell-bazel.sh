@@ -4,12 +4,23 @@
 # (the step's, else its job's defaults, else the workflow's) is a `nix develop ...` shell. A line that
 # starts `nix develop -c bazel` is not running bazel itself and needs no such shell. A release job cannot
 # be exercised before it merges, so this static check stands in for running it.
-# Usage: tools/check-devshell-bazel.sh [FILE.yml ...]   (default: .github/workflows/*.yml, .github/actions/*/action.yml)
+#
+# A script under `tools/` or `infra/scripts/` that runs bazel does not trust its caller to be in the
+# devShell: it sources `tools/devshell.sh` first, which enters it. So a step needs no knowledge of what
+# its scripts run, and the only thing checked about a script is that it enters the devShell. (`*_test.sh`
+# selftests run a fake bazel under a stand-in devShell and are not scripts a workflow runs.)
+# Usage: tools/check-devshell-bazel.sh [--root DIR] [FILE.yml ...]
+#   --root DIR: the repository to read (default: this one); FILE.yml default to DIR/.github/workflows/*.yml
+#   and DIR/.github/actions/*/action.yml.
 set -euo pipefail
-script_dir=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ${1-} == --root ]]; then
+  root=$(cd "${2:?--root needs a directory}" && pwd)
+  shift 2
+fi
 if (( $# == 0 )); then
   shopt -s nullglob
-  set -- "$script_dir"/../.github/workflows/*.yml "$script_dir"/../.github/actions/*/action.yml
+  set -- "$root"/.github/workflows/*.yml "$root"/.github/actions/*/action.yml
 fi
 
 status=0
@@ -34,6 +45,17 @@ for file in "$@"; do
     while IFS= read -r violation; do
       echo "$file: $violation; run it in the devShell: shell: nix develop -c bash --noprofile --norc -euo pipefail {0}, or nix develop -c bazel" >&2
     done <<<"$violations"
+    status=1
+  fi
+done
+
+shopt -s nullglob
+for path in "$root"/tools/*.sh "$root"/infra/scripts/*.sh; do
+  [[ $path == *_test.sh || $path == */devshell.sh ]] && continue
+  code=$(grep -vE '^[[:space:]]*(#|$)' "$path" || true)
+  if grep -Eq '(^|[;&|(!]|\$\()[[:space:]]*(exec[[:space:]]+|bash[[:space:]]+)?("?\$\{BAZEL:-bazel\}"?|bazel)([[:space:]]|$)' <<<"$code" &&
+    ! grep -Eq '^[[:space:]]*(\.|source)[[:space:]]+.*devshell\.sh' <<<"$code"; then
+    echo "${path#"$root"/}: runs bazel without entering the devShell; start it with: . \"\$(dirname \"\$0\")/devshell.sh\"" >&2
     status=1
   fi
 done
