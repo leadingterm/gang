@@ -563,7 +563,7 @@ variable "gang_settings" {
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
     2s and 2m. metrics_interval controls EMF collection (10s by default).
-    history_half_life renders [actions] history_half_life (positive whole hours; gang's default is 24h).
+    history_half_life renders [actions] history_half_life (whole hours >= 6h for the default 7d history_window; gang's default is 24h).
     cpu and headroom render only the keys set, as [actions.cpu] and [actions.headroom]; once either
     renders, extra_config_toml cannot reopen that table.
     scaling.capacity_mismatch_percent renders [scaling] capacity_mismatch_percent: within one fleet, the
@@ -648,10 +648,12 @@ variable "gang_settings" {
       (tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[0]) *
       { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[1]]) % 3600000 == 0 &&
       tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[0]) *
+      { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[1]] >= 21600000 &&
+      tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[0]) *
       { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", var.gang_settings.history_half_life)[1]] <= 18446742000000,
       false
     )
-    error_message = "gang_settings.history_half_life must be a positive whole number of hours in ms, s, m, h or d, such as 24h."
+    error_message = "gang_settings.history_half_life must be a whole number of hours of at least 6h (the default 7d history_window allows at most 31 half-lives) in ms, s, m, h or d, such as 24h."
   }
 
   validation {

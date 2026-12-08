@@ -120,7 +120,7 @@ impl Histories {
                 if entry.seeded || expires <= now_ms {
                     return;
                 }
-                let mut body = Vec::with_capacity(9 + 192);
+                let mut body = Vec::with_capacity(9 + 256);
                 body.push(VERSION);
                 body.extend_from_slice(&window.to_be_bytes());
                 Snapshot::encode_single_into(
@@ -349,17 +349,29 @@ mod tests {
     fn incompatible_and_malformed_resource_entries_are_discarded() {
         let mut source = histories(86_400, 4);
         let key = SketchKey::for_attempt(Some("target"), None, "");
+        let cpu_only_key = SketchKey::for_attempt(Some("cpu_only"), None, "");
         source.resource_mut().observe(
             key.clone(),
             &Observation {
                 now_s: 10,
                 peak_memory_kb: 100,
+                cpu_millicores: Some(2_000),
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        source.resource_mut().observe(
+            cpu_only_key.clone(),
+            &Observation {
+                now_s: 10,
+                cpu_millicores: Some(3_000),
                 ..Observation::default()
             },
             &mut OperationPeaks::default(),
         );
         let mut records = Vec::new();
         source.snapshot(time(11), &mut records);
+        assert_eq!(records.len(), 2);
 
         let mut different_window = histories(172_800, 4);
         different_window
@@ -369,24 +381,49 @@ mod tests {
 
         for offset in [0, 9, 13] {
             let mut broken = records.clone();
-            broken[0].body[offset] ^= 0xff;
+            for record in &mut broken {
+                record.body[offset] ^= 0xff;
+            }
             let mut restored = histories(86_400, 4);
             restored
                 .restore(time(11), &broken)
                 .expect("corrupt record ignored");
             assert!(restored.resource_mut().lookup(&key, 11).is_none());
         }
-        // Corrupting all three generation words (bytes 14..26) discards the record; corrupting
-        // only CPU generation (byte 14) clears CPU while preserving memory.
+        // Corrupting all three generation words (bytes 14..26) discards every record.
         let mut all_bad = records.clone();
-        for byte in &mut all_bad[0].body[14..26] {
-            *byte ^= 0xff;
+        for record in &mut all_bad {
+            for byte in &mut record.body[14..26] {
+                *byte ^= 0xff;
+            }
         }
         let mut restored = histories(86_400, 4);
         restored
             .restore(time(11), &all_bad)
             .expect("all-generation mismatch ignored");
         assert!(restored.resource_mut().lookup(&key, 11).is_none());
+        assert!(restored.resource_mut().lookup(&cpu_only_key, 11).is_none());
+
+        // Corrupting only CPU generation (byte 14) clears CPU while preserving memory on the
+        // mixed entry and drops the CPU-only entry.
+        let mut cpu_bad = records;
+        for record in &mut cpu_bad {
+            record.body[14] ^= 0xff;
+        }
+        let mut partial = histories(86_400, 4);
+        partial
+            .restore(time(11), &cpu_bad)
+            .expect("partial generation mismatch restores compatible dimensions");
+        let entry = partial
+            .resource_mut()
+            .lookup(&key, 11)
+            .expect("mixed entry preserves memory");
+        assert_eq!(entry.max_memory_kb(), 100);
+        assert_eq!(entry.max_cpu_millicores(), 0);
+        assert!(
+            partial.resource_mut().lookup(&cpu_only_key, 11).is_none(),
+            "CPU-only entry is dropped after clearing CPU"
+        );
     }
 
     #[test]

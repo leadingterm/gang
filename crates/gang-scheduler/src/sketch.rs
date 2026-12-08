@@ -1804,7 +1804,7 @@ impl Entry {
             1 => (&empty, self.current.max_cpu_millicores),
             _ => return None,
         };
-        (self.current.cpu.total() + previous.total() > 0).then(|| {
+        (self.current.cpu.total() > 0 || previous.total() > 0).then(|| {
             percentile_capped(
                 self.current
                     .cpu
@@ -1945,7 +1945,6 @@ impl Entry {
             self.period = obs_period;
         }
         self.settle(observation.now_s, window_s);
-        self.advance(observation.now_s, half_life_s);
         if self
             .period
             .checked_sub(obs_period)
@@ -1953,6 +1952,7 @@ impl Entry {
         {
             return;
         }
+        self.advance(observation.now_s, half_life_s);
         self.samples = self.samples.saturating_add(1);
         let ref_epoch = self.last_seen_s / half_life_s;
         let weight = sample_weight(observation.now_s, ref_epoch, half_life_s);
@@ -3830,6 +3830,7 @@ mod tests {
         );
         let after_stop = sketch.lookup(&key, h + 10).expect("entry");
         assert_eq!(after_stop.last_seen_s, h + 10);
+        assert_eq!(after_stop.max_memory_kb(), 50_000);
         assert_eq!(after_stop.current.memory.0[Hist::bucket(50_000)], w0 >> 1);
         assert_eq!(after_stop.current.cpu.0[CpuHist::bucket(2_000)], w0 >> 1);
         assert_eq!(after_stop.current.disk.0[Hist::bucket(10_000)], w0 >> 1);
@@ -4154,12 +4155,33 @@ mod tests {
         assert_eq!(entry.current.cpu.total(), 0);
         assert_eq!(entry.max_memory_kb(), 40_000);
         assert_eq!(entry.max_disk_kb(), 8_000);
+        assert_eq!(restored.sibling_cpu("//pkg:other", "Rustc", 43_201), None);
         let shaped = restored.shape(&entry, LiveUsage::default());
         assert_eq!(shaped.cpu_count, None);
         assert_eq!(shaped.memory_kb, 48_000);
         assert_eq!(shaped.disk_kb, 9_600);
 
-        // 2) Legacy v5 record (generation 4 -> 4/4/4) restored under a bumped CPU generation
+        // 2) Memory and disk generation mismatch (4/3/3 vs 4/4/4): keeps CPU and sibling CPU,
+        // clears memory and disk.
+        let mut mem_disk_bad = source.encode_snapshot(43_200);
+        mem_disk_bad[9..13].copy_from_slice(&3_u32.to_le_bytes());
+        mem_disk_bad[13..17].copy_from_slice(&3_u32.to_le_bytes());
+        let decoded_md = Snapshot::decode(&mem_disk_bad, usize::MAX, h).expect("md decode");
+        let mut restored_md = make();
+        assert_eq!(restored_md.load(decoded_md, 43_201), Ok(2));
+        let md_entry = restored_md.lookup(&both_key, 43_201).expect("md both");
+        assert_eq!(md_entry.max_cpu_millicores(), 2_000);
+        assert_eq!(md_entry.max_memory_kb(), 0);
+        assert_eq!(md_entry.max_disk_kb(), 0);
+        assert_eq!(md_entry.current.memory.total(), 0);
+        assert_eq!(md_entry.current.disk.total(), 0);
+    }
+
+    #[test]
+    fn v5_record_under_bumped_cpu_generation_keeps_memory_and_disk() {
+        let h = Duration::from_hours(24);
+        let both_key = SketchKey::for_attempt(Some("//pkg:both"), Some("Rustc"), "");
+        // Legacy v5 record (generation 4 -> 4/4/4) restored under a bumped CPU generation
         // (5/4/4): migrates memory & disk using U = TABLE[j(last_seen_s)] and clears only CPU.
         let v5_bytes = encode_legacy_v5_entry(&both_key, 43_200);
         let migrated = Snapshot::decode(&v5_bytes, usize::MAX, h).expect("v5 decode");
@@ -4170,7 +4192,13 @@ mod tests {
             migrated.entries[0].1.current.memory.0[Hist::bucket(40_000)],
             expected_unit
         );
-        let mut next_gen = make();
+        let mut next_gen = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_hours(48),
+            h,
+            1,
+        );
         let cpu_bumped = ResourceGenerations {
             cpu: 5,
             memory: 4,
@@ -4187,5 +4215,73 @@ mod tests {
         assert_eq!(entry.current.memory.0[Hist::bucket(40_000)], expected_unit);
         assert_eq!(entry.max_disk_kb(), 8_000);
         assert_eq!(entry.current.disk.0[Hist::bucket(8_000)], expected_unit);
+    }
+
+    #[test]
+    fn saturated_cpu_histograms_shape_without_overflow() {
+        let mut entry = Entry {
+            samples: 2,
+            last_seen_s: 100,
+            period: 1,
+            ..Entry::default()
+        };
+        entry.current.cpu.0[CpuHist::bucket(2_000)] = u64::MAX;
+        entry.current.max_cpu_millicores = 2_000;
+        entry.previous.cpu.0[CpuHist::bucket(1_000)] = u64::MAX;
+        entry.previous.max_cpu_millicores = 1_000;
+        assert!(
+            entry
+                .completed_cpu_at(1, Percent::from_percent(95))
+                .is_some()
+        );
+        let sketch = ResourceSketch::with_shards(
+            policy(0, 95, Vec::new()),
+            small_budget(),
+            Duration::from_hours(48),
+            Duration::from_hours(24),
+            1,
+        );
+        let shaped = sketch.shape(&entry, LiveUsage::default());
+        assert!(shaped.cpu_count.is_some_and(|c| c > 0));
+    }
+
+    #[test]
+    fn dropped_rotated_out_observation_leaves_last_seen_s_unchanged() {
+        let h = 86_400_u64;
+        let window_s = 2 * h;
+        let half_s = window_s / 2;
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(window_s),
+            Duration::from_secs(h),
+            1,
+        );
+        let key = oom_key();
+        let t_live = 2 * half_s + 100; // period 2
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            50_000,
+            t_live,
+        );
+        let before = sketch.lookup(&key, t_live).expect("entry");
+        assert_eq!(before.last_seen_s, t_live);
+        assert_eq!(before.samples, 1);
+
+        // Observation from period 0 (age = 2 > 1) must be dropped without mutating last_seen_s.
+        exit_with(
+            &mut sketch,
+            &key,
+            &mut OperationPeaks::default(),
+            99_000,
+            50,
+        );
+        let after = sketch.lookup(&key, t_live).expect("entry");
+        assert_eq!(after.last_seen_s, t_live);
+        assert_eq!(after.samples, 1);
+        assert_eq!(after.current.memory, before.current.memory);
+        assert_eq!(after.previous.memory, before.previous.memory);
     }
 }

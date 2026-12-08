@@ -53,10 +53,11 @@ const PROBES: [Probe; 8] = [
 /// tests once no supported predecessor is this old or older.
 const LAST_RELEASE_REFUSING_ISSUANCE: (u64, u64, u64) = (0, 4, 10);
 
-/// Whether the build that `gang --version` describes (`gang 0.4.10`) serves token issuance on a
-/// controller that does not hold leadership. A version that cannot be read is an error, never a
-/// guess.
-fn serves_issuance_without_leadership(version: &str) -> Result<bool> {
+/// The first published release whose learned resource history persists snapshot format `NLHS\x05`
+/// (the format that v6 migrates in place under the same record key).
+const FIRST_RELEASE_WRITING_V5_HISTORY: (u64, u64, u64) = (0, 4, 11);
+
+fn parse_release_version(version: &str) -> Result<(u64, u64, u64)> {
     let number = version
         .split_whitespace()
         .last()
@@ -70,7 +71,19 @@ fn serves_issuance_without_leadership(version: &str) -> Result<bool> {
             "the build reports a version that is not major.minor.patch: {version}"
         )));
     };
-    Ok((major, minor, patch) > LAST_RELEASE_REFUSING_ISSUANCE)
+    Ok((major, minor, patch))
+}
+
+/// Whether the build that `gang --version` describes (`gang 0.4.10`) serves token issuance on a
+/// controller that does not hold leadership. A version that cannot be read is an error, never a
+/// guess.
+fn serves_issuance_without_leadership(version: &str) -> Result<bool> {
+    Ok(parse_release_version(version)? > LAST_RELEASE_REFUSING_ISSUANCE)
+}
+
+/// Whether the build that `gang --version` describes writes `NLHS\x05` resource history records.
+fn writes_v5_resource_history(version: &str) -> Result<bool> {
+    Ok(parse_release_version(version)? >= FIRST_RELEASE_WRITING_V5_HISTORY)
 }
 
 pub(crate) fn version(binary: &Path, timeout: Duration) -> Result<String> {
@@ -1554,17 +1567,25 @@ impl Upgrade<'_> {
         promoted_index: usize,
         candidate_remote: &Remote,
     ) -> Result<Check> {
+        let expects_v5 = writes_v5_resource_history(&self.releases.old_version)?;
         let timeout = self.cluster.stack().settings().startup_timeout;
         let stop_timeout = self.releases.candidate.controller.ecs_stop_timeout()?;
         let before = self.cluster.observe_resource_history()?;
-        let v5_ids: BTreeSet<String> = before
+        let before_keys: BTreeSet<String> = before.iter().map(|(id, _)| id.clone()).collect();
+        let before_v5: BTreeMap<String, u32> = before
             .iter()
-            .filter(|(_, raw)| is_v5_resource_record(raw))
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, raw)| {
+                let (5, snap) = decode_inline_resource_snapshot(raw)? else {
+                    return None;
+                };
+                let samples = snap.entries.first()?.1.samples;
+                Some((id.clone(), samples))
+            })
             .collect();
-        if v5_ids.is_empty() {
+        if expects_v5 && before_v5.is_empty() {
             return Err(E2eError::system(format!(
-                "published N-1 controller persisted no NLHS v5 resource history records (found {})",
+                "published N-1 controller ({}) persisted no NLHS v5 resource history records (found {})",
+                self.releases.old_version,
                 before.len()
             )));
         }
@@ -1603,23 +1624,14 @@ impl Upgrade<'_> {
             .observe_resource_history()?
             .into_iter()
             .collect();
-        let migrated_v6: BTreeMap<String, Vec<u8>> = after_upgrade
-            .iter()
-            .filter(|(id, raw)| v5_ids.contains(*id) && is_v6_resource_record(raw))
-            .map(|(id, raw)| (id.clone(), raw.clone()))
-            .collect();
-        if migrated_v6.is_empty() {
-            return Err(E2eError::system(format!(
-                "no published N-1 v5 resource history key migrated in place to v6 (v5_ids={}, total={})",
-                v5_ids.len(),
-                after_upgrade.len()
-            )));
-        }
-
-        self.verify_rollback_preserves_v6(&migrated_v6, timeout, stop_timeout)?;
-        Ok(Check::passed(
-            "published N-1 resource history migrates v5 -> v6 under the same key and rollback preserves v6",
-        ))
+        let preserved_v6 =
+            collect_upgraded_v6(expects_v5, &before_keys, &before_v5, &after_upgrade)?;
+        self.verify_rollback_preserves_v6(&preserved_v6, timeout, stop_timeout)?;
+        Ok(Check::passed(if expects_v5 {
+            "published N-1 resource history migrates v5 -> v6 under the same key and rollback preserves v6"
+        } else {
+            "candidate persists v6 resource history and rollback to published N-1 preserves v6"
+        }))
     }
 
     fn verify_rollback_preserves_v6(
@@ -1653,24 +1665,93 @@ impl Upgrade<'_> {
     }
 }
 
-/// Strips the 56-byte `GH01` inline `LearnedHistoryStore` head envelope.
-fn inline_history_payload(raw: &[u8]) -> Option<&[u8]> {
+/// Validates upgraded `NLHS\x06` resource-history records after the candidate migration build.
+fn collect_upgraded_v6(
+    expects_v5: bool,
+    before_keys: &BTreeSet<String>,
+    before_v5: &BTreeMap<String, u32>,
+    after_upgrade: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let expected_gens = gang_scheduler::ResourceGenerations::CURRENT;
+    if expects_v5 {
+        let extra: Vec<&String> = after_upgrade
+            .keys()
+            .filter(|id| !before_keys.contains(*id))
+            .collect();
+        if !extra.is_empty() {
+            return Err(E2eError::system(format!(
+                "candidate added duplicate/extra resource history keys on upgrade: {extra:?}"
+            )));
+        }
+        let migrated: BTreeMap<String, Vec<u8>> = after_upgrade
+            .iter()
+            .filter(|(id, raw)| {
+                let Some(&before_samples) = before_v5.get(*id) else {
+                    return false;
+                };
+                let Some((6, snap)) = decode_inline_resource_snapshot(raw) else {
+                    return false;
+                };
+                snap.generations == expected_gens
+                    && snap
+                        .entries
+                        .first()
+                        .is_some_and(|(_, entry)| entry.samples > before_samples)
+            })
+            .map(|(id, raw)| (id.clone(), raw.clone()))
+            .collect();
+        if migrated.is_empty() {
+            return Err(E2eError::system(format!(
+                "no published N-1 v5 key merged in place to v6 with increased samples (before_v5={}, total={})",
+                before_v5.len(),
+                after_upgrade.len()
+            )));
+        }
+        return Ok(migrated);
+    }
+
+    let written_v6: BTreeMap<String, Vec<u8>> = after_upgrade
+        .iter()
+        .filter(|(_, raw)| {
+            decode_inline_resource_snapshot(raw).is_some_and(|(ver, snap)| {
+                ver == 6
+                    && snap.generations == expected_gens
+                    && snap
+                        .entries
+                        .first()
+                        .is_some_and(|(_, entry)| entry.samples >= 1)
+            })
+        })
+        .map(|(id, raw)| (id.clone(), raw.clone()))
+        .collect();
+    if written_v6.is_empty() {
+        return Err(E2eError::system(format!(
+            "candidate persisted no NLHS v6 resource history records (total={})",
+            after_upgrade.len()
+        )));
+    }
+    Ok(written_v6)
+}
+
+/// Strips the 56-byte `GH01` inline `LearnedHistoryStore` head envelope and decodes the inner
+/// `NLHS` resource snapshot, returning `(snapshot_version, Snapshot)`.
+fn decode_inline_resource_snapshot(raw: &[u8]) -> Option<(u8, gang_scheduler::Snapshot)> {
     const HEAD_HEADER_BYTES: usize = 56;
-    if raw.len() < HEAD_HEADER_BYTES || &raw[..4] != b"GH01" || raw[52..56] != [0, 0, 0, 0] {
+    if raw.len() < HEAD_HEADER_BYTES + 14 || &raw[..4] != b"GH01" || raw[52..56] != [0, 0, 0, 0] {
         return None;
     }
-    Some(&raw[HEAD_HEADER_BYTES..])
-}
-
-fn is_v5_resource_record(raw: &[u8]) -> bool {
-    inline_history_payload(raw).is_some_and(|body| body.len() >= 14 && &body[9..14] == b"NLHS\x05")
-}
-
-fn is_v6_resource_record(raw: &[u8]) -> bool {
-    const CURRENT_GENS: [u8; 12] = [4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0];
-    inline_history_payload(raw).is_some_and(|body| {
-        body.len() >= 26 && &body[9..14] == b"NLHS\x06" && body[14..26] == CURRENT_GENS
-    })
+    let body = &raw[HEAD_HEADER_BYTES..];
+    if body[0] != 1 || &body[9..13] != b"NLHS" {
+        return None;
+    }
+    let version = body[13];
+    let snap = gang_scheduler::Snapshot::decode(
+        &body[9..],
+        1,
+        Duration::from_hours(gang_scheduler::DEFAULT_HALF_LIFE_HOURS),
+    )
+    .ok()?;
+    Some((version, snap))
 }
 
 impl Upgrade<'_> {
@@ -2398,19 +2479,73 @@ mod tests {
 
     #[test]
     fn inline_history_envelope_distinguishes_v5_and_v6_records() {
+        assert!(!writes_v5_resource_history("gang 0.4.10").expect("0.4.10"));
+        assert!(writes_v5_resource_history("gang 0.4.11").expect("0.4.11"));
+        assert!(writes_v5_resource_history("gang 0.4.12").expect("0.4.12"));
+
         let mut head = vec![0_u8; 56];
         head[..4].copy_from_slice(b"GH01");
-        let mut v5 = head.clone();
-        v5.extend_from_slice(&[1, 0, 0, 0, 0, 0, 2, 163, 0]);
-        v5.extend_from_slice(b"NLHS\x05");
-        assert!(is_v5_resource_record(&v5));
-        assert!(!is_v6_resource_record(&v5));
 
+        // Build a real v6 record via ResourceSketch and verify decode + collect_upgraded_v6.
+        let mut sketch = gang_scheduler::ResourceSketch::with_shards(
+            gang_scheduler::Policy {
+                headroom_percent: 20,
+                cpu_reservation_percentile: gang_types::Percent::from_percent(95),
+                classes: Vec::new(),
+                reserve_cpu: true,
+                reserve_memory: true,
+                reserve_disk: true,
+                min_cpu_millicores: std::num::NonZeroU64::MIN.saturating_add(24),
+            },
+            gang_scheduler::Budget {
+                target: 4,
+                mnemonic: 4,
+                command: 4,
+                probation: 4,
+            },
+            Duration::from_hours(48),
+            Duration::from_hours(gang_scheduler::DEFAULT_HALF_LIFE_HOURS),
+            1,
+        );
+        let key = gang_scheduler::SketchKey::for_attempt(Some("//probe:p1"), Some("Run"), "");
+        let obs = gang_scheduler::Observation {
+            peak_memory_kb: 20_000,
+            cpu_millicores: Some(1_000),
+            peak_disk_kb: 1_000,
+            now_s: 1_000,
+            ..gang_scheduler::Observation::default()
+        };
+        sketch.observe(
+            key.clone(),
+            &obs,
+            &mut gang_scheduler::OperationPeaks::default(),
+        );
+        sketch.observe(key, &obs, &mut gang_scheduler::OperationPeaks::default());
         let mut v6 = head;
-        v6.extend_from_slice(&[1, 0, 0, 0, 0, 0, 2, 163, 0]);
-        v6.extend_from_slice(b"NLHS\x06");
-        v6.extend_from_slice(&[4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0]);
-        assert!(is_v6_resource_record(&v6));
-        assert!(!is_v5_resource_record(&v6));
+        v6.push(1);
+        v6.extend_from_slice(&172_800_u64.to_be_bytes());
+        v6.extend_from_slice(&sketch.encode_snapshot(1_000));
+
+        let (version, snap) = decode_inline_resource_snapshot(&v6).expect("v6 decode");
+        assert_eq!(version, 6);
+        assert_eq!(
+            snap.generations,
+            gang_scheduler::ResourceGenerations::CURRENT
+        );
+        assert_eq!(snap.entries[0].1.samples, 2);
+
+        let before_keys = BTreeSet::from(["k1".to_owned()]);
+        let before_v5 = BTreeMap::from([("k1".to_owned(), 1_u32)]);
+        let after = BTreeMap::from([("k1".to_owned(), v6.clone())]);
+        let migrated =
+            collect_upgraded_v6(true, &before_keys, &before_v5, &after).expect("merged v6 passes");
+        assert_eq!(migrated.len(), 1);
+
+        // Cold-overwritten v6 with samples == before_v5 must be rejected.
+        let same_count = BTreeMap::from([("k1".to_owned(), 2_u32)]);
+        assert!(collect_upgraded_v6(true, &before_keys, &same_count, &after).is_err());
+        // Extra duplicate key must be rejected.
+        let dup = BTreeMap::from([("k1".to_owned(), v6.clone()), ("k2".to_owned(), v6)]);
+        assert!(collect_upgraded_v6(true, &before_keys, &before_v5, &dup).is_err());
     }
 }

@@ -162,7 +162,7 @@ pub struct ActionsConfig {
     /// Age at which a retained resource sample counts half as much as a fresh one, in positive
     /// whole hours. Default: `24h`.
     #[worker_reads(
-        controller = "read only by the scheduler's resource sketches (gang-scheduler/src/sketch.rs:1126)"
+        controller = "read only by the scheduler's resource sketches (gang-scheduler/src/sketch.rs:1318)"
     )]
     pub history_half_life: HistoryHalfLife,
     /// Maximum target/mnemonic duration-cache keys, at least one. Default: 65536.

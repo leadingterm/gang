@@ -672,8 +672,22 @@ async fn assert_rollback_cold_start_and_preservation<D: ExpiringRecordPort + Lea
     v6_record: &LearnedHistory,
     started_ms: u64,
 ) -> TestResult {
-    // Phase 3: an older release seeing a newer snapshot version skips it (starts cold rather than
-    // interpreting weights as counts) and leaves the record intact when writing another key.
+    // Phase 3: real rollback controller lifecycle (`prepare` -> restore skips unread v6 ->
+    // `prepared(&[])` -> `activate` -> `flush(&[other])`) starts cold and preserves the v6 head
+    // via `LearnedHistoryStore::preserved`.
+    let raw_before = db
+        .get(&record_key, at(started_ms + 6_000))
+        .await?
+        .ok_or("v6 head missing before rollback write")?;
+    let mut rb_store = store();
+    let mut prepared = Vec::new();
+    rb_store
+        .prepare(db, at(started_ms + 6_000), &mut prepared)
+        .await?;
+    assert_eq!(prepared.len(), 1);
+    assert_eq!(prepared[0].key, record_key);
+    assert_eq!(&prepared[0].body[9..14], b"NLHS\x06");
+
     let mut future = v6_record.clone();
     future.body[13] = 7;
     let cold = source(2)?;
@@ -683,16 +697,16 @@ async fn assert_rollback_cold_start_and_preservation<D: ExpiringRecordPort + Lea
             .is_none(),
         "unknown future snapshot version must start cold rather than interpret weights"
     );
+    rb_store.prepared(&[]);
 
-    let raw_before = db
-        .get(&record_key, at(started_ms + 6_000))
-        .await?
-        .ok_or("v6 head missing before rollback write")?;
     let rb_lease = successor(db, v6_lease, started_ms + 6_000).await?;
+    rb_store
+        .activate(db, &rb_lease, at(started_ms + 7_000))
+        .await?;
     let other_key = SketchKey::for_attempt(Some("//pkg:rollback_other"), Some("Rustc"), "");
     let rolled_back = source(2)?;
     rolled_back.observe(&other_key, started_ms + 8_000);
-    store()
+    rb_store
         .flush(
             db,
             &rb_lease,

@@ -70,7 +70,6 @@ workspace_rust_library(
         "//crates/gang-postgres:gang_postgres",
         "//crates/gang-server:gang_server",
         "//crates/gang-sqlite:gang_sqlite",
-        "//crates/gang-scheduler:gang_scheduler",
     ],
     test_data = glob(
         [
@@ -120,6 +119,7 @@ workspace_rust_library(
         "//crates/gang-oidc:gang_oidc",
         "//crates/gang-os:gang_os",
         "//crates/gang-reapi:gang_reapi",
+        "//crates/gang-scheduler:gang_scheduler",
         "//crates/gang-spi:gang_spi",
         "//crates/gang-state:gang_state",
         "//crates/gang-testkit:gang_testkit",
