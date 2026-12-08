@@ -187,6 +187,17 @@ impl Pending {
         op.pending_block.map(|block| self.reason(block))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn scan_epoch(&self, fleet: usize) -> u64 {
+        self.scans.get(fleet).map_or(0, |scan| scan.epoch)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn current_scan_fleet(&self, op: &Operation) -> Option<usize> {
+        let stamp = op.pending_block?.scan?;
+        (self.scans.get(stamp.fleet)?.epoch == stamp.epoch).then_some(stamp.fleet)
+    }
+
     /// Records why `op` could not be placed, returning whether that is a different reason class
     /// from the last one reported for its wait in the queue. Clearing a block, as a promotion or
     /// a refit does, does not forget what was reported, and a reason that only went stale,

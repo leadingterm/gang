@@ -750,6 +750,30 @@ impl Scheduler {
         self.profiles.get(&operation)
     }
 
+    /// The live operations sharing `operation`'s history key, which a change to that history
+    /// refits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_siblings(&self, operation: OperationKey) -> impl Iterator<Item = OperationKey> {
+        self.profiles
+            .get(&operation)
+            .and_then(|profile| profile.history.key())
+            .and_then(|key| self.history_operations.get(key))
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    /// The live operations matching `fleet`'s declared properties, which a capacity change on
+    /// `fleet` refits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn matching_operations(&self, fleet: usize) -> impl Iterator<Item = OperationKey> + '_ {
+        self.matching_operations
+            .get(fleet)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
     /// Returns the cooperative handoff coordinator.
     #[must_use]
     pub const fn handoff(&self) -> &ControllerHandOff {

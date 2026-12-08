@@ -34,7 +34,7 @@ fn mixed_sizes_cost_little_idle_and_no_head_delay() {
     for seed in MIXED_SEEDS {
         let mut fleet = DrainFleet::mixed(seed);
         fleet.run_until(fleet.started_ms + 3 * 3_600_000);
-        fleet.sim.check_invariants_now("end of run");
+        fleet.sim.check_full("end of run");
         assert!(
             fleet.sim.scheduler.queue().is_empty(),
             "seed {seed}: all work started"

@@ -109,11 +109,7 @@ fn drain_handoff_attempts(sim: &mut Sim, seed: u64) {
                 continue;
             }
             let event = quiesce_event_for(phase, attempt_id, sim.wall_ms);
-            sim.capture_pre_workers();
-            let step_now = sim.now();
-            sim.effects.clear();
-            sim.scheduler
-                .on_worker(step_now, worker, event, &mut sim.effects);
+            sim.deliver_worker_event(worker, event, "handoff_drain_step", false);
             if phase == AttemptPhase::Running {
                 assert!(
                     !sim.effects.iter().any(|e| matches!(
@@ -132,7 +128,6 @@ fn drain_handoff_attempts(sim: &mut Sim, seed: u64) {
                     assert!(sim.scheduler.attempts().worker_attempts(*w).is_empty());
                 }
             }
-            sim.verify_effects("handoff_drain_step", false);
         }
         sim.check_invariants("handoff_drain_tick");
     }

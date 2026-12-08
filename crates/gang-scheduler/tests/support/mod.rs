@@ -21,12 +21,16 @@
     reason = "every test target compiles the whole harness and each uses a different part of it"
 )]
 
+mod incremental;
+
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
+
+use incremental::Incremental;
 
 use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, ScalingConfig, WholeKib};
@@ -271,15 +275,10 @@ impl SimMetrics {
 pub(crate) struct Sim {
     pub(crate) seed: u64,
     pub(crate) step: usize,
-    /// The full invariant set runs on every `invariant_every`-th event, and whenever a test asks
-    /// for it with [`Self::check_invariants_now`]. Every check compares persistent state with a
-    /// recomputation, so a violation stays until the next run; a scenario whose assertions do not
-    /// read the checks can trade their cadence for time.
-    pub(crate) invariant_every: u64,
-    invariant_events: u64,
     pub(crate) rng: Rng,
     pub(crate) catalog: FleetCatalog,
     pub(crate) scheduler: Scheduler,
+    pub(crate) inc: Incremental,
     pub(crate) tick_ms: u64,
     pub(crate) wall_ms: u64,
     pub(crate) effects: Effects,
@@ -364,14 +363,14 @@ impl Sim {
                 instances.push((fleet_idx, Arc::new(id)));
             }
         }
+        let inc = Incremental::new(&scheduler, catalog.len());
         Self {
             seed,
             step: 0,
-            invariant_every: 1,
-            invariant_events: 0,
             rng: Rng::from_seed(seed),
             catalog,
             scheduler,
+            inc,
             tick_ms: 1_000,
             wall_ms: INITIAL_WALL_MS,
             effects: Effects::with_capacity(64),
@@ -597,6 +596,9 @@ impl Sim {
         let now = self.now();
         self.effects.clear();
         let res = self.scheduler.register(now, reg, &mut self.effects);
+        if let Ok(worker) = res {
+            self.inc.dirty.workers.insert(worker);
+        }
         self.verify_effects("register", false);
         self.check_invariants("register");
         res
@@ -726,6 +728,7 @@ impl Sim {
         let result = self.scheduler.execute(now, req, &mut self.effects);
 
         if let Ok(op_key) = result {
+            self.inc.dirty.ops.insert(op_key);
             let is_new = self.admitted_set.insert(op_key);
             if is_new {
                 self.admitted_ops.push(op_key);
@@ -1112,6 +1115,7 @@ impl Sim {
         self.worker_lowered_mem.remove(&worker);
         self.metrics.worker_losses += 1;
         self.capture_pre_workers();
+        self.seed_worker_lost_before(worker);
         let now = self.now();
         self.effects.clear();
         self.scheduler
@@ -1133,6 +1137,7 @@ impl Sim {
         }
         let (key, name) = live[self.rng.range(live.len())].clone();
         self.capture_pre_workers();
+        self.seed_op_before(key);
         let now = self.now();
         self.effects.clear();
         match self.rng.range(3) {
@@ -1153,6 +1158,7 @@ impl Sim {
 
     pub(crate) fn cancel_operation(&mut self, operation: OperationKey) {
         self.capture_pre_workers();
+        self.seed_op_before(operation);
         self.effects.clear();
         self.scheduler
             .cancel(self.now(), operation, &mut self.effects);
@@ -1212,6 +1218,7 @@ impl Sim {
             .map(|(k, _)| k)
             .collect();
         if let Some(&worker) = workers.get(self.rng.range(workers.len().max(1))) {
+            self.inc.dirty.workers.insert(worker);
             self.scheduler
                 .on_worker(now, worker, WorkerEvent::GoingAway, &mut self.effects);
         }
@@ -1332,6 +1339,7 @@ impl Sim {
         self.metrics.timer_sweeps += 1;
         self.capture_pre_workers();
         let now = self.now();
+        self.seed_timer_before(now.tick);
         self.effects.clear();
         self.scheduler.on_timer(now, &mut self.effects);
         if let Some(next) = self.scheduler.next_deadline() {
@@ -1364,6 +1372,7 @@ impl Sim {
         check_now: bool,
     ) {
         self.capture_pre_workers();
+        self.seed_worker_event_before(worker, &event);
         let now = self.now();
         self.effects.clear();
         self.scheduler
@@ -1458,6 +1467,7 @@ impl Sim {
 
     pub(crate) fn verify_effects(&mut self, context: &str, allow_pre_capacity_change: bool) {
         self.step_releases = self.drain_headroom_events();
+        self.seed_from_effects();
         let effects_snapshot: Vec<Effect> = self.effects.as_slice().to_vec();
         for effect in effects_snapshot {
             match effect {
@@ -1768,14 +1778,9 @@ impl Sim {
         );
     }
 
-    pub(crate) fn check_invariants(&mut self, context: &str) {
-        self.invariant_events += 1;
-        if self.invariant_events.is_multiple_of(self.invariant_every) {
-            self.check_invariants_now(context);
-        }
-    }
-
-    pub(crate) fn check_invariants_now(&mut self, context: &str) {
+    /// Runs all ten full-state checks (including read-API projection parity and
+    /// `repair_pending_oldest`). Used at scenario checkpoints and as the oracle in `checker.rs`.
+    pub(crate) fn check_full(&mut self, context: &str) {
         self.check_distinct_pins(context);
         self.check_worker_ledgers(context);
         self.check_attempt_indices(context);
@@ -2462,6 +2467,7 @@ impl Sim {
         }
         assert_eq!(self.scheduler.next_deadline(), None);
         assert_eq!(self.scheduler.workers().worker_count(), 0);
+        self.check_full("quiesced");
     }
 }
 
@@ -2720,9 +2726,6 @@ pub(crate) const DRAIN_SEED: u64 = 97;
 pub(crate) const MIXED_HEADS: usize = 3;
 pub(crate) const SHARDS: usize = 24;
 pub(crate) const SHARD_MS: u64 = 600_000;
-/// `mixed` runs the invariants on every 16th event: its assertions read scheduling outcomes only,
-/// and `soak`, `cohort`, `headroom` and `heads` check every event.
-pub(crate) const MIXED_INVARIANT_EVERY: u64 = 16;
 pub(crate) const MIXED_ROUNDS: usize = 40;
 pub(crate) const COMPILES_PER_TEST: usize = 6;
 pub(crate) const COMPILE_MS: u64 = 60_000;
@@ -2949,7 +2952,6 @@ impl DrainFleet {
         let mut history = filler_history();
         history.extend(interactive_history());
         let mut fleet = Self::seeded(seed, &history);
-        fleet.sim.invariant_every = MIXED_INVARIANT_EVERY;
         fleet.jitter_permille = MIXED_JITTER_PERMILLE;
         fleet.fill_workers();
         for index in 0..MIXED_HEADS {
@@ -3426,8 +3428,10 @@ pub(crate) fn submit_backfill(
         .scheduler
         .execute(sim.now(), request, &mut sim.effects)
         .expect("candidate");
+    sim.inc.dirty.ops.insert(operation);
+    sim.seed_from_effects();
     assert!(!eligible_holder || !sim.effects.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation: key, backfill: Some(gang_scheduler::BackfillKind::Speculative { .. }), .. } if *key == operation)), "an eligible holder must not grant a lease");
-    sim.check_attempt_indices("backfill arrival");
+    sim.check_invariants("backfill arrival");
     operation
 }
 
