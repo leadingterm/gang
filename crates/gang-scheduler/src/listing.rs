@@ -217,7 +217,7 @@ mod tests {
                     },
                     max_inflight: None,
                     single_use: false,
-                    environment: None,
+                    environment: Some("host:test".parse().expect("identity")),
                     uuid_bytes: [seed; 16],
                 },
             )
@@ -243,7 +243,7 @@ mod tests {
                 target: Some(TargetLabel::try_new("//pkg:target").expect("target")),
                 mnemonic: Some(Mnemonic::try_new("Link").expect("mnemonic")),
                 candidates: FleetSet::try_from_indices([0]).expect("fleet"),
-                environment: None,
+                environment: "host:test".parse().expect("identity"),
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation: ActionResources {

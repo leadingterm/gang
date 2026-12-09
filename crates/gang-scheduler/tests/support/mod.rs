@@ -565,15 +565,15 @@ impl Sim {
 
     /// The rootfs a request pins, if any: one in three with varied capacity, sometimes to an
     /// identity no fleet serves any more, which admission refuses.
-    pub(crate) fn request_pin(&mut self) -> Option<&'static str> {
-        if !self.vary_capacity || !self.rng.chance(1, 3) {
-            return None;
+    pub(crate) fn request_pin(&mut self) -> &'static str {
+        if !self.vary_capacity {
+            return "host:sim";
         }
-        Some(match (self.rolled_out, self.rng.range(4)) {
+        match (self.rolled_out, self.rng.range(4)) {
             (_, 0) => "host:old",
             (true, 1 | 2) => "host:next",
             _ => "host:sim",
-        })
+        }
     }
 
     pub(crate) fn register_new_worker(
@@ -669,9 +669,8 @@ impl Sim {
         if self.rng.chance(1, 5) {
             props.insert(property::CPU_COUNT.to_owned(), "2".to_owned());
         }
-        if let Some(pin) = self.request_pin() {
-            props.insert(property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned());
-        }
+        let pin = self.request_pin();
+        props.insert(property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned());
 
         let target_id = self.rng.range(6);
         let target =
@@ -736,9 +735,7 @@ impl Sim {
                 if let Some(op) = self.scheduler.operations().get(op_key) {
                     self.op_initial_seq.insert(op_key, op.seq);
                     self.op_max_priority.insert(op_key, op.priority);
-                    if op.environment.is_some() {
-                        self.metrics.pinned_admits += 1;
-                    }
+                    self.metrics.pinned_admits += 1;
                 }
             } else {
                 self.metrics.dedups += 1;
@@ -812,7 +809,7 @@ impl Sim {
         let entry = QueueKey::new(op.priority, op.seq, op_key);
         let expected = expected_best_worker(
             &self.pre_workers,
-            op.environment.as_ref(),
+            &op.environment,
             op.candidates,
             op.reservation,
             entry,
@@ -1843,15 +1840,14 @@ impl Sim {
             if op.stage.is_terminal() {
                 continue;
             }
-            // A running pinned action is refitted to the fleets serving its rootfs when it
-            // requeues; every other live action follows them at once.
-            let follows = op.stage == OperationStage::Queued || op.environment.is_none();
+            // A running action is refitted to the fleets serving its rootfs when it requeues.
+            let follows = op.stage == OperationStage::Queued;
             if let Some(profile) = self.scheduler.profile(key).filter(|_| follows) {
                 let may_hold = candidate_fleets(
                     capacity.current(),
                     profile.admitted(
                         capacity.current(),
-                        op.environment.as_ref(),
+                        &op.environment,
                         self.scheduler.workers(),
                     ),
                     profile.memory_demand,
@@ -2534,7 +2530,7 @@ pub(crate) fn verify_exact_qos_weight(
 
 pub(crate) fn expected_best_worker(
     pre: &HashMap<WorkerKey, WorkerPreState>,
-    pin: Option<&ActionEnvironment>,
+    pin: &ActionEnvironment,
     candidates: FleetSet,
     reservation: ActionResources,
     entry: QueueKey,
@@ -2543,10 +2539,7 @@ pub(crate) fn expected_best_worker(
     for fleet in candidates {
         let mut best: Option<(WorkerKey, &WorkerPreState, bool)> = None;
         for (&key, state) in pre {
-            if state.fleet != fleet
-                || !state.available
-                || pin.is_some_and(|pin| state.environment.as_ref() != Some(pin))
-            {
+            if state.fleet != fleet || !state.available || state.environment.as_ref() != Some(pin) {
                 continue;
             }
             let other = held(fleet, key).filter(|&head| head != entry);
@@ -2604,9 +2597,15 @@ pub(crate) fn simple_request(
         name: OperationName::try_new(name).expect("op"),
         action_digest: Digest::from_bytes(digest),
         command_digest: format!("cmd-{name}"),
-        platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-            .into_iter()
-            .collect(),
+        platform_properties: [
+            (property::ISA.to_owned(), "x86-64".to_owned()),
+            (
+                property::ACTION_ENVIRONMENT.to_owned(),
+                "host:sim".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
         skip_cache_lookup: skip_cache,
         do_not_cache: false,
         source: SourceId::from_identity_str("ci:gate"),
@@ -2780,10 +2779,7 @@ pub(crate) fn drainable(worker: &Worker, op: &Operation) -> bool {
             || (!worker.is_single_use_exhausted() && worker.inflight_attempts == 0))
         && !worker.has_disk_hold()
         && op.candidates.contains(worker.fleet)
-        && op
-            .environment
-            .as_ref()
-            .is_none_or(|pin| worker.environment() == Some(pin))
+        && worker.environment() == Some(&op.environment)
         && op.reservation.cpu_millicores <= capacity.cpu_millicores
         && op.reservation.memory <= capacity.memory
         && op.reservation.disk <= capacity.disk
@@ -2796,10 +2792,7 @@ pub(crate) fn fits_now(worker: &Worker, op: &Operation) -> bool {
     let free = worker.ledger.free();
     worker.is_available_for_dispatch()
         && op.candidates.contains(worker.fleet)
-        && op
-            .environment
-            .as_ref()
-            .is_none_or(|pin| worker.environment() == Some(pin))
+        && worker.environment() == Some(&op.environment)
         && op.reservation.cpu_millicores <= free.cpu_millicores
         && op.reservation.memory <= free.memory
         && op.reservation.disk <= free.disk

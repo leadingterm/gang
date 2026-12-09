@@ -413,17 +413,15 @@ impl ContentStore for StubContentStore {
 #[derive(Debug)]
 pub struct StubActionStore {
     number: u32,
-    environment: String,
     entries: Mutex<BTreeMap<Digest, bytes::Bytes>>,
 }
 
 impl StubActionStore {
     /// Creates an empty tagged action store.
     #[must_use]
-    pub fn new(number: u32, environment: &gang_types::EnvironmentName) -> Self {
+    pub fn new(number: u32) -> Self {
         Self {
             number,
-            environment: environment.as_str().to_owned(),
             entries: Mutex::new(BTreeMap::new()),
         }
     }
@@ -432,12 +430,6 @@ impl StubActionStore {
     #[must_use]
     pub const fn number(&self) -> u32 {
         self.number
-    }
-
-    /// The environment this action store was opened for.
-    #[must_use]
-    pub fn environment(&self) -> &str {
-        &self.environment
     }
 }
 
@@ -483,11 +475,8 @@ macro_rules! cache_plugin {
                 Ok(StubContentStore::new(self.number))
             }
 
-            fn action_store(
-                &self,
-                environment: &gang_types::EnvironmentName,
-            ) -> Result<Self::Actions, PortError> {
-                Ok(StubActionStore::new(self.number, environment))
+            fn action_store(&self) -> Result<Self::Actions, PortError> {
+                Ok(StubActionStore::new(self.number))
             }
 
             fn worker_access(&self) -> StoreAccess {
@@ -633,7 +622,7 @@ impl SchedulerPort for Stub {
         into.observed_capacity.clear();
         let candidates = FleetSet::prefix(1).map_err(PortError::backend)?;
         into.queued.push(QueuedDemand {
-            environment: None,
+            environment: "host:test".parse().map_err(PortError::backend)?,
             source: None,
             candidates,
             resources: ActionResources::default(),

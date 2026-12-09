@@ -4,8 +4,8 @@ use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_types::{
-    BoundedBytes, BoundedDuration, EnvironmentName, HeadroomPercent, NANOS_PER_SECOND,
-    NonZeroBytes, NonZeroDuration, Percent, WorkerReads,
+    BoundedBytes, BoundedDuration, HeadroomPercent, NANOS_PER_SECOND, NonZeroBytes,
+    NonZeroDuration, Percent, WorkerReads,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -138,10 +138,6 @@ pub type QueuedLogInterval = BoundedDuration<NANOS_PER_SECOND, 10, 86_400>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct ActionsConfig {
-    /// Server-owned action-cache environment version. Default: `default/1` (existing warm cache).
-    /// Bump only when action-visible software changes, never for security-only image rebuilds.
-    #[worker_reads(worker)]
-    pub environment: EnvironmentName,
     /// Percentage added to the selected CPU statistic and memory/disk peaks for learning,
     /// and to measured peaks for resource escalation. Default: 20.
     #[worker_reads(
@@ -262,7 +258,6 @@ impl ActionsConfig {
 impl Default for ActionsConfig {
     fn default() -> Self {
         Self {
-            environment: EnvironmentName::default(),
             reservation_headroom_percent: HeadroomPercent::from_percent(20),
             cpu_reservation_percentile: Percent::from_percent(50),
             history_window: HistoryWindow::from_units(7),
@@ -315,7 +310,6 @@ mod tests {
                 "actions.disk.pressure_poll_interval",
                 "actions.disk.sample_interval",
                 "actions.disk.soft_samples",
-                "actions.environment",
                 "actions.kill_grace",
                 "actions.memory.enforcement",
                 "actions.memory.headroom_percent",

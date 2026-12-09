@@ -21,10 +21,7 @@ impl CacheStorePort for FakeCache {
         Ok(MemoryContentStore::new())
     }
 
-    fn action_store(
-        &self,
-        _environment: &gang_types::EnvironmentName,
-    ) -> Result<Self::Actions, PortError> {
+    fn action_store(&self) -> Result<Self::Actions, PortError> {
         Ok(MemoryActionStore::new())
     }
 

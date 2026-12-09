@@ -1333,13 +1333,14 @@ impl Sim {
             if op.stage.is_terminal() {
                 continue;
             }
-            let follows = op.stage == OperationStage::Queued || op.environment.is_none();
+            // A running action is refitted to the fleets serving its rootfs when it requeues.
+            let follows = op.stage == OperationStage::Queued;
             if let Some(profile) = self.scheduler.profile(key).filter(|_| follows) {
                 let may_hold = candidate_fleets(
                     capacity.current(),
                     profile.admitted(
                         capacity.current(),
-                        op.environment.as_ref(),
+                        &op.environment,
                         self.scheduler.workers(),
                     ),
                     profile.memory_demand,

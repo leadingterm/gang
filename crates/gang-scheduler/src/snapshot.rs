@@ -337,7 +337,7 @@ mod tests {
                 target: Some(TargetLabel::try_new("//app:bin").expect("target")),
                 mnemonic: Some(Mnemonic::try_new("Rustc").expect("mnemonic")),
                 candidates: FleetSet::try_from_indices([0, 1]).expect("fleets"),
-                environment: None,
+                environment: "host:test".parse().expect("identity"),
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation: ActionResources {

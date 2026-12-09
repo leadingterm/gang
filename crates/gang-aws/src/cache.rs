@@ -101,10 +101,10 @@ impl S3Cache {
         S3ContentStore::new(Arc::clone(&self.backend))
     }
 
-    /// Opens an [`S3ActionStore`] scoped to `environment` in this cache's S3 bucket.
+    /// Opens an [`S3ActionStore`] in this cache's S3 bucket.
     #[must_use]
-    pub fn s3_action_store(&self, environment: &gang_types::EnvironmentName) -> S3ActionStore {
-        S3ActionStore::new(Arc::clone(&self.backend), environment)
+    pub fn s3_action_store(&self) -> S3ActionStore {
+        S3ActionStore::new(Arc::clone(&self.backend))
     }
 
     /// A cache that measures the bucket through `client` and reads `clock`.
@@ -175,11 +175,8 @@ impl CacheStorePort for S3Cache {
         self.backend.flush_cache().await
     }
 
-    fn action_store(
-        &self,
-        environment: &gang_types::EnvironmentName,
-    ) -> Result<Self::Actions, PortError> {
-        Ok(self.s3_action_store(environment))
+    fn action_store(&self) -> Result<Self::Actions, PortError> {
+        Ok(self.s3_action_store())
     }
 
     /// The workers open the S3 stores with their own credentials.
@@ -230,7 +227,7 @@ mod tests {
         let cache = S3Cache::build(serde_json::from_value(base_config())?, &context())?;
         assert_eq!(cache.worker_access(), StoreAccess::Direct);
         let _content: S3ContentStore = cache.content_store()?;
-        let _actions: S3ActionStore = cache.action_store(&gang_types::EnvironmentName::default())?;
+        let _actions: S3ActionStore = cache.action_store()?;
         Ok(())
     }
 

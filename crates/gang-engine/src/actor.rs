@@ -782,6 +782,7 @@ struct ControllerActor<C> {
     dispatch_segments: Counter<u64>,
     scan_entries: Counter<u64>,
     cpu_starved_samples: Counter<u64>,
+    admission_refusals: Counter<u64>,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
     backfill_fence_refused: Counter<u64>,
@@ -835,6 +836,13 @@ fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuati
     }
 }
 
+fn dispatch_segments_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
+    meter
+        .u64_counter("gang.scheduler.dispatch.segment")
+        .with_description("Dispatches by the part of the queue scan that found them")
+        .build()
+}
+
 /// Queued entries the dispatch scans evaluated, by scan segment and by how the evaluation ended.
 fn scan_entries_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
     meter
@@ -851,6 +859,13 @@ fn cpu_starved_samples_counter(meter: &opentelemetry::metrics::Meter) -> Counter
         .with_description(
             "Naturally exited attempts whose CPU sample was skipped because co-residents starved them below their assigned reservation",
         )
+        .build()
+}
+
+fn admission_refusals_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
+    meter
+        .u64_counter("gang.scheduler.admission.refusals")
+        .with_description("Requests admission refused because no fleet accepts them, by reason")
         .build()
 }
 
@@ -922,12 +937,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
             pending_repair_due: None,
             pending_repaired: None,
             metrics_interval: runtime.metrics_interval.into(),
-            dispatch_segments: meter
-                .u64_counter("gang.scheduler.dispatch.segment")
-                .with_description("Dispatches by the part of the queue scan that found them")
-                .build(),
+            dispatch_segments: dispatch_segments_counter(&meter),
             scan_entries: scan_entries_counter(&meter),
             cpu_starved_samples: cpu_starved_samples_counter(&meter),
+            admission_refusals: admission_refusals_counter(&meter),
             backfill_assignments: meter
                 .u64_counter("gang.scheduler.backfill.assignments")
                 .build(),
@@ -1744,6 +1757,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 let _ = reply.send(Ok(watch));
             }
             Err(err) => {
+                if let ExecuteError::Admission(AdmissionError::Refused(refusal)) = &err {
+                    self.admission_refusals
+                        .add(1, &[KeyValue::new("reason", refusal.reason())]);
+                }
                 let _ = reply.send(Err(err));
             }
         }
@@ -3004,9 +3021,15 @@ mod tests {
             name: test_operation_name(name),
             action_digest: Digest::from_bytes(name.as_bytes()),
             command_digest: "command".to_owned(),
-            platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-                .into_iter()
-                .collect(),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (
+                    property::ACTION_ENVIRONMENT.to_owned(),
+                    "host:test".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
             skip_cache_lookup: true,
             do_not_cache: true,
             source: SourceId::from_identity_str("test:client"),

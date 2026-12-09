@@ -991,9 +991,15 @@ mod tests {
             name: crate::actor::test_operation_name(name),
             action_digest: Digest::from_bytes(digest_seed),
             command_digest: format!("cmd-{name}"),
-            platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-                .into_iter()
-                .collect(),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (
+                    property::ACTION_ENVIRONMENT.to_owned(),
+                    "host:test".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("github-actions:alice"),
@@ -3452,5 +3458,111 @@ mod tests {
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn admission_refusals_are_counted_by_typed_reason() {
+        use gang_scheduler::AdmissionError;
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exports = Exports::default();
+        let provider = exports.provider();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let runtime = ControllerRuntime {
+            meter: provider.meter("gang.scheduler"),
+            ..crate::actor::test_runtime()
+        };
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            clock,
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            runtime,
+        );
+
+        let request = |name: &str, properties: BTreeMap<String, String>| {
+            let mut req = exec_req(name, name.as_bytes(), 100);
+            req.platform_properties = properties;
+            ExecuteSpec::new(req)
+        };
+
+        let unpinned = handle
+            .execute(request(
+                "operations/unpinned",
+                BTreeMap::from([("ISA".to_owned(), "x86-64".to_owned())]),
+            ))
+            .await
+            .expect_err("unpinned refused");
+        assert!(matches!(
+            unpinned,
+            ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
+                gang_types::Refusal::Unpinned
+            )))
+        ));
+
+        let unknown_identity = handle
+            .execute(request(
+                "operations/unknown",
+                BTreeMap::from([
+                    ("ISA".to_owned(), "x86-64".to_owned()),
+                    (
+                        gang_types::property::ACTION_ENVIRONMENT.to_owned(),
+                        "host:retired".to_owned(),
+                    ),
+                ]),
+            ))
+            .await
+            .expect_err("unknown identity refused");
+        assert!(matches!(
+            unknown_identity,
+            ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
+                gang_types::Refusal::Environment { .. }
+            )))
+        ));
+
+        let invalid_identity = handle
+            .execute(request(
+                "operations/invalid",
+                BTreeMap::from([
+                    ("ISA".to_owned(), "x86-64".to_owned()),
+                    (
+                        gang_types::property::ACTION_ENVIRONMENT.to_owned(),
+                        "identity-roots-v1".to_owned(),
+                    ),
+                ]),
+            ))
+            .await
+            .expect_err("legacy label refused as invalid");
+        assert!(matches!(
+            invalid_identity,
+            ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
+                gang_types::Refusal::InvalidEnvironment { .. }
+            )))
+        ));
+
+        provider.force_flush().expect("flush");
+        let refusals = |reason: &str| {
+            exports
+                .0
+                .lock()
+                .iter()
+                .flatten()
+                .filter(|point| {
+                    point.name == "gang.scheduler.admission.refusals"
+                        && point.attributes.get("reason").map(String::as_str) == Some(reason)
+                })
+                .map(|point| match point.value {
+                    Reading::Count(count) => count,
+                    Reading::Seconds(_) => 0,
+                })
+                .sum::<u64>()
+        };
+        assert_eq!(refusals("unpinned"), 1);
+        assert_eq!(refusals("unknown_identity"), 1);
+        assert_eq!(refusals("invalid_identity"), 1);
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+        let _ = provider.shutdown();
     }
 }

@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use gang_config::ActionsConfig;
 use gang_types::{
-    ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
-    FleetSet, Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
+    ActionEnvironment, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog, FleetSet,
+    Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
@@ -92,7 +92,7 @@ impl ActionProfile {
     pub fn admitted(
         &self,
         catalog: &FleetCatalog,
-        pin: Option<&ActionEnvironment>,
+        pin: &ActionEnvironment,
         workers: &WorkerRegistry,
     ) -> FleetSet {
         admitted_fleets(catalog, self.matching, self.floors, pin, workers)
@@ -111,13 +111,11 @@ fn admitted_fleets(
     catalog: &FleetCatalog,
     matching: FleetSet,
     floors: ClientFloors,
-    pin: Option<&ActionEnvironment>,
+    pin: &ActionEnvironment,
     workers: &WorkerRegistry,
 ) -> FleetSet {
     let eligible = eligible_fleets(catalog, matching, floors);
-    pin.map_or(eligible, |pin| {
-        Servable::new(workers).fleets_serving(pin, eligible)
-    })
+    Servable::new(workers).fleets_serving(pin, eligible)
 }
 
 fn eligible_fleets(catalog: &FleetCatalog, matching: FleetSet, floors: ClientFloors) -> FleetSet {
@@ -230,8 +228,7 @@ pub fn admit_action(
     );
 
     let matching = catalog.accepting(|key| validated.selectors.get(key).map(String::as_str));
-    let pin = environment.as_ref();
-    let admitted = admitted_fleets(catalog, matching, validated.floors, pin, workers);
+    let admitted = admitted_fleets(catalog, matching, validated.floors, &environment, workers);
     let candidates = fleets_holding(
         catalog,
         admitted,
@@ -316,13 +313,14 @@ pub fn admit_action(
 /// The request's validated properties, restricted to the candidate fleets that serve its rootfs
 /// pin, and the pin.
 ///
-/// A pin none of the request's candidate fleets serves is refused here, naming what is served,
-/// instead of waiting for a worker that cannot come; a malformed pin is invalid.
+/// A request without a pin, or with one that is not an identity, is refused here; so is a pin
+/// none of the request's candidate fleets serves, naming what is served, instead of waiting for
+/// a worker that cannot come.
 fn validated_request(
     request: &AdmissionRequest,
     catalog: &FleetCatalog,
     servable: Servable<'_>,
-) -> Result<(ValidatedProperties, Option<ActionEnvironment>), Refusal> {
+) -> Result<(ValidatedProperties, ActionEnvironment), Refusal> {
     let validate = |serving| {
         validate_properties(
             catalog,
@@ -333,9 +331,12 @@ fn validated_request(
             serving,
         )
     };
-    let Some(pin) = requested_environment(&request.platform_properties)? else {
-        return Ok((validate(catalog.all_fleets())?, None));
-    };
+    let pin = ActionEnvironment::pinned(
+        request
+            .platform_properties
+            .get(property::ACTION_ENVIRONMENT)
+            .map(String::as_str),
+    )?;
     let unrestricted = validate(catalog.all_fleets())?;
     let serving = servable.fleets_serving(&pin, unrestricted.candidates);
     if serving.is_empty() {
@@ -344,24 +345,7 @@ fn validated_request(
             offered: servable.offered(unrestricted.candidates),
         });
     }
-    Ok((validate(serving)?, Some(pin)))
-}
-
-/// The rootfs identity `properties` pins, if any.
-///
-/// The legacy label of the previous release's clients is no pin.
-fn requested_environment(
-    properties: &BTreeMap<String, String>,
-) -> Result<Option<ActionEnvironment>, Refusal> {
-    match ActionPin::classify(
-        properties
-            .get(property::ACTION_ENVIRONMENT)
-            .map(String::as_str),
-    ) {
-        ActionPin::Absent | ActionPin::Legacy => Ok(None),
-        ActionPin::Pinned(environment) => Ok(Some(environment)),
-        ActionPin::Malformed(requested) => Err(Refusal::InvalidEnvironment { requested }),
-    }
+    Ok((validate(serving)?, pin))
 }
 
 fn operation_platform_key(properties: &BTreeMap<String, String>) -> String {
@@ -434,6 +418,19 @@ mod tests {
         .expect("catalog")
     }
 
+    /// The properties of a request for the test fleet, pinned to the rootfs it serves.
+    fn pinned_properties() -> BTreeMap<String, String> {
+        [
+            (property::ISA.to_owned(), "x86-64".to_owned()),
+            (
+                property::ACTION_ENVIRONMENT.to_owned(),
+                "host:test".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     fn sketch() -> ResourceSketch {
         ResourceSketch::with_shards(
             Policy {
@@ -469,9 +466,7 @@ mod tests {
             name: OperationName::try_new("operations/op1").expect("name"),
             action_digest: Digest::from_bytes(b"action-1"),
             command_digest: "cmd-1".to_owned(),
-            platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-                .into_iter()
-                .collect(),
+            platform_properties: pinned_properties(),
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("local:alice"),
@@ -482,7 +477,7 @@ mod tests {
             initial_watchers: 1,
         };
 
-        let workers = WorkerRegistry::default();
+        let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
         let context = context(&actions, &cap, &workers);
         let out1 = admit_action(req1, now(1), &context, idle, &mut sk, &mut ops, &mut queue)
             .expect("admit 1");
@@ -510,15 +505,7 @@ mod tests {
             name: OperationName::try_new("operations/op2").expect("name"),
             action_digest: Digest::from_bytes(b"action-1"),
             command_digest: "cmd-1".to_owned(),
-            platform_properties: [
-                (property::ISA.to_owned(), "x86-64".to_owned()),
-                (
-                    property::ACTION_ENVIRONMENT.to_owned(),
-                    property::LEGACY_ACTION_ENVIRONMENT.to_owned(),
-                ),
-            ]
-            .into_iter()
-            .collect(),
+            platform_properties: pinned_properties(),
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("local:bob"),
@@ -559,8 +546,7 @@ mod tests {
                 (Some((property::CPU_COUNT, "8")), 8_000),
                 (Some((property::CPU_MILLICORES, "6000")), 6_000),
             ] {
-                let mut properties =
-                    BTreeMap::from([(property::ISA.to_owned(), "x86-64".to_owned())]);
+                let mut properties = pinned_properties();
                 if let Some((key, value)) = floor {
                     properties.insert(key.to_owned(), value.to_owned());
                 }
@@ -580,7 +566,7 @@ mod tests {
                 };
                 let mut ops = Operations::new();
                 let mut queue = OperationQueue::new(1).expect("queue");
-                let workers = WorkerRegistry::default();
+                let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
                 let outcome = admit_action(
                     request,
                     now(1),
@@ -634,6 +620,23 @@ mod tests {
         }
     }
 
+    fn admit_request(request: AdmissionRequest) -> Result<AdmissionOutcome, AdmissionError> {
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
+        let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
+        let actions = ActionsConfig::default();
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        admit_action(
+            request,
+            now(1),
+            &context(&actions, &cap, &workers),
+            idle,
+            &mut sketch(),
+            &mut ops,
+            &mut queue,
+        )
+    }
+
     fn admit_pin(pin: &str) -> Result<AdmissionOutcome, AdmissionError> {
         let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
@@ -668,10 +671,24 @@ mod tests {
     }
 
     #[test]
-    fn the_legacy_label_is_no_pin() {
+    fn a_request_without_a_pin_is_refused_with_the_fix() {
+        let mut request = pinned("operations/unpinned", "host:test");
+        request
+            .platform_properties
+            .remove(property::ACTION_ENVIRONMENT);
+        let Err(AdmissionError::Refused(refusal)) = admit_request(request) else {
+            panic!("an unpinned request was admitted");
+        };
+        assert_eq!(refusal, Refusal::Unpinned);
+        assert!(gang_types::Fix::fix(&refusal).is_some_and(|fix| fix.contains("gang setup")));
+    }
+
+    #[test]
+    fn the_v0_4_10_cache_label_is_a_malformed_pin() {
         assert!(matches!(
-            admit_pin(property::LEGACY_ACTION_ENVIRONMENT),
-            Ok(AdmissionOutcome::Inserted { .. })
+            admit_pin("identity-roots-v1"),
+            Err(AdmissionError::Refused(Refusal::InvalidEnvironment { requested }))
+                if requested == "identity-roots-v1"
         ));
     }
 
@@ -687,8 +704,9 @@ mod tests {
             name: OperationName::try_new("operations/bad").expect("name"),
             action_digest: Digest::from_bytes(b"bad"),
             command_digest: "bad".to_owned(),
-            platform_properties: [("unknown".to_owned(), "1".to_owned())]
+            platform_properties: pinned_properties()
                 .into_iter()
+                .chain([("unknown".to_owned(), "1".to_owned())])
                 .collect(),
             skip_cache_lookup: false,
             do_not_cache: false,
@@ -700,7 +718,7 @@ mod tests {
             initial_watchers: 1,
         };
 
-        let workers = WorkerRegistry::default();
+        let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
         let context = context(&actions, &cap, &workers);
         let err = admit_action(req, now(1), &context, idle, &mut sk, &mut ops, &mut queue)
             .expect_err("refused");

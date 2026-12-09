@@ -22,13 +22,10 @@ pub const NETWORK: &str = "network";
 pub const SUPPORTS_WORKERS: &str = "supports-workers";
 /// The worker rootfs identity an action is pinned to: a content digest or a `host:` assertion.
 ///
-/// A platform property is part of the action's `Command`, so a pin is part of its action key. A
-/// pinned action runs only on workers that report exactly that identity; an action without it
-/// runs on any worker of an accepting fleet.
+/// A platform property is part of the action's `Command`, so a pin is part of its action key. Every
+/// action carries it and runs only on workers that report exactly that identity; admission refuses
+/// an action without it.
 pub const ACTION_ENVIRONMENT: &str = "gang_action_environment";
-/// The value a v0.4.10 monorepo client sends as [`ACTION_ENVIRONMENT`]: a cache label, not an
-/// identity. It is treated as no pin, for v0.4.11 only (ADR-68).
-pub const LEGACY_ACTION_ENVIRONMENT: &str = "identity-roots-v1";
 /// The worker's Gang package version, used only by the scheduler.
 pub const GANG_VERSION: &str = "gang_version";
 

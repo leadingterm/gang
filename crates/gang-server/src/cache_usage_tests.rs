@@ -52,10 +52,7 @@ impl CacheStorePort for ScriptedCache {
         Err(PortError::unavailable("not used"))
     }
 
-    fn action_store(
-        &self,
-        _environment: &gang_types::EnvironmentName,
-    ) -> Result<Self::Actions, PortError> {
+    fn action_store(&self) -> Result<Self::Actions, PortError> {
         Err(PortError::unavailable("not used"))
     }
 

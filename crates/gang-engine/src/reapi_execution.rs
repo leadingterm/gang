@@ -36,8 +36,8 @@ use gang_scheduler::{
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
-    ActionPin, Digest, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName, SourceId,
-    TargetLabel,
+    ActionEnvironment, Digest, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName,
+    SourceId, TargetLabel,
 };
 use opentelemetry::Context as OtelContext;
 use opentelemetry::baggage::BaggageExt as _;
@@ -358,18 +358,19 @@ fn extract_platform_properties(
     Ok(properties)
 }
 
-/// The [`ActionPin`] of the action stored at `action_digest`, from its platform or, when that is
-/// empty, its command's.
+/// The rootfs the action stored at `action_digest` is pinned to, from its platform or, when that
+/// is empty, its command's.
 ///
 /// # Errors
 ///
 /// `FAILED_PRECONDITION` when the action or its command is absent or undecodable, so the caller
 /// cannot tell whether it is pinned; `INVALID_ARGUMENT` when the action and command disagree on
-/// the pin; the status of a failed read otherwise.
+/// the pin, when it is missing or when it is not an identity; the status of a failed read
+/// otherwise.
 pub(crate) async fn action_pin<C: ContentStore>(
     content: &C,
     action_digest: Digest,
-) -> Result<ActionPin, Status> {
+) -> Result<ActionEnvironment, Status> {
     let unreadable = |what: &str| {
         Status::failed_precondition(format!(
             "the {what} of action {action_digest} is missing or malformed, so whether it is pinned to a rootfs cannot be told"
@@ -389,11 +390,12 @@ pub(crate) async fn action_pin<C: ContentStore>(
         .and_then(|bytes| Command::decode(bytes.as_ref()).ok())
         .ok_or_else(|| unreadable("command"))?;
     let properties = extract_platform_properties(&action, &command)?;
-    Ok(ActionPin::classify(
+    ActionEnvironment::pinned(
         properties
             .get(gang_types::property::ACTION_ENVIRONMENT)
             .map(String::as_str),
-    ))
+    )
+    .map_err(|refusal| refusal_status(&refusal.to_string(), &refusal))
 }
 
 async fn read_optional_blob<C: ContentStore>(
@@ -1229,10 +1231,16 @@ mod tests {
             timeout: timeout_secs.map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
             do_not_cache,
             platform: Some(Platform {
-                properties: vec![Property {
-                    name: property::ISA.to_owned(),
-                    value: isa.to_owned(),
-                }],
+                properties: vec![
+                    Property {
+                        name: property::ISA.to_owned(),
+                        value: isa.to_owned(),
+                    },
+                    Property {
+                        name: property::ACTION_ENVIRONMENT.to_owned(),
+                        value: "host:test".to_owned(),
+                    },
+                ],
             }),
             ..Default::default()
         };

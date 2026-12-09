@@ -2142,6 +2142,14 @@ mod tests {
         let action = Action {
             command_digest: Some(to_proto(&cmd_digest)?),
             input_root_digest: Some(to_proto(&dir_digest)?),
+            platform: Some(gang_reapi::build::bazel::remote::execution::v2::Platform {
+                properties: vec![
+                    gang_reapi::build::bazel::remote::execution::v2::platform::Property {
+                        name: gang_types::property::ACTION_ENVIRONMENT.to_owned(),
+                        value: "host:test".to_owned(),
+                    },
+                ],
+            }),
             ..Default::default()
         };
         let action_bytes = Bytes::from(action.encode_to_vec());
@@ -2753,9 +2761,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
+            let actions = Arc::new(MemoryActionStore::new());
             let stores = ControllerStores {
                 content: Arc::new(MemoryContentStore::new()),
-                actions: Arc::new(MemoryActionStore::new()),
+                actions: Arc::clone(&actions),
                 uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
             };
             let (stop, stopped) = oneshot::channel();
@@ -2778,6 +2787,18 @@ mod tests {
             assert!(capabilities.cache_capabilities.is_some());
             assert!(capabilities.execution_capabilities.is_none());
             let action = seed_action_via_bytestream(channel.clone()).await?;
+            actions
+                .put(
+                    action,
+                    Bytes::from(
+                        ActionResult {
+                            exit_code: 17,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ),
+                )
+                .await?;
             assert_cache_batch_and_ac_roundtrip(channel.clone(), action).await?;
             let error = ExecutionClient::new(channel.clone())
                 .execute(ExecuteRequest::default())
@@ -2839,15 +2860,18 @@ mod tests {
             bytes
         );
         let mut ac = ActionCacheClient::new(channel);
-        ac.update_action_result(UpdateActionResultRequest {
-            action_digest: Some(to_proto(&action)?),
-            action_result: Some(ActionResult {
-                exit_code: 17,
+        let denied = ac
+            .update_action_result(UpdateActionResultRequest {
+                action_digest: Some(to_proto(&action)?),
+                action_result: Some(ActionResult {
+                    exit_code: 17,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await?;
+            })
+            .await
+            .expect_err("clients cannot write results for pinned actions");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         assert_eq!(
             ac.get_action_result(GetActionResultRequest {
                 action_digest: Some(to_proto(&action)?),

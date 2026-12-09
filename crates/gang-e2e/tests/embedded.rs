@@ -1574,11 +1574,28 @@ fn build_action_with(
     build_action_platforms(Some(platform_properties), platform_properties, env)
 }
 
+/// Builds an action with exact platform properties, without inserting a default rootfs pin.
+fn build_unpinned_action(
+    platform_properties: &[(&str, &str)],
+) -> Result<TestAction, Box<dyn Error>> {
+    build_action_platforms_inner(Some(platform_properties), platform_properties, &[], false)
+}
+
 #[allow(deprecated)]
 fn build_action_platforms(
     action_properties: Option<&[(&str, &str)]>,
     command_properties: &[(&str, &str)],
     env: &[(&str, &str)],
+) -> Result<TestAction, Box<dyn Error>> {
+    build_action_platforms_inner(action_properties, command_properties, env, true)
+}
+
+#[allow(deprecated)]
+fn build_action_platforms_inner(
+    action_properties: Option<&[(&str, &str)]>,
+    command_properties: &[(&str, &str)],
+    env: &[(&str, &str)],
+    default_pin: bool,
 ) -> Result<TestAction, Box<dyn Error>> {
     let input = HELLO.to_vec();
     let input_digest = digest_of(&input)?;
@@ -1598,9 +1615,10 @@ fn build_action_platforms(
             .iter()
             .copied()
             .chain(
-                (!properties
-                    .iter()
-                    .any(|(name, _)| *name == gang_types::property::ACTION_ENVIRONMENT))
+                (default_pin
+                    && !properties
+                        .iter()
+                        .any(|(name, _)| *name == gang_types::property::ACTION_ENVIRONMENT))
                 .then_some((gang_types::property::ACTION_ENVIRONMENT, "host:test")),
             )
             .map(|(name, value)| platform::Property {
@@ -1959,88 +1977,89 @@ async fn pinned_results_come_only_from_workers_and_the_pin_cannot_be_dropped() -
 }
 
 /// A pin on a rootfs nothing serves is refused with a precondition naming what is served and
-/// the fix, never queued; the previous release's legacy label is no pin.
+/// the fix, never queued; missing pins and the retired v0.4.10 label are invalid arguments; and
+/// valid pinned actions execute and disallow client `ActionCache` writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pin_nothing_serves_is_a_precondition_and_the_legacy_label_is_no_pin() -> TestResult {
+async fn a_pin_nothing_serves_is_a_precondition_and_unpinned_or_legacy_actions_are_refused()
+-> TestResult {
     let scratch = tempfile::tempdir()?;
     let mut harness = Harness::start().await?;
     harness.add_worker(WorkerPaths::new(scratch.path(), "worker"), default_fleet()?)?;
     let channel = public_channel(harness.public_port).await?;
+
     let retired = build_action(&[
         ("ISA", "x86-64"),
         (gang_types::property::ACTION_ENVIRONMENT, "host:retired"),
     ])?;
-    let retired_digest = retired.digest.clone();
     upload_blobs(&channel, retired.blobs).await?;
     let status = ExecutionClient::new(channel.clone())
         .execute(ExecuteRequest {
-            instance_name: String::new(),
             skip_cache_lookup: true,
-            action_digest: Some(retired_digest),
+            action_digest: Some(retired.digest),
             ..Default::default()
         })
         .await
         .expect_err("a retired rootfs is refused");
     assert_eq!(status.code(), Code::FailedPrecondition);
-    assert!(
-        status.message().contains("gang setup"),
-        "{}",
-        status.message()
-    );
+    assert!(status.message().contains("gang setup"), "{status}");
     let detail = gang_reapi::google::rpc::Status::decode(status.details())?;
     assert!(
         detail
             .details
             .iter()
             .any(|any| any.type_url
-                == <gang_reapi::google::rpc::ErrorInfo as prost::Name>::type_url()),
-        "the refusal carries an ErrorInfo"
+                == <gang_reapi::google::rpc::ErrorInfo as prost::Name>::type_url())
     );
 
-    let legacy = build_action(&[
+    for action in [
+        build_unpinned_action(&[("ISA", "x86-64")])?,
+        build_action(&[
+            ("ISA", "x86-64"),
+            (
+                gang_types::property::ACTION_ENVIRONMENT,
+                "identity-roots-v1",
+            ),
+        ])?,
+    ] {
+        upload_blobs(&channel, action.blobs).await?;
+        let exec = ExecutionClient::new(channel.clone())
+            .execute(ExecuteRequest {
+                skip_cache_lookup: true,
+                action_digest: Some(action.digest.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("unpinned or legacy-labeled action is refused");
+        assert_eq!(exec.code(), Code::InvalidArgument);
+        assert!(exec.message().contains("gang setup"), "{exec}");
+        let ac = ActionCacheClient::new(channel.clone())
+            .update_action_result(UpdateActionResultRequest {
+                action_digest: Some(action.digest),
+                action_result: Some(ActionResult::default()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("ActionCache write guard rejects missing or legacy pins");
+        assert_eq!(ac.code(), Code::InvalidArgument);
+        assert!(ac.message().contains("gang setup"), "{ac}");
+    }
+
+    let pinned = build_action(&[
         ("ISA", "x86-64"),
-        (
-            gang_types::property::ACTION_ENVIRONMENT,
-            gang_types::property::LEGACY_ACTION_ENVIRONMENT,
-        ),
+        (gang_types::property::ACTION_ENVIRONMENT, "host:test"),
     ])?;
-    let legacy_digest = legacy.digest.clone();
-    upload_blobs(&channel, legacy.blobs).await?;
-    assert_eq!(
-        run_action(&channel, &legacy_digest)
-            .await?
-            .result
-            .ok_or("no result")?
-            .exit_code,
-        0,
-        "the previous release's clients keep working"
-    );
-    assert_eq!(
-        cached_result(&channel, &legacy_digest).await?.exit_code,
-        0,
-        "the legacy label keys an ordinary cacheable action"
-    );
-    ActionCacheClient::new(channel.clone())
+    upload_blobs(&channel, pinned.blobs).await?;
+    let result = run_action(&channel, &pinned.digest).await?.result;
+    assert_eq!(result.ok_or("no result")?.exit_code, 0);
+    let ac = ActionCacheClient::new(channel)
         .update_action_result(UpdateActionResultRequest {
-            action_digest: Some(legacy_digest.clone()),
+            action_digest: Some(pinned.digest),
             action_result: Some(ActionResult::default()),
             ..Default::default()
         })
         .await
-        .expect("the legacy label is unpinned, so a client may upload its result as in v0.4.10");
-    let replay = ExecutionClient::new(channel)
-        .execute(ExecuteRequest {
-            instance_name: String::new(),
-            skip_cache_lookup: false,
-            action_digest: Some(legacy_digest),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
-    assert!(
-        await_response(replay).await?.cached_result,
-        "an unpinned action is answered from the cache without running"
-    );
+        .expect_err("clients cannot write results for pinned actions");
+    assert_eq!(ac.code(), Code::PermissionDenied);
     Ok(())
 }
 
@@ -2694,9 +2713,9 @@ fn spoofed_platform_cases() -> [PlatformCase<'static>; 4] {
                 ("cpu_count", "2"),
                 ("memory_kb", "16384"),
                 ("network", "requested"),
-                ("gang_action_environment", "identity-roots-v1"),
+                ("gang_action_environment", "host:test"),
             ]),
-            &[("gang_action_environment", "identity-roots-v1")],
+            &[("gang_action_environment", "host:test")],
             "2",
             "requested",
         ),

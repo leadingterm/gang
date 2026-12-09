@@ -1054,28 +1054,6 @@ fn unknown_generation_does_not_trigger_replacement() -> TestResult {
 }
 
 #[test]
-fn mismatched_and_unknown_workers_supply_capacity_without_early_draining() -> TestResult {
-    for environment in [Some("host:old".parse()?), None] {
-        let mut policy = policy()?;
-        policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
-        let mut h = Harness::with_policy(policy);
-        h.settle_term()?;
-        serve(&mut h, "local-1", secs(60))?;
-        h.snapshot.workers[0].environment = environment;
-        h.queue(X86, 1)?;
-        for _ in 0..2 {
-            let steps = h.run();
-            assert!(!steps.iter().any(|step| matches!(
-                step.action,
-                Action::StartDrain { .. } | Action::Terminate { .. } | Action::ScaleOut { .. }
-            )));
-            assert_eq!(h.outlook(X86)?.expected_wait, Some(Duration::ZERO));
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn pinned_demand_scales_out_instead_of_queueing_behind_workers_on_another_rootfs() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(4).unwrap())?;
@@ -1097,22 +1075,16 @@ fn pinned_demand_scales_out_instead_of_queueing_behind_workers_on_another_rootfs
     Ok(())
 }
 
-/// The purchases of one pass: fleet, from, to and cause of each scale-out.
-type Purchases = Vec<(usize, u32, u32, NeedCause)>;
-
-/// The purchases of a fleet whose queued demand is `pin`-ned or not, then of the same fleet after
-/// the instances it bought are launched and still booting.
-fn purchases_while_booting(pin: Option<&str>) -> TestResult<Vec<Purchases>> {
+#[test]
+fn pinned_demand_stops_buying_once_matching_instances_are_booting() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(0, NonZeroU32::MIN.saturating_add(7))?;
     let mut h = Harness::with_policy(policy);
     h.settle_term()?;
-    match pin {
-        Some(pin) => h.queue_pinned(X86, 3, pin)?,
-        None => h.queue(X86, 3)?,
-    }
-    let mut passes = vec![purchases(&h.run())];
-    let bought = passes[0].iter().map(|(_, _, to, _)| *to).max().unwrap_or(0);
+    h.queue_pinned(X86, 3, "host:test")?;
+    let first = purchases(&h.run());
+    assert!(!first.is_empty(), "the demand buys instances: {first:?}");
+    let bought = first.iter().map(|(_, _, to, _)| *to).max().unwrap_or(0);
     for index in 0..bought {
         h.launch(
             X86,
@@ -1121,24 +1093,13 @@ fn purchases_while_booting(pin: Option<&str>) -> TestResult<Vec<Purchases>> {
             secs(1),
         )?;
     }
-    for _ in 0..3 {
-        passes.push(purchases(&h.run()));
+    for pass in 0..3 {
+        let follow = purchases(&h.run());
+        assert!(
+            follow.is_empty(),
+            "pass {pass}: instances still booting the fleet's rootfs cover the pinned demand: {follow:?}"
+        );
     }
-    Ok(passes)
-}
-
-#[test]
-fn pinned_demand_is_bought_for_as_unpinned_demand_is_while_instances_boot() -> TestResult {
-    let unpinned = purchases_while_booting(None)?;
-    assert!(
-        !unpinned[0].is_empty(),
-        "the demand buys instances: {unpinned:?}"
-    );
-    assert_eq!(
-        purchases_while_booting(Some("host:test"))?,
-        unpinned,
-        "instances still booting the fleet's rootfs supply pinned work as they supply unpinned"
-    );
     Ok(())
 }
 
@@ -1285,21 +1246,9 @@ fn work_pinned_to_an_old_rootfs_waits_for_its_workers_instead_of_scaling_out() -
 }
 
 #[test]
-fn unpinned_demand_and_current_rootfs_workers_still_supply_capacity() -> TestResult {
+fn matching_rootfs_workers_supply_capacity_without_scaling_out() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(4).unwrap())?;
-    // Unpinned work runs on a worker of another rootfs, so that worker is supply for it.
-    let mut h = Harness::with_policy(policy.clone());
-    h.settle_term()?;
-    serve(&mut h, "old", secs(60))?;
-    h.snapshot.workers[0].environment = Some("host:old".parse()?);
-    h.queue(X86, 1)?;
-    assert!(
-        !h.run()
-            .iter()
-            .any(|step| matches!(step.action, Action::ScaleOut { .. }))
-    );
-    // Pinned work runs on a worker that reports the fleet's rootfs.
     let mut h = Harness::with_policy(policy);
     h.settle_term()?;
     serve(&mut h, "current", secs(60))?;

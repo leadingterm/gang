@@ -302,12 +302,10 @@ async fn serve_proxy(
                 domain: "cache",
                 source,
             })?),
-            actions: Arc::new(cache.action_store(&config.actions.environment).map_err(
-                |source| MainError::Plugin {
-                    domain: "cache",
-                    source,
-                },
-            )?),
+            actions: Arc::new(cache.action_store().map_err(|source| MainError::Plugin {
+                domain: "cache",
+                source,
+            })?),
             uploads: Arc::new(cache.upload_session_store().map_err(|source| {
                 MainError::Plugin {
                     domain: "cache",

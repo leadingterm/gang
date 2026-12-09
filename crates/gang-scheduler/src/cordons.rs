@@ -533,7 +533,7 @@ mod tests {
                     },
                     max_inflight: None,
                     single_use: false,
-                    environment: None,
+                    environment: Some("host:test".parse().expect("identity")),
                     uuid_bytes: [seed; 16],
                 },
             )
