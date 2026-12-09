@@ -79,7 +79,7 @@ jobs:
   lint-checks:
     if: github.event_name == 'merge_group'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,10 +92,11 @@ jobs:
           cache-job: linux-x86_64
           restore-only: 'true'
       - name: Lint
-        # Portable lint includes the real Git/Bazel selector regression fixtures. Its groups run
-        # concurrently: 96-130 s on this runner with or without a Bazel baseline (7 runs), against
-        # 188-283 s when run one after another. 5 minutes is 2.3 times the slowest of those.
-        timeout-minutes: 5
+        # Portable lint runs its groups concurrently (96-169 s normally), plus cold Bazel repository
+        # fetches (e.g. zig_config, measured up to 489 s when ziglang.org is throttled) when the
+        # promoted baseline drops repository archives under its byte cap. 15 minutes covers slow
+        # upstream fetches while catching a hang well before the 25-minute job cap.
+        timeout-minutes: 15
         run: tools/lint.sh --portable
       - name: Export the Bazel working set
         uses: ./.github/actions/save-bazel-cache

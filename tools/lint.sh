@@ -65,36 +65,62 @@ portable_static() (
 
 # run_concurrently FUNCTION...: runs each function in its own subshell at once, then prints each one's
 # output and duration in argument order. A function stops at its first failing command; every
-# function runs to the end, and the exit status is nonzero when any of them failed. Call it as a plain
-# command: bash ignores `set -e` under `if`, `||` and `&&`, which would let a group run past a failure.
-run_concurrently() (
+# function runs to the end, and the exit status is nonzero when any of them failed. On INT/TERM it
+# flushes every unprinted group's log (and marks still-running groups) before exiting so a step
+# timeout never hides which group stalled. Call it as a plain command: bash ignores `set -e` under
+# `if`, `||` and `&&`, which would let a group run past a failure.
+run_concurrently() {
   if (( $# == 0 )); then
     echo 'no lint groups to run' >&2
-    exit 1
+    return 1
   fi
+  local logs failed index group
+  local -a groups=("$@") pids=()
+  local printed=0
   logs=$(mktemp -d)
+  flush_on_signal() {
+    local code=$1 signal=$2 idx g
+    trap - EXIT INT TERM
+    for ((idx = printed; idx < ${#groups[@]}; idx += 1)); do
+      g=${groups[idx]}
+      if [[ ! -e $logs/$g.done ]] && (( idx < ${#pids[@]} )); then
+        kill -TERM "${pids[idx]}" 2>/dev/null || true
+      fi
+      if [[ -s $logs/$g ]]; then
+        cat "$logs/$g"
+      fi
+      if [[ ! -e $logs/$g.done ]]; then
+        echo "lint group ${g#portable_}: interrupted by $signal"
+      fi
+    done
+    rm -rf "$logs"
+    exit "$code"
+  }
   trap 'rm -rf "$logs"' EXIT
-  pids=()
-  for group in "$@"; do
+  trap 'flush_on_signal 130 INT' INT
+  trap 'flush_on_signal 143 TERM' TERM
+  for group in "${groups[@]}"; do
     (
       SECONDS=0
       set +e
       (set -e; "$group")
       status=$?
       echo "lint group ${group#portable_}: ${SECONDS} s, exit $status"
+      : >"$logs/$group.done"
       exit "$status"
     ) >"$logs/$group" 2>&1 &
     pids+=($!)
   done
   failed=0
-  index=0
-  for group in "$@"; do
+  for ((index = 0; index < ${#groups[@]}; index += 1)); do
     wait "${pids[index]}" || failed=1
-    ((index += 1))
-    cat "$logs/$group"
+    cat "$logs/${groups[index]}"
+    printed=$((index + 1))
   done
-  exit "$failed"
-)
+  trap - EXIT INT TERM
+  rm -rf "$logs"
+  return "$failed"
+}
 
 # Prints the name of every `portable_*` function, one per line: each is one group, so adding one adds
 # its checks to the run. `declare -F` is a builtin of every bash; `compgen` is missing from the devShell's.
