@@ -43,7 +43,7 @@ for job in linux-x86_64-shards linux-arm64-checks; do
   JOB="$job" yq -i 'del(.jobs[strenv(JOB)].needs)' "$fixture"
   expect failure "$job depends on the workspace seed" "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
   reset_fixtures
-  JOB="$job" yq -i '(.jobs[strenv(JOB)].steps[] | select(.name == "Restore the same-attempt workspace seed") | .run) = "true"' "$fixture"
+  JOB="$job" yq -i '(.jobs[strenv(JOB)].steps[] | select(.name == "Restore the workspace seed") | .run) = "true"' "$fixture"
   expect failure "$job must use the shared seed installer" "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 done
 critical=(nix-vm vfs-linux-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build darwin-check macos e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
@@ -406,8 +406,8 @@ reset_fixtures
 yq -i '(.jobs.binary.steps[] | select(.name == "Run binary preflight") | .run) = "true"' "$pr_fixture"
 expect failure 'binary must execute preflight command' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
-yq -i 'del(.jobs.binary.steps[] | select(.with.name // "" | test("^preflight-workspace-")))' "$pr_fixture"
-expect failure 'binary must export the same-attempt workspace seed' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
+yq -i 'del(.jobs.binary.steps[] | select(.with.name // "" | test("^preflight-workspace$")))' "$pr_fixture"
+expect failure 'binary must export the workspace seed' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i '.jobs.dependencies.strategy.matrix.seed = ["aws-ec2"]' "$pr_fixture"
 expect failure 'PR must build all cold seeds' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
@@ -421,8 +421,8 @@ reset_fixtures
 yq -i '(.jobs.binary.steps[] | select(.with.pattern // "" | test("^preflight-dependencies-aws-")) | .with."run-id") = 1' "$pr_fixture"
 expect failure 'binary must not restore dependencies from another run' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
-yq -i '(.jobs.preflight.steps[] | select(.with.name // "" | test("^preflight-workspace-")) | .with.name) = "preflight-workspace-1"' "$pr_fixture"
-expect failure 'PR checks must not restore workspace from another attempt' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
+yq -i '(.jobs.preflight.steps[] | select(.with.name // "" | test("^preflight-workspace$")) | .with.name) = "preflight-workspace-1"' "$pr_fixture"
+expect failure 'PR checks must restore exactly the workspace seed the binary exports' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i '.jobs.preflight.if = "true"' "$pr_fixture"
 expect failure 'preflight must be PR-only' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
