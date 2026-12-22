@@ -32,6 +32,8 @@ pub(crate) struct InstanceObservation {
     pub(crate) ordered_at: Option<Tick>,
     /// Whether a worker has ever been observed on this instance in this term.
     pub(crate) connected: bool,
+    /// Whether the instance's orphaning was already weighed as a failed start.
+    pub(crate) failure_weighed: bool,
     /// First observation of an owned cordon or an all-draining refresh gap.
     pub(crate) draining_since: Option<Tick>,
 }
@@ -153,13 +155,14 @@ impl Observations {
         }
     }
 
-    /// Records only the first worker observation, including excluded pre-term instances.
+    /// Records only the first worker observation, including excluded pre-term instances, and
+    /// returns whether this is it.
     pub(crate) fn observe_connection(
         &mut self,
         fleet: usize,
         id: &InstanceId,
         sample: Option<Duration>,
-    ) {
+    ) -> bool {
         let first =
             self.instances[fleet].touch(id, self.epoch, InstanceObservation::default, |held| {
                 let first = !held.connected;
@@ -169,6 +172,16 @@ impl Observations {
         if first && let Some(sample) = sample {
             self.readiness[fleet].sample(sample);
         }
+        first
+    }
+
+    /// Weighs the orphaning of `id` once and returns whether it is a failed start: no worker
+    /// registered on the instance, and it was not weighed before.
+    pub(crate) fn weigh_failed_start(&mut self, fleet: usize, id: &InstanceId) -> bool {
+        self.instances[fleet].touch(id, self.epoch, InstanceObservation::default, |held| {
+            let weighed = std::mem::replace(&mut held.failure_weighed, true);
+            !weighed && !held.connected
+        })
     }
 
     pub(crate) fn readiness(&self, fleet: usize) -> Option<Duration> {

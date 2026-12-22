@@ -8,7 +8,7 @@ use gang_config::FleetPolicy;
 use gang_spi::{FleetSupply, LaunchTemplateVersion};
 use gang_types::InstanceId;
 
-use crate::Demand;
+use crate::{Demand, StartupHold};
 
 /// The connected workers and in-service unconnected instances of a fleet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +74,9 @@ pub struct FleetPass {
     pub handover_protected: Vec<gang_types::InstanceId>,
     /// The leader's observed rollout progress, when generation is known.
     pub rollout: Option<FleetRollout>,
+    /// Why the fleet buys at a reduced pace because its new instances never served; written by
+    /// the pass.
+    pub startup: Option<StartupHold>,
 }
 
 /// Observed progress towards a fleet's provider launch generation.
@@ -121,6 +124,13 @@ impl FleetPass {
             past_boot_grace: Vec::new(),
             handover_protected: Vec::new(),
             rollout: None,
+            startup: None,
         }
+    }
+
+    /// Whether the instances the fleet requests beyond those that exist will not arrive: the
+    /// provider failed to launch them, or a hold on the fleet allows at most a probe.
+    pub(crate) fn supply_blocked(&self) -> bool {
+        self.supply.launch_failure.is_some() || self.startup.is_some()
     }
 }

@@ -1,5 +1,6 @@
 mod episodes;
 mod rate_history;
+mod startup;
 mod work_aware;
 
 use std::num::NonZeroU32;
