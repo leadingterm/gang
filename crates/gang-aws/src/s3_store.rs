@@ -636,6 +636,20 @@ pub struct S3ContentStore {
     backend: Arc<S3Backend>,
     prefix: String,
     small: Option<Arc<SmallBlobCache>>,
+    /// Misses of the small-blob cache in flight, one S3 read per blob however many callers ask.
+    small_fills: Arc<SingleFlight<Digest, SmallFill>>,
+}
+
+/// The outcome of one coalesced fill of the small-blob cache.
+#[derive(Debug, Clone)]
+enum SmallFill {
+    /// The whole blob, now in the cache.
+    Filled(Bytes),
+    /// S3 does not have the blob.
+    Absent,
+    /// The fill did not produce the whole blob (an error, a chunked object); each caller reads it
+    /// for itself and sees its own error.
+    Unfilled,
 }
 
 impl S3ContentStore {
@@ -645,6 +659,7 @@ impl S3ContentStore {
             backend,
             prefix,
             small: None,
+            small_fills: Arc::new(SingleFlight::new()),
         }
     }
 
@@ -681,12 +696,46 @@ impl S3ContentStore {
         &self,
         digest: Digest,
         range: ByteRange,
-        cache: &SmallBlobCache,
+        cache: &Arc<SmallBlobCache>,
         now: Timestamp,
     ) -> Result<Option<BlobStream>, PortError> {
         if let Some(bytes) = cache.get(&digest, now) {
             return slice_small(&bytes, range).map(Some);
         }
+        // The fill runs on its own task: a caller that gives up (a worker that hedged to S3) must
+        // not stop the read that warms the cache for the next one.
+        let store = self.clone();
+        let filling = Arc::clone(cache);
+        let fill = self
+            .small_fills
+            .run_detached(digest, move || async move {
+                match store
+                    .read_small_uncoalesced(digest, ByteRange::FULL, &filling, now)
+                    .await
+                {
+                    Ok(Some(stream)) => match stream.collect().await {
+                        Ok(bytes) => SmallFill::Filled(bytes),
+                        Err(_) => SmallFill::Unfilled,
+                    },
+                    Ok(None) => SmallFill::Absent,
+                    Err(_) => SmallFill::Unfilled,
+                }
+            })
+            .await;
+        match fill {
+            SmallFill::Filled(bytes) => slice_small(&bytes, range).map(Some),
+            SmallFill::Absent => Ok(None),
+            SmallFill::Unfilled => self.read_small_uncoalesced(digest, range, cache, now).await,
+        }
+    }
+
+    async fn read_small_uncoalesced(
+        &self,
+        digest: Digest,
+        range: ByteRange,
+        cache: &SmallBlobCache,
+        now: Timestamp,
+    ) -> Result<Option<BlobStream>, PortError> {
         let key = self.key(digest);
         let generation = self.backend.existence.generation();
         let Some(output) = self.get_full_blob(digest, &key).await? else {
@@ -1415,6 +1464,12 @@ impl ContentStore for S3ContentStore {
 
     fn knows_present(&self, digest: &Digest) -> bool {
         self.cached_present(digest, self.backend.clock.wall())
+    }
+
+    fn small_blob_limit(&self) -> u64 {
+        self.small
+            .as_ref()
+            .map_or(0, |cache| cache.largest_admitted())
     }
 
     async fn find_missing(
@@ -4778,6 +4833,62 @@ mod tests {
                 clock.wall()
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_advertised_small_blob_limit_is_what_the_controller_cache_admits() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        for (tuning, controller_admits) in [
+            (json!({}), 256 * 1024),
+            (
+                json!({"small_blob_cache_bytes": "4MiB", "small_blob_max_bytes": "2MiB"}),
+                2 * 1024 * 1024,
+            ),
+            (json!({"small_blob_cache_bytes": "0B"}), 0),
+            (json!({"small_blob_max_bytes": "0B"}), 0),
+        ] {
+            let cache = make_cache(&fake, Arc::clone(&clock), json!({"tuning": tuning})).await?;
+            assert_eq!(
+                cache.controller_content_store()?.small_blob_limit(),
+                controller_admits,
+                "{tuning}"
+            );
+            assert_eq!(
+                cache.content_store()?.small_blob_limit(),
+                0,
+                "a worker's own store keeps no small blobs: {tuning}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_of_the_small_cache_share_one_s3_read() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"chunking": "none"})).await?;
+        let bytes = Bytes::from(vec![9; 4096]);
+        let digest = Digest::from_bytes(&bytes);
+        cache
+            .content_store()?
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        // A controller that restarted: it has the blob in S3 and nothing in its cache.
+        let cold = cache.controller_content_store()?;
+        let before = fake.state.lock().get_requests;
+
+        let reads = futures::future::join_all((0..20).map(|_| cold.read(digest, ByteRange::FULL)));
+        for read in reads.await {
+            assert_eq!(read?.ok_or("missing")?.collect().await?, bytes);
+        }
+
+        assert_eq!(
+            fake.state.lock().get_requests - before,
+            1,
+            "twenty callers, one GET"
+        );
         Ok(())
     }
 

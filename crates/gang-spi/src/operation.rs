@@ -138,6 +138,11 @@ pub struct InputHydration {
     pub remote_blobs: u64,
     /// Logical bytes read remotely.
     pub remote_bytes: u64,
+    /// Number of blobs the controller served from its small-blob cache, not counted in
+    /// `remote_blobs`.
+    pub relayed_blobs: u64,
+    /// Logical bytes of the relayed blobs.
+    pub relayed_bytes: u64,
     /// Source used for the remote reads.
     pub source: InputSource,
 }

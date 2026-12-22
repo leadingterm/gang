@@ -9,6 +9,8 @@ mod any;
 mod cache_frame;
 mod cache_limit;
 mod capacity_mismatch;
+#[cfg(test)]
+mod cas_fixture;
 mod config;
 mod controller;
 mod engine;

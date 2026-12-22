@@ -4665,6 +4665,8 @@ mod tests {
             local_bytes: 42,
             remote_blobs: 0,
             remote_bytes: 0,
+            relayed_blobs: 0,
+            relayed_bytes: 0,
             source: gang_spi::InputSource::Unknown,
         };
         actor.clock.advance(Duration::from_millis(20));

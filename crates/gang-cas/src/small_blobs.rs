@@ -64,9 +64,18 @@ impl SmallBlobCache {
     /// Whether a blob can be admitted.
     #[must_use]
     pub const fn admits(&self, size: u64) -> bool {
-        size > 0
-            && size <= self.max_blob_bytes
-            && size <= self.capacity_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES)
+        size > 0 && size <= self.largest_admitted()
+    }
+
+    /// The largest blob [`Self::admits`] accepts; zero when the cache admits nothing.
+    #[must_use]
+    pub const fn largest_admitted(&self) -> u64 {
+        let fits = self.capacity_bytes.saturating_sub(ENTRY_OVERHEAD_BYTES);
+        if self.max_blob_bytes < fits {
+            self.max_blob_bytes
+        } else {
+            fits
+        }
     }
 
     /// Returns a fresh entry, updating its recency.

@@ -11,11 +11,14 @@ mod flight;
 mod layout;
 mod lru;
 mod pins;
+mod relay;
 mod remote;
 mod resource;
 mod scratch;
 mod small_blobs;
 mod stats;
+#[cfg(test)]
+mod testing;
 mod tiered;
 mod trees;
 
@@ -36,6 +39,7 @@ pub use layout::{
 };
 pub use lru::{BlobMode, CacheKey, EvictedEntry, InsertOutcome, PinKind, SHARD_COUNT, ShardedLru};
 pub use pins::CasPin;
+pub use relay::{RELAY_HEDGE_DELAY, RELAY_MAX_IN_FLIGHT, Relay};
 pub use remote::{RemoteCas, RemoteCasConfig};
 pub use resource::{ResourceName, ResourceNameError};
 pub use scratch::{
@@ -44,5 +48,5 @@ pub use scratch::{
 };
 pub use small_blobs::{SmallBlobCache, SmallBlobStats};
 pub use stats::CasStats;
-pub use tiered::{FetchOutcome, OwnedInput, ReadStats, Tiered};
+pub use tiered::{FetchOutcome, OwnedInput, RELAYED_READS_PER_ATTEMPT, ReadStats, Tiered};
 pub use trees::{EvictedTree, TreeCache, TreeCacheConfig, TreeLease};

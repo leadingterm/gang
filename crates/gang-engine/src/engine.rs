@@ -1161,7 +1161,11 @@ fn build_controller_routes<
         .layer(axum::middleware::from_fn(cache_limit::retain_payload));
     let worker_svc = WorkerGrpcService::with_clock(
         handle.clone(),
-        WorkerServiceConfig::from_worker_timeout(NonZeroDuration::from(config.worker_timeout)),
+        WorkerServiceConfig::from_worker_timeout(NonZeroDuration::from(config.worker_timeout))
+            .with_small_blob_max_bytes(relayable_blob_limit(
+                spec.stores.content.small_blob_limit(),
+                config.http2.max_message_size.get().get(),
+            )),
         Arc::clone(&spec.clock),
     )
     .into_server()
@@ -1181,6 +1185,19 @@ fn build_controller_routes<
             leader: worker_leader,
         },
         bytestream_shutdowns,
+    )
+}
+
+/// The largest blob a worker may be told to read through this controller: one `BatchReadBlobs`
+/// response carries the blob and its framing, and must fit this server's message limit and the
+/// 4 MiB a gRPC client decodes by default, whatever the store keeps in memory.
+fn relayable_blob_limit(store_limit: u64, max_message_size: u64) -> u64 {
+    const FRAMING: u64 = 64 * 1024;
+    const CLIENT_DECODE_LIMIT: u64 = 4 * 1024 * 1024;
+    store_limit.min(
+        max_message_size
+            .min(CLIENT_DECODE_LIMIT)
+            .saturating_sub(FRAMING),
     )
 }
 
@@ -2890,5 +2907,15 @@ mod tests {
             u64::try_from(data.len())?
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_worker_is_never_told_to_relay_a_blob_no_message_can_carry() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(relayable_blob_limit(256 * 1024, 4 * MIB), 256 * 1024);
+        assert_eq!(relayable_blob_limit(8 * MIB, 64 * MIB), 4 * MIB - 64 * 1024);
+        assert_eq!(relayable_blob_limit(8 * MIB, 2 * MIB), 2 * MIB - 64 * 1024);
+        assert_eq!(relayable_blob_limit(0, 4 * MIB), 0);
+        assert_eq!(relayable_blob_limit(MIB, 0), 0);
     }
 }

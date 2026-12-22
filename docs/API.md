@@ -823,14 +823,14 @@ Pass the returned `nextPageToken` as `pageToken` with the same filter to request
     "finishedAt": "2026-12-02T21:08:03.300Z",
     "phases": {"queuedMillis": 1000, "inputFetchMillis": 300, "executingMillis": 62000},
     "outcome": {"kind": "deadline"},
-    "inputFetch": {"localBlobs": 3, "localBytes": 5900, "remoteBlobs": 2, "remoteBytes": 4200, "source": "direct"}
+    "inputFetch": {"localBlobs": 3, "localBytes": 5900, "remoteBlobs": 2, "remoteBytes": 4200, "relayedBlobs": 7, "relayedBytes": 31000, "source": "direct"}
   }]
 }
 ```
 
 The `OperationAttribution` singleton is a child of the REAPI long-running operation. Use the UUID from the operation name printed by Bazel, even when that name has an instance prefix. The response has canonical `name` (`operations/{operation}/attribution`), `actionDigest`, `queuedAt`, optional `build`, `target`, `mnemonic` and `completedAt`, `attempts`, and `discardedAttempts`. Omitted `completedAt` means the operation is still live.
 
-Each finished attempt reports `id`, `worker`, `dispatchedAt`, optional `acceptedAt`, `finishedAt`, `phases`, `outcome`, and optional `inputFetch`. `phases` has the measured durations in milliseconds: `queuedMillis`, `inputFetchMillis`, `executingMillis`, and `outputUploadMillis`. Unmeasured phases are omitted. `outcome.kind` is `exitCode`, `deadline`, `cancelled`, `resourceLimit`, `infrastructure`, `workerLost`, or `ackTimeout`. The `code` field is the process exit code for `exitCode` or the canonical gRPC code for `infrastructure`. `inputFetch` contains local and remote blob and byte counts and the `source` (`unknown`, `direct`, or `controller`). Neither raw statuses nor action inputs or outputs are exposed by this route.
+Each finished attempt reports `id`, `worker`, `dispatchedAt`, optional `acceptedAt`, `finishedAt`, `phases`, `outcome`, and optional `inputFetch`. `phases` has the measured durations in milliseconds: `queuedMillis`, `inputFetchMillis`, `executingMillis`, and `outputUploadMillis`. Unmeasured phases are omitted. `outcome.kind` is `exitCode`, `deadline`, `cancelled`, `resourceLimit`, `infrastructure`, `workerLost`, or `ackTimeout`. The `code` field is the process exit code for `exitCode` or the canonical gRPC code for `infrastructure`. `inputFetch` contains local and remote blob and byte counts, the `source` (`unknown`, `direct`, or `controller`), and `relayedBlobs` and `relayedBytes`: the blobs a direct worker got from the controller's small-blob cache instead of reading the store, which `remoteBlobs` and `remoteBytes` do not include (absent from controllers before 0.4.15). Neither raw statuses nor action inputs or outputs are exposed by this route.
 
 The leader answers this route. The same in-memory retention policy applies to this lookup and REAPI `WaitExecution`. A well-formed name not held by the controller returns HTTP 404 `OPERATION_ATTRIBUTION_NOT_FOUND` with the `operationAttribution` metadata key. Authorization precedes lookup; a restart clears retained operations. See [retention semantics](SPECIFICATION.md#operation-retention).
 

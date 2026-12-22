@@ -274,6 +274,13 @@ pub struct InputFetchStats {
     /// Remote source used by this worker.
     #[prost(enumeration = "InputFetchSource", tag = "6")]
     pub remote_source: i32,
+    /// Of the remote reads, blobs the controller served from its small-blob cache instead of the
+    /// worker reading the store directly; counted in neither `remote_blobs` nor `local_blobs`.
+    #[prost(uint64, tag = "7")]
+    pub relayed_blobs: u64,
+    /// Logical size of the relayed reads.
+    #[prost(uint64, tag = "8")]
+    pub relayed_bytes: u64,
 }
 impl ::prost::Name for InputFetchStats {
     const NAME: &'static str = "InputFetchStats";
@@ -499,6 +506,11 @@ pub struct Registered {
     /// Lease epoch of this controller; absent on controllers without retirement support.
     #[prost(uint64, optional, tag = "3")]
     pub leader_epoch: ::core::option::Option<u64>,
+    /// Largest blob in bytes this controller serves from its small-blob cache; zero when it keeps
+    /// none. A worker with direct store access reads blobs up to this size through the controller
+    /// first. Absent (zero) from controllers that predate the field.
+    #[prost(uint64, tag = "4")]
+    pub small_blob_max_bytes: u64,
 }
 impl ::prost::Name for Registered {
     const NAME: &'static str = "Registered";

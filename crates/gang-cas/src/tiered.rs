@@ -1,9 +1,11 @@
 //! Tiered fast/slow [`ContentStore`] composition with verified local and owned publication.
 
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -24,6 +26,7 @@ use vfs_store::{
 use crate::disk::{Charge, DiskCas, WriteOutcome};
 use crate::lru::{BlobMode, CacheKey};
 use crate::pins::CasPin;
+use crate::relay::{Relay, Route};
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const READ_CHUNK_SIZE_U64: u64 = 64 * 1024;
@@ -46,6 +49,18 @@ pub enum FetchOutcome {
     Missing,
 }
 
+/// The most blobs one attempt has relayed through the controller; its later reads go to the store.
+/// The relay exists for the serial chain of a tree's directory levels and the few new files at its
+/// end, where one trip per blob is the cost. An attempt that reads many more blobs is moving
+/// bytes, which the store scales out and a controller does not: production hydrations read 10
+/// blobs at the median, 45 at the 95th percentile and 2,000 to 23,000 for a cold C++ tree (1,204
+/// such attempts in a week, averaging 103 KB a blob). This covers the 95th percentile.
+pub const RELAYED_READS_PER_ATTEMPT: u64 = 64;
+
+/// Fills the relay served whose claiming attempt has not yet been credited; bounded, cleared when
+/// full (the credit then falls to `remote`).
+const RELAYED_FILLS_BOUND: usize = 4096;
+
 /// Read activity attributed to one staging attempt, excluding directory and tree cache hits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadStats {
@@ -53,10 +68,23 @@ pub struct ReadStats {
     pub local_blobs: u64,
     /// Logical bytes represented by those hits.
     pub local_bytes: u64,
-    /// Remote blob reads issued by the attempt, including directory reads.
+    /// Remote blob reads issued by the attempt against the store, including directory reads.
     pub remote_blobs: u64,
     /// Logical bytes represented by those reads, before storage or transport compression.
     pub remote_bytes: u64,
+    /// Blobs the controller served through the relay instead; counted in neither `remote_blobs`
+    /// nor `local_blobs`.
+    pub relayed_blobs: u64,
+    /// Logical bytes represented by the relayed reads.
+    pub relayed_bytes: u64,
+}
+
+/// An attempt's read tally and the relay slots it has reserved.
+#[derive(Debug, Default)]
+struct Tally {
+    stats: Mutex<ReadStats>,
+    /// Relayed reads committed or in flight, at most [`RELAYED_READS_PER_ATTEMPT`].
+    relay_reserved: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +170,7 @@ impl Quota for AttemptFetch {
 #[derive(Debug)]
 pub struct Tiered<F, S> {
     inner: Arc<TieredInner<F, S>>,
-    reads: Option<Arc<Mutex<ReadStats>>>,
+    reads: Option<Arc<Tally>>,
     attempt: Option<AttemptFetch>,
 }
 
@@ -161,17 +189,30 @@ struct TieredInner<F, S> {
     fast: F,
     slow: S,
     scope: BlockingScope,
+    /// The controller's relay for small blobs, when the slow store is read directly.
+    relay: Option<Arc<Relay>>,
+    /// Digests whose current fill the relay served, until the attempt that receives it is credited.
+    relayed_fills: Mutex<HashSet<Digest>>,
 }
 
 impl<F, S> Tiered<F, S> {
     /// Creates a [`Tiered`] store composing `fast` (`DiskCas`) over `slow` (`ContentStore`).
     #[must_use]
     pub fn new(fast: F, slow: S) -> Self {
+        Self::with_relay(fast, slow, None)
+    }
+
+    /// Creates a [`Tiered`] whose slow reads of small blobs go through `relay` first, for the
+    /// attempts that track their reads.
+    #[must_use]
+    pub fn with_relay(fast: F, slow: S, relay: Option<Arc<Relay>>) -> Self {
         Self {
             inner: Arc::new(TieredInner {
                 fast,
                 slow,
                 scope: BlockingScope::new(),
+                relay,
+                relayed_fills: Mutex::new(HashSet::new()),
             }),
             reads: None,
             attempt: None,
@@ -236,25 +277,38 @@ impl<F, S> Tiered<F, S> {
     pub fn read_stats(&self) -> ReadStats {
         self.reads
             .as_deref()
-            .map_or_else(ReadStats::default, |reads| *reads.lock())
+            .map_or_else(ReadStats::default, |reads| *reads.stats.lock())
     }
 
     /// Accounts for a directory received outside the store through REAPI `GetTree`.
     pub fn record_remote_directory(&self, bytes: u64) {
-        self.record_remote_read(bytes);
+        if let Some(reads) = &self.reads {
+            let mut stats = reads.stats.lock();
+            stats.remote_blobs += 1;
+            stats.remote_bytes += bytes;
+        }
     }
 
-    fn record_remote_read(&self, bytes: u64) {
-        if let Some(reads) = &self.reads {
-            let mut reads = reads.lock();
-            reads.remote_blobs += 1;
-            reads.remote_bytes += bytes;
+    /// Credits the attempt that received a fill of `digest` with a read from the store, or from
+    /// the controller when the relay served that fill.
+    fn record_remote_read(&self, digest: Digest) {
+        let Some(reads) = &self.reads else {
+            return;
+        };
+        let relayed = self.inner.relayed_fills.lock().remove(&digest);
+        let mut stats = reads.stats.lock();
+        if relayed {
+            stats.relayed_blobs += 1;
+            stats.relayed_bytes += digest.size();
+        } else {
+            stats.remote_blobs += 1;
+            stats.remote_bytes += digest.size();
         }
     }
 
     fn record_local_hit(&self, bytes: u64) {
         if let Some(reads) = &self.reads {
-            let mut reads = reads.lock();
+            let mut reads = reads.stats.lock();
             reads.local_blobs += 1;
             reads.local_bytes += bytes;
         }
@@ -329,7 +383,7 @@ where
         }
         match self.acquire_resident(key).await {
             Ok(Some(lease)) if lease.is_resident() => {
-                self.record_delivery(&lease, digest.size());
+                self.record_delivery(&lease, digest);
                 let pin = lease.into_resident_pin().ok_or_else(|| {
                     PortError::unavailable("resident acquisition returned a transient lease")
                 })?;
@@ -387,7 +441,7 @@ where
         let owned = result.map_err(|error| map_store_error(digest, error))?;
         if let Some(first) = owned.first() {
             if first.supplied_source() {
-                self.record_remote_read(digest.size());
+                self.record_remote_read(digest);
             } else {
                 self.record_cached_read(digest.size());
             }
@@ -468,7 +522,7 @@ where
         self.attempt()?;
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
         let result = self.acquire_verified(key).await?;
-        self.record_delivery(&result, digest.size());
+        self.record_delivery(&result, digest);
         Ok(result)
     }
 
@@ -477,9 +531,10 @@ where
         self.record_local_hit(bytes);
     }
 
-    fn record_delivery(&self, lease: &FileLease, bytes: u64) {
+    fn record_delivery(&self, lease: &FileLease, digest: Digest) {
+        let bytes = digest.size();
         if lease.supplied_source() {
-            self.record_remote_read(bytes);
+            self.record_remote_read(digest);
         } else {
             self.record_cached_read(bytes);
         }
@@ -524,15 +579,83 @@ where
     }
 }
 
-struct TierSource<F, S>(Tiered<F, S>);
+/// The slow tier as a fill source. A fill is shared by every waiter and belongs to the attempt that
+/// initiates it: that attempt's tally holds the relay slots the fill reserves.
+struct TierSource<F, S> {
+    tiered: Tiered<F, S>,
+    initiator: Option<Arc<Tally>>,
+}
 
 impl<F, S> TierSource<F, S> {
     fn new(tiered: &Tiered<F, S>) -> Self {
-        Self(Tiered {
-            inner: Arc::clone(&tiered.inner),
-            reads: None,
-            attempt: None,
-        })
+        Self {
+            tiered: Tiered {
+                inner: Arc::clone(&tiered.inner),
+                reads: None,
+                attempt: None,
+            },
+            initiator: tiered.reads.clone(),
+        }
+    }
+}
+
+impl<F, S> TierSource<F, S>
+where
+    S: ContentStore,
+{
+    /// Reads `digest` from the slow store, through the controller's relay when the initiating
+    /// attempt tracks its reads, has relay budget left, and the relay takes the blob.
+    async fn read_slow(&self, digest: Digest) -> Result<Option<(BlobStream, Route)>, PortError> {
+        let inner = &self.tiered.inner;
+        let store = inner.slow.read(digest, ByteRange::FULL);
+        let (Some(relay), Some(tally)) = (&inner.relay, &self.initiator) else {
+            return Ok(store.await?.map(|stream| (stream, Route::Store)));
+        };
+        let Some(_slot) = relay.slot(digest) else {
+            return Ok(store.await?.map(|stream| (stream, Route::Store)));
+        };
+        let Some(budget) = RelayBudget::reserve(tally) else {
+            return Ok(store.await?.map(|stream| (stream, Route::Store)));
+        };
+        let (answer, route) = relay.read(digest, store).await;
+        if route == Route::Relay {
+            budget.keep();
+            let mut fills = inner.relayed_fills.lock();
+            if fills.len() >= RELAYED_FILLS_BOUND {
+                fills.clear();
+            }
+            fills.insert(digest);
+        }
+        Ok(answer?.map(|stream| (stream, route)))
+    }
+}
+
+/// One of an attempt's [`RELAYED_READS_PER_ATTEMPT`] relay slots, reserved before the read and
+/// returned unless the relay served it.
+struct RelayBudget<'a> {
+    tally: &'a Tally,
+    kept: bool,
+}
+
+impl<'a> RelayBudget<'a> {
+    fn reserve(tally: &'a Tally) -> Option<Self> {
+        if tally.relay_reserved.fetch_add(1, Ordering::AcqRel) >= RELAYED_READS_PER_ATTEMPT {
+            tally.relay_reserved.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self { tally, kept: false })
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for RelayBudget<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.tally.relay_reserved.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -547,7 +670,7 @@ where
         &self,
         key: &CacheKey,
     ) -> Result<Option<ObjectStream<Self::Failure>>, Self::Failure> {
-        let disk = self.0.disk();
+        let disk = self.tiered.disk();
         let digest = key.digest;
         let convert = |stream: BlobStream| {
             ObjectStream::new(
@@ -567,17 +690,14 @@ where
         {
             return Ok(Some(convert(stream).from_local_cache()));
         }
-        let stream = self
-            .0
-            .inner
-            .slow
-            .read(digest, ByteRange::FULL)
-            .await
-            .map_err(SharedPortError::new)?;
-        if let Some(stream) = &stream {
+        let read = self.read_slow(digest).await.map_err(SharedPortError::new)?;
+        let Some((stream, route)) = read else {
+            return Ok(None);
+        };
+        if route == Route::Store {
             disk.stats().record_slow_read(stream.size);
         }
-        Ok(stream.map(convert))
+        Ok(Some(convert(stream)))
     }
 }
 
@@ -657,7 +777,7 @@ where
                 let remote = lease.supplied_source();
                 let stream = lease_stream(lease, digest, range)?;
                 if remote {
-                    self.record_remote_read(digest.size());
+                    self.record_remote_read(digest);
                 } else {
                     self.record_cached_read(stream.size);
                 }
@@ -882,7 +1002,7 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
-    use super::{FetchOutcome, ReadStats, TestQuota, Tiered};
+    use super::{FetchOutcome, RELAYED_READS_PER_ATTEMPT, ReadStats, TestQuota, Tiered};
     use crate::disk::{DiskCas, WriteOutcome};
 
     struct TempDir {
@@ -1735,5 +1855,207 @@ mod tests {
         ));
         let interrupted = super::map_store_error(digest, vfs_store::StoreError::Interrupted);
         assert!(matches!(interrupted, PortError::Unavailable { .. }));
+    }
+
+    /// A tiered store over `slow` whose small blobs the controller `server` also holds.
+    async fn relayed_tiered(
+        dir: &TempDir,
+        slow: &Arc<MockSlowStore>,
+        server: &crate::testing::BlobServer,
+        clock: &Arc<gang_clock::TestClock>,
+    ) -> TestResult<(DiskCas, Tiered<DiskCas, Arc<MockSlowStore>>)> {
+        let fast = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
+        let relay = Arc::new(crate::Relay::new(String::new(), clock.clone()));
+        relay.set_channel(Some(server.channel()));
+        relay.adopt(256 * 1024);
+        let tiered =
+            Tiered::with_relay(fast.clone(), Arc::clone(slow), Some(relay)).for_attempt(TestQuota);
+        Ok((fast, tiered))
+    }
+
+    fn held_by_both(
+        slow: &MockSlowStore,
+        server: &crate::testing::BlobServer,
+        payload: &[u8],
+    ) -> Digest {
+        let digest = slow.insert(payload);
+        assert_eq!(server.insert(Bytes::copy_from_slice(payload)), digest);
+        digest
+    }
+
+    #[tokio::test]
+    async fn a_blob_the_controller_served_is_credited_as_relayed_and_not_as_a_store_read()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (fast, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        let digest = held_by_both(&slow, &server, b"a small directory listing");
+        let attempt = tiered.track_reads();
+
+        assert!(matches!(
+            attempt.fetch_to_local(digest, false).await?,
+            FetchOutcome::Cached(_)
+        ));
+
+        assert_eq!(
+            slow.read_calls.load(Ordering::SeqCst),
+            0,
+            "the store was not read"
+        );
+        assert_eq!(fast.worker_cache_stats().slow_read_requests, 0);
+        assert_eq!(
+            attempt.read_stats(),
+            ReadStats {
+                relayed_blobs: 1,
+                relayed_bytes: digest.size(),
+                ..ReadStats::default()
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_without_a_tally_never_uses_the_relay() -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (_, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        let digest = held_by_both(&slow, &server, b"read for an upload, not for staging");
+
+        assert!(matches!(
+            tiered.fetch_to_local(digest, false).await?,
+            FetchOutcome::Cached(_)
+        ));
+
+        assert_eq!(server.reads(), 0);
+        assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_attempt_relays_exactly_its_budget_and_reads_the_rest_from_the_store() -> TestResult
+    {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (_, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        let attempt = tiered.track_reads();
+        let total = RELAYED_READS_PER_ATTEMPT + 36;
+        let mut digests = Vec::new();
+        for index in 0..total {
+            digests.push(held_by_both(
+                &slow,
+                &server,
+                format!("blob {index}").as_bytes(),
+            ));
+        }
+
+        // Sixteen at a time, the most relay slots a worker has.
+        for batch in digests.chunks(16) {
+            for read in futures::future::join_all(
+                batch
+                    .iter()
+                    .map(|digest| attempt.fetch_to_local(*digest, false)),
+            )
+            .await
+            {
+                read?;
+            }
+        }
+
+        let reads = attempt.read_stats();
+        assert_eq!(
+            reads.relayed_blobs, RELAYED_READS_PER_ATTEMPT,
+            "64 means 64"
+        );
+        assert_eq!(reads.remote_blobs, total - RELAYED_READS_PER_ATTEMPT);
+        assert_eq!(
+            server.reads(),
+            usize::try_from(RELAYED_READS_PER_ATTEMPT)?,
+            "the controller is not asked about the rest"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_store_answers_when_the_controller_holds_its_reply_past_the_hedge_delay()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (fast, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        let digest = held_by_both(&slow, &server, b"a blob the controller is slow with");
+        server.set_mode(crate::testing::BlobServerMode::Hold);
+        let attempt = tiered.track_reads();
+
+        let advance = async {
+            while server.reads() == 0 {
+                tokio::task::yield_now().await;
+            }
+            clock.advance(crate::RELAY_HEDGE_DELAY);
+        };
+        let (fetched, ()) = tokio::join!(attempt.fetch_to_local(digest, false), advance);
+
+        assert!(matches!(fetched?, FetchOutcome::Cached(_)));
+        assert_eq!(
+            attempt.read_stats(),
+            ReadStats {
+                remote_blobs: 1,
+                remote_bytes: digest.size(),
+                ..ReadStats::default()
+            }
+        );
+        assert_eq!(fast.worker_cache_stats().slow_read_requests, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fill_two_attempts_share_is_credited_once_across_them() -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (_, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        let digest = held_by_both(&slow, &server, b"wanted by two attempts at once");
+        server.set_mode(crate::testing::BlobServerMode::Hold);
+        let first = tiered.track_reads();
+        let second = tiered.track_reads();
+
+        let mut leader = Box::pin(first.fetch_to_local(digest, false));
+        assert!(futures::poll!(leader.as_mut()).is_pending());
+        while server.reads() == 0 {
+            tokio::task::yield_now().await;
+            let _ = futures::poll!(leader.as_mut());
+        }
+        let mut follower = Box::pin(second.fetch_to_local(digest, false));
+        assert!(futures::poll!(follower.as_mut()).is_pending());
+        server.release();
+        let (first_fetched, second_fetched) = tokio::join!(leader, follower);
+        first_fetched?;
+        second_fetched?;
+
+        let (from_first, from_second) = (first.read_stats(), second.read_stats());
+        assert_eq!(
+            from_first.relayed_blobs + from_second.relayed_blobs,
+            1,
+            "one relayed read: {from_first:?} {from_second:?}"
+        );
+        assert_eq!(from_first.remote_blobs + from_second.remote_blobs, 0);
+        assert_eq!(
+            from_first.local_blobs + from_second.local_blobs,
+            1,
+            "the other attempt reuses it"
+        );
+        Ok(())
     }
 }
