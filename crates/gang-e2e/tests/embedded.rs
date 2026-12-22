@@ -4601,12 +4601,19 @@ where
     Ok((reader, reservation, pid, session))
 }
 
-/// Production-path Bubblewrap regression without cgroups: real `gang-exec` + `Bwrap` (`--new-session`,
-/// `--info-fd`) publishes `report.pid`, `WorkerSampler` measures `/proc/<pid>/smaps_rollup` PSS
-/// across the new session boundary, enforces soft memory limits, and retries at the escalated tier.
+/// Runs the Bubblewrap memory action under `actions` and returns the memory reservation, in KiB,
+/// that the escalated retry ran under.
+///
+/// Real `gang-exec` + `Bwrap` (`--new-session`, `--info-fd`) publishes `report.pid`,
+/// `WorkerSampler` measures `/proc/<pid>/smaps_rollup` PSS across the new session boundary,
+/// enforces the soft limit, and the scheduler retries at the escalated tier. The helper's
+/// footprint, and when the sampler sees it, differ between hosts, so the peak measured at the kill
+/// does too (about 100 MiB on a bare host, 130 MiB on a CI runner); the escalated reservation is
+/// `max(peak * (100 + headroom) / 100, reservation * escalation_percent / 100)` of the first.
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -> TestResult {
+async fn bwrap_memory_escalation(
+    actions: gang_config::ActionsConfig,
+) -> Result<u64, Box<dyn Error>> {
     tokio::time::timeout(Duration::from_mins(1), async {
         let scratch = tempfile::tempdir()?;
         let (paths, entrypoint, rootfs_id, fleet) = prepare_bwrap_memory_fixture(scratch.path())?;
@@ -4614,15 +4621,7 @@ async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -
             vec![fleet.clone()],
             TestGate::allow(),
             Vec::new(),
-            gang_config::ActionsConfig {
-                memory: gang_config::MemoryTuning {
-                    enforcement: gang_config::MemoryEnforcement::Soft,
-                    sample_interval: NonZeroDuration::from_millis(50),
-                    soft_samples: NonZeroU32::MIN,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            actions,
             gang_config::WorkerConfig::default(),
         )
         .await?;
@@ -4675,7 +4674,6 @@ async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -
 
         let (second, second_res, second_pid, second_session) =
             accept_bwrap_attempt(&listener, &mut execution, "escalated retry").await?;
-        assert_eq!(second_res, "131072");
         assert_ne!(second_session, second_pid);
         assert_ne!(second_session, first_session);
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -4687,9 +4685,58 @@ async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -
             .ok_or("the response carries no action result")?;
         assert_eq!(result.exit_code, 0);
         assert_eq!(output_digest(&result)?, Some(&digest_of(HELLO)?));
-        Ok::<(), Box<dyn Error>>(())
+        Ok::<u64, Box<dyn Error>>(second_res.parse()?)
     })
     .await?
+}
+
+/// Soft enforcement sampled every 50 ms, with the memory kill escalating by `escalation_percent`
+/// and the reservation growing `headroom_percent` over a measured peak.
+#[cfg(target_os = "linux")]
+fn bwrap_memory_actions(
+    escalation_percent: u32,
+    headroom_percent: u16,
+) -> Result<gang_config::ActionsConfig, Box<dyn Error>> {
+    Ok(gang_config::ActionsConfig {
+        memory: gang_config::MemoryTuning {
+            enforcement: gang_config::MemoryEnforcement::Soft,
+            sample_interval: NonZeroDuration::from_millis(50),
+            soft_samples: NonZeroU32::MIN,
+            escalation_percent: gang_config::EscalationPercent::try_new(escalation_percent)?,
+            ..Default::default()
+        },
+        reservation_headroom_percent: gang_types::HeadroomPercent::from_percent(headroom_percent),
+        ..Default::default()
+    })
+}
+
+/// Production-path Bubblewrap regression without cgroups: the memory kill of the first attempt is
+/// measured through `report.pid`, and the retry runs at the escalated tier.
+///
+/// The multiplier is 400%, so it sets the escalated reservation whatever the host measured: a peak
+/// of up to 200 MiB, 100 MiB more than the helper holds on a bare host and 70 MiB more than on a
+/// CI runner, still has its 120% headroom below 256 MiB.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -> TestResult {
+    let escalated = bwrap_memory_escalation(bwrap_memory_actions(400, 20)?).await?;
+    assert_eq!(escalated, 4 * 65_536);
+    Ok(())
+}
+
+/// The kill sets the retry's reservation to the measured peak plus headroom when that exceeds the
+/// multiplier. A 100% headroom puts the measured peak, which is at least the 64 MiB reservation
+/// plus its 20% soft ceiling for the kill to happen, above the doubling on any host.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bwrap_memory_kill_escalates_to_the_measured_peak_when_it_exceeds_the_multiplier()
+-> TestResult {
+    let escalated = bwrap_memory_escalation(bwrap_memory_actions(200, 100)?).await?;
+    assert!(
+        escalated > 2 * 65_536,
+        "the retry ran at {escalated} KiB, not above the doubling"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
