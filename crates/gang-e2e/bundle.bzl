@@ -10,6 +10,16 @@ def _copy(ctx, source, output):
         use_default_shell_env = True,
     )
 
+def _copy_directory(ctx, source, output):
+    ctx.actions.run_shell(
+        inputs = [source],
+        outputs = [output],
+        arguments = [source.path, output.path],
+        command = "cp -R \"$1/.\" \"$2\"",
+        mnemonic = "E2eBundleCopyDirectory",
+        use_default_shell_env = True,
+    )
+
 def _e2e_bundle_impl(ctx):
     copies = [
         (ctx.file.harness, ctx.outputs.local),
@@ -23,11 +33,13 @@ def _e2e_bundle_impl(ctx):
     ]
     for source, output in copies:
         _copy(ctx, source, output)
+    repository_cache = ctx.actions.declare_directory(ctx.label.name + "/repository-cache")
+    _copy_directory(ctx, ctx.file.repository_cache, repository_cache)
     ctx.actions.write(ctx.outputs.manifest, json.encode({
         "n1": {"binary": ctx.outputs.out_n1_gang.basename, "fixture": ctx.outputs.out_n1_fixture.basename},
         "candidate_fixture": ctx.outputs.out_candidate_fixture.basename,
     }))
-    return [DefaultInfo(files = depset([output for _, output in copies] + [ctx.outputs.manifest]))]
+    return [DefaultInfo(files = depset([output for _, output in copies] + [repository_cache, ctx.outputs.manifest]))]
 
 e2e_bundle = rule(
     implementation = _e2e_bundle_impl,
@@ -42,6 +54,7 @@ e2e_bundle = rule(
             "n1_gang",
             "n1_fixture",
             "candidate_fixture",
+            "repository_cache",
         ]
     },
     outputs = {

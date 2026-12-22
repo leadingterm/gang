@@ -1,6 +1,9 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-exports_files(["sample/BUILD.bazel"])
+exports_files([
+    "sample/BUILD.bazel",
+    "sample/MODULE.bazel.lock",
+])
 
 sh_test(
     name = "vfs_linux_vm",

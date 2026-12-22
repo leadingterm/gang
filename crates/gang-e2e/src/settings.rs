@@ -120,6 +120,10 @@ pub struct Settings {
     /// The headless Chromium binary. Defaults to `GANG_E2E_CHROMIUM`, which the Linux devShell sets.
     #[serde(default)]
     pub chromium: Option<PathBuf>,
+    /// The Bazel repository cache that holds every registry file and module archive the sample's lock selects, so the
+    /// builds reach no network. Defaults to `GANG_E2E_REPOSITORY_CACHE`, which the bundle and `bazel run` provide.
+    #[serde(default)]
+    pub repository_cache: Option<PathBuf>,
     /// The PATH of the sample's actions. Defaults to `GANG_E2E_ACTION_PATH`, which the flake's devShell sets.
     #[serde(default)]
     pub action_path: Option<String>,
@@ -189,6 +193,7 @@ impl Default for Settings {
             shell: None,
             bwrap: None,
             chromium: None,
+            repository_cache: None,
             action_path: None,
             action_rootfs: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,

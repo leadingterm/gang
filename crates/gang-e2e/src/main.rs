@@ -45,6 +45,10 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     postgres: Option<PathBuf>,
 
+    /// The Bazel repository cache that holds every module the sample's lock selects. Defaults to the one Bazel provides.
+    #[arg(long, value_name = "DIR")]
+    repository_cache: Option<PathBuf>,
+
     /// Previous release executable.
     #[arg(long, value_name = "PATH")]
     previous_gang: Option<PathBuf>,
@@ -125,6 +129,15 @@ impl Cli {
             "GANG_E2E_POSTGRES",
             "--postgres",
         )?;
+        if settings.repository_cache.is_none() {
+            settings.repository_cache = Some(resolve_binary(
+                self.repository_cache.clone(),
+                &directory,
+                &current,
+                "GANG_E2E_REPOSITORY_CACHE",
+                "--repository-cache",
+            )?);
+        }
         let workspace = non_empty_path(env::var_os("BUILD_WORKSPACE_DIRECTORY"));
         let workspace = workspace.as_deref();
         let config = resolve(

@@ -139,6 +139,7 @@ workspace_rust_binary(
         "//:tools/e2e-gate.sh",
         "//crates/gang-main:gang",
         "//crates/gang-testkit:postgresql_archive",
+        "@e2e_module_cache//:cache",
     ] + select({
         "@platforms//os:linux": [
             ":candidate_fixture",
@@ -158,12 +159,14 @@ workspace_rust_binary(
             "GANG_E2E_GATE_SCRIPT": "$(rootpath //:tools/e2e-gate.sh)",
             "GANG_E2E_GLIBC_TOOL": "$(rootpath //crates/gang-main/tests/preload:loaded_probe)",
             "GANG_E2E_POSTGRES": "$(rootpath //crates/gang-testkit:postgresql_archive)",
+            "GANG_E2E_REPOSITORY_CACHE": "$(rootpath @e2e_module_cache//:cache)",
         },
         "//conditions:default": {
             "GANG_E2E_BAZEL": "$(rootpath :bazel)",
             "GANG_E2E_GANG": "$(rootpath //crates/gang-main:gang)",
             "GANG_E2E_GATE_SCRIPT": "$(rootpath //:tools/e2e-gate.sh)",
             "GANG_E2E_POSTGRES": "$(rootpath //crates/gang-testkit:postgresql_archive)",
+            "GANG_E2E_REPOSITORY_CACHE": "$(rootpath @e2e_module_cache//:cache)",
         },
     }),
     deps = [
@@ -183,6 +186,7 @@ e2e_bundle(
     n1_fixture = ":n1_fixture",
     n1_gang = ":n1_gang",
     postgres = "//crates/gang-testkit:postgresql_archive",
+    repository_cache = "@e2e_module_cache//:cache",
     target_compatible_with = ["@platforms//os:linux"],
 )
 
