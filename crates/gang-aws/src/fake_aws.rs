@@ -127,6 +127,7 @@ const HONOR_COOLDOWN: &str = "HonorCooldown";
 const NEXT_TOKEN: &str = "NextToken";
 /// The `DescribeInstances` filter naming the Auto Scaling groups whose members are wanted.
 const GROUP_NAME_TAG: &str = "tag:aws:autoscaling:groupName";
+const INSTANCE_ID_FILTER: &str = "instance-id";
 const EC2_FILTER_PREFIX: &str = "Filter.";
 /// Page size of `DescribeScalingActivities` when `MaxRecords` is absent: the AWS default.
 const DEFAULT_MAX_RECORDS: usize = 100;
@@ -307,6 +308,9 @@ pub(crate) struct FakeState {
     pub(crate) write_applied: Arc<tokio::sync::Notify>,
     pub(crate) removal_markers: HashSet<String>,
     pub(crate) terminated_instances: HashSet<String>,
+    /// Instances EC2 no longer tags with their group, as when one is detached; a request for the
+    /// instance by id still finds it.
+    pub(crate) untagged: HashSet<String>,
     /// Clock to advance after the next protection write is answered.
     pub(crate) advance_after_protection: Option<Arc<TestClock>>,
     /// Scaling activities answered by `DescribeScalingActivities`, in the order they were recorded.
@@ -355,6 +359,7 @@ impl Default for FakeState {
             write_applied: Arc::new(tokio::sync::Notify::new()),
             removal_markers: HashSet::new(),
             terminated_instances: HashSet::new(),
+            untagged: HashSet::new(),
             advance_after_protection: None,
             activities: Vec::new(),
             target_lifecycle_state: None,
@@ -1343,11 +1348,11 @@ fn terminate(state: &mut FakeState, params: &Parameters) -> Result<String, FakeF
     ))
 }
 
-/// The group names of the `DescribeInstances` filters on `tag:aws:autoscaling:groupName`, or `None` when the request carries no such filter.
-fn group_filter_names(params: &Parameters) -> Option<Vec<&str>> {
+/// The values of the `DescribeInstances` filters named `name`, or `None` when the request carries no such filter.
+fn ec2_filter_values<'a>(params: &'a Parameters, name: &str) -> Option<Vec<&'a str>> {
     let indices: Vec<&str> = params
         .iter()
-        .filter(|(_, value)| value.as_str() == GROUP_NAME_TAG)
+        .filter(|(_, value)| value.as_str() == name)
         .filter_map(|(key, _)| key.strip_prefix(EC2_FILTER_PREFIX)?.strip_suffix(".Name"))
         .collect();
     if indices.is_empty() {
@@ -1369,15 +1374,17 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
             .map_err(|_| invalid(MALFORMED_NUMBER))?,
         None => 0,
     };
-    let scoped_ids: Option<Vec<&str>> = group_filter_names(params).map(|names| {
+    let scoped_ids: Option<Vec<&str>> = ec2_filter_values(params, GROUP_NAME_TAG).map(|names| {
         state
             .groups
             .iter()
             .filter(|group| names.contains(&group.name.as_str()))
             .flat_map(|group| group.instances.iter().map(|instance| instance.id.as_str()))
+            .filter(|id| !state.untagged.contains(*id))
             .collect()
     });
     let requested_ids = members(params, "InstanceId.");
+    let filtered_ids = ec2_filter_values(params, INSTANCE_ID_FILTER);
     let mut launches: Vec<(&String, &String)> = state
         .launch_times
         .iter()
@@ -1386,6 +1393,9 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
                 .as_ref()
                 .is_none_or(|ids| ids.contains(&id.as_str()))
                 && (requested_ids.is_empty() || requested_ids.contains(&id.as_str()))
+                && filtered_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&id.as_str()))
         })
         .collect();
     launches.sort();

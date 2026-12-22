@@ -480,9 +480,9 @@ pub struct FleetInstance {
     pub id: InstanceId,
     /// Where the instance is in its life.
     pub lifecycle: InstanceLifecycle,
-    /// When the instance began running (left [`Pending`](InstanceLifecycle::Pending)); for a
-    /// pending instance, the request time, which the reconciler ignores. Separates a booting
-    /// instance from an orphan.
+    /// When the provider says the instance launched, never an estimate: it keys the instance's
+    /// [`FleetIncarnation`], so a provisioner reports an instance only once it knows this.
+    /// Separates a booting instance from an orphan.
     pub launched_at: Timestamp,
     /// Release this instance before others when the fleet has surplus capacity; `false` for
     /// every provisioner that has no cheaper-first preference.
