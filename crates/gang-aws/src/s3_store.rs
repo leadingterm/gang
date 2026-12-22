@@ -1395,9 +1395,26 @@ impl S3ContentStore {
     }
 }
 
+impl S3ContentStore {
+    /// Whether the empty blob, the small-blob cache or the existence cache vouches for `digest` at
+    /// `now`, without a request to S3.
+    fn cached_present(&self, digest: &Digest, now: Timestamp) -> bool {
+        digest.is_empty()
+            || self
+                .small
+                .as_ref()
+                .is_some_and(|cache| cache.get(digest, now).is_some())
+            || self.backend.existence.contains_fresh(digest, now)
+    }
+}
+
 impl ContentStore for S3ContentStore {
     fn invalidate_existence(&self, digests: &[Digest]) {
         self.backend.existence.invalidate_many(digests);
+    }
+
+    fn knows_present(&self, digest: &Digest) -> bool {
+        self.cached_present(digest, self.backend.clock.wall())
     }
 
     async fn find_missing(
@@ -1416,13 +1433,7 @@ impl ContentStore for S3ContentStore {
         let mut seen_checks = HashSet::new();
 
         for &digest in digests {
-            if digest.is_empty()
-                || self
-                    .small
-                    .as_ref()
-                    .is_some_and(|cache| cache.get(&digest, now).is_some())
-                || self.backend.existence.contains_fresh(&digest, now)
-            {
+            if self.cached_present(&digest, now) {
                 present.insert(digest);
             } else if seen_checks.insert(digest) {
                 to_check.push(digest);
@@ -7698,6 +7709,63 @@ mod tests {
         content.find_missing(&[digests[0]], &mut missing).await?;
         assert_eq!(missing, vec![digests[0]]);
         assert_eq!(fake.state.lock().head_requests, heads_before + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn knows_present_is_what_the_caches_hold_and_makes_no_request() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({ "tuning": { "existence_ttl": "5m" } }),
+        )
+        .await?;
+        let content = cache.s3_content_store();
+        let written = Digest::from_bytes(b"written");
+        let stored_elsewhere = Digest::from_bytes(b"stored elsewhere");
+        fake.state.lock().objects.insert(
+            content.key(stored_elsewhere),
+            StoredObject {
+                format: None,
+                data: b"stored elsewhere".to_vec(),
+                last_modified: clock.wall(),
+                expiration: None,
+                encoding: None,
+                metadata: HeaderMap::new(),
+            },
+        );
+        content
+            .write(
+                written,
+                BlobStream::from_bytes(Bytes::from_static(b"written")),
+            )
+            .await?;
+
+        assert!(content.knows_present(&Digest::EMPTY));
+        assert!(content.knows_present(&written));
+        assert!(
+            !content.knows_present(&stored_elsewhere),
+            "a blob only S3 holds is unknown, not absent"
+        );
+        content.invalidate_existence(&[written]);
+        assert!(!content.knows_present(&written));
+        content
+            .write(
+                written,
+                BlobStream::from_bytes(Bytes::from_static(b"written")),
+            )
+            .await?;
+        assert!(content.knows_present(&written));
+        clock.advance(Duration::from_mins(6));
+        assert!(
+            !content.knows_present(&written),
+            "an entry past the existence TTL no longer vouches"
+        );
+        assert_eq!(fake.state.lock().head_requests, 0);
         Ok(())
     }
 

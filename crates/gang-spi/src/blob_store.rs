@@ -97,6 +97,14 @@ pub trait ContentStore: fmt::Debug + Send + Sync + 'static {
         let _ = digests;
     }
 
+    /// Whether the store already knows, from what it holds in memory and without any backend
+    /// call, that the blob is present. `false` means unknown, not absent: use
+    /// [`find_missing`](Self::find_missing) to learn that.
+    fn knows_present(&self, digest: &Digest) -> bool {
+        let _ = digest;
+        false
+    }
+
     /// Clears `missing`, then pushes each digest of `digests` the store lacks, in input order.
     /// [`Digest::EMPTY`] is never missing.
     ///
