@@ -639,87 +639,107 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_second_cache_cannot_share_a_live_cache_directory() -> TestResult {
-        let dir = TempDir::new()?;
-        let ledger = ScratchLedger::new(dir.path().to_path_buf());
-        let live = DiskCas::open(dir.path(), 4, ledger.clone()).await?;
-        let error = DiskCas::open(dir.path(), 4, ledger.clone())
-            .await
-            .err()
-            .ok_or("a live cache's directory was opened twice")?;
-        assert!(
-            matches!(
+    /// Runs `future` while no test forks a child: a lock dropped by one of these tests would
+    /// otherwise stay held for an instant in the copy of its descriptor that a child forked by
+    /// another test shares until `exec` (`gang_testkit::fork_gate`).
+    fn locking<F>(future: F) -> TestResult
+    where
+        F: std::future::Future<Output = TestResult>,
+    {
+        let _lock_user = gang_testkit::fork_gate::lock_user();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_second_cache_cannot_share_a_live_cache_directory() -> TestResult {
+        locking(async {
+            let dir = TempDir::new()?;
+            let ledger = ScratchLedger::new(dir.path().to_path_buf());
+            let live = DiskCas::open(dir.path(), 4, ledger.clone()).await?;
+            let error = DiskCas::open(dir.path(), 4, ledger.clone())
+                .await
+                .err()
+                .ok_or("a live cache's directory was opened twice")?;
+            assert!(
+                matches!(
+                    error,
+                    PortError::Rejected {
+                        reason: Rejection::CacheDirectoryLocked,
+                        ..
+                    }
+                ),
+                "expected CacheDirectoryLocked rejection, got {error:?}"
+            );
+            let locked = error
+                .source()
+                .and_then(|source| source.downcast_ref::<CacheDirectoryLocked>())
+                .ok_or("expected typed CacheDirectoryLocked source")?;
+            assert_eq!(locked.path, dir.path());
+            assert_eq!(error.fix(), locked.fix());
+            let fix = error.fix().ok_or("expected actionable Fix line")?;
+            assert!(!fix.is_empty() && !fix.contains('\n'));
+
+            // Releasing the first holder frees the directory lock immediately.
+            drop(live);
+            let _reopened = DiskCas::open(dir.path(), 4, ledger).await?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_externally_locked_cache_directory_is_refused_immediately() -> TestResult {
+        locking(async {
+            let dir = TempDir::new()?;
+            let holder = File::open(dir.path())?;
+            flock(&holder, FlockOperation::NonBlockingLockExclusive)?;
+            let ledger = ScratchLedger::new(dir.path().to_path_buf());
+            let error = DiskCas::open(dir.path(), 4, ledger.clone())
+                .await
+                .err()
+                .ok_or("a locked cache directory was opened")?;
+            assert!(matches!(
                 error,
                 PortError::Rejected {
                     reason: Rejection::CacheDirectoryLocked,
                     ..
                 }
-            ),
-            "expected CacheDirectoryLocked rejection, got {error:?}"
-        );
-        let locked = error
-            .source()
-            .and_then(|source| source.downcast_ref::<CacheDirectoryLocked>())
-            .ok_or("expected typed CacheDirectoryLocked source")?;
-        assert_eq!(locked.path, dir.path());
-        assert_eq!(error.fix(), locked.fix());
-        let fix = error.fix().ok_or("expected actionable Fix line")?;
-        assert!(!fix.is_empty() && !fix.contains('\n'));
-
-        // Releasing the first holder frees the directory lock immediately.
-        drop(live);
-        let _reopened = DiskCas::open(dir.path(), 4, ledger).await?;
-        Ok(())
+            ));
+            assert!(error.fix().is_some());
+            drop(holder);
+            let _opened = DiskCas::open(dir.path(), 4, ledger).await?;
+            Ok(())
+        })
     }
 
-    #[tokio::test]
-    async fn an_externally_locked_cache_directory_is_refused_immediately() -> TestResult {
-        let dir = TempDir::new()?;
-        let holder = File::open(dir.path())?;
-        flock(&holder, FlockOperation::NonBlockingLockExclusive)?;
-        let ledger = ScratchLedger::new(dir.path().to_path_buf());
-        let error = DiskCas::open(dir.path(), 4, ledger.clone())
-            .await
-            .err()
-            .ok_or("a locked cache directory was opened")?;
-        assert!(matches!(
-            error,
-            PortError::Rejected {
-                reason: Rejection::CacheDirectoryLocked,
-                ..
-            }
-        ));
-        assert!(error.fix().is_some());
-        drop(holder);
-        let _opened = DiskCas::open(dir.path(), 4, ledger).await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn open_locked_adopts_directory_lock_without_releasing_exclusivity() -> TestResult {
-        let dir = TempDir::new()?;
-        let lock =
-            DirectoryLock::try_exclusive(dir.path())?.ok_or("initial directory lock was busy")?;
-        let ledger = ScratchLedger::new(dir.path().to_path_buf());
-        let live =
-            DiskCas::open_locked(lock, 4, ledger.clone(), ResidentAdmissionMetrics::default())
-                .await?;
-        let second = DiskCas::open(dir.path(), 4, ledger.clone())
-            .await
-            .err()
-            .ok_or("adopted lock failed to exclude second holder")?;
-        assert!(matches!(
-            second,
-            PortError::Rejected {
-                reason: Rejection::CacheDirectoryLocked,
-                ..
-            }
-        ));
-        live.drain().await;
-        drop(live);
-        let _reopened = DiskCas::open(dir.path(), 4, ledger).await?;
-        Ok(())
+    #[test]
+    fn open_locked_adopts_directory_lock_without_releasing_exclusivity() -> TestResult {
+        locking(async {
+            let dir = TempDir::new()?;
+            let lock = DirectoryLock::try_exclusive(dir.path())?
+                .ok_or("initial directory lock was busy")?;
+            let ledger = ScratchLedger::new(dir.path().to_path_buf());
+            let live =
+                DiskCas::open_locked(lock, 4, ledger.clone(), ResidentAdmissionMetrics::default())
+                    .await?;
+            let second = DiskCas::open(dir.path(), 4, ledger.clone())
+                .await
+                .err()
+                .ok_or("adopted lock failed to exclude second holder")?;
+            assert!(matches!(
+                second,
+                PortError::Rejected {
+                    reason: Rejection::CacheDirectoryLocked,
+                    ..
+                }
+            ));
+            live.drain().await;
+            drop(live);
+            let _reopened = DiskCas::open(dir.path(), 4, ledger).await?;
+            Ok(())
+        })
     }
 
     #[tokio::test]
@@ -1024,107 +1044,111 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn startup_scan_cleans_tmp_malformed_and_evicts_excess() -> TestResult {
-        let dir = TempDir::new()?;
-        let payload_a = b"startup-payload-aaaa";
-        let payload_b = b"startup-payload-bbbb";
-        let digest_a = Digest::from_bytes(payload_a);
-        let digest_b = Digest::from_bytes(payload_b);
+    #[test]
+    fn startup_scan_cleans_tmp_malformed_and_evicts_excess() -> TestResult {
+        locking(async {
+            let dir = TempDir::new()?;
+            let payload_a = b"startup-payload-aaaa";
+            let payload_b = b"startup-payload-bbbb";
+            let digest_a = Digest::from_bytes(payload_a);
+            let digest_b = Digest::from_bytes(payload_b);
 
-        {
+            {
+                let cas = DiskCas::open(
+                    dir.path(),
+                    1024,
+                    ScratchLedger::new(dir.path().to_path_buf()),
+                )
+                .await?;
+                cas.write(
+                    digest_a,
+                    BlobStream::from_bytes(Bytes::from_static(payload_a)),
+                )
+                .await?;
+                cas.write(
+                    digest_b,
+                    BlobStream::from_bytes(Bytes::from_static(payload_b)),
+                )
+                .await?;
+            }
+
+            // Plant stale `.tmp`, `tmp/orphan`, malformed file, and size-mismatched file.
+            fs::create_dir_all(dir.path().join(".tmp"))?;
+            fs::write(dir.path().join(".tmp/stale"), b"leftover")?;
+            fs::write(dir.path().join("tmp/orphan"), b"leftover")?;
+            let bad_digest = Digest::from_bytes(b"corrupt-size");
+            let bad_path = blob_path(dir.path(), CacheKey::new(bad_digest, BlobMode::Plain));
+            fs::create_dir_all(bad_path.parent().ok_or("missing parent")?)?;
+            fs::write(&bad_path, b"wrong")?;
+            fs::create_dir_all(dir.path().join("00"))?;
+            fs::write(dir.path().join("00/garbage"), b"junk")?;
+
+            // Reopen with budget only big enough for one of the two 20-byte blobs.
             let cas = DiskCas::open(
                 dir.path(),
-                1024,
+                digest_a.size(),
                 ScratchLedger::new(dir.path().to_path_buf()),
             )
             .await?;
-            cas.write(
-                digest_a,
-                BlobStream::from_bytes(Bytes::from_static(payload_a)),
-            )
-            .await?;
-            cas.write(
-                digest_b,
-                BlobStream::from_bytes(Bytes::from_static(payload_b)),
-            )
-            .await?;
-        }
-
-        // Plant stale `.tmp`, `tmp/orphan`, malformed file, and size-mismatched file.
-        fs::create_dir_all(dir.path().join(".tmp"))?;
-        fs::write(dir.path().join(".tmp/stale"), b"leftover")?;
-        fs::write(dir.path().join("tmp/orphan"), b"leftover")?;
-        let bad_digest = Digest::from_bytes(b"corrupt-size");
-        let bad_path = blob_path(dir.path(), CacheKey::new(bad_digest, BlobMode::Plain));
-        fs::create_dir_all(bad_path.parent().ok_or("missing parent")?)?;
-        fs::write(&bad_path, b"wrong")?;
-        fs::create_dir_all(dir.path().join("00"))?;
-        fs::write(dir.path().join("00/garbage"), b"junk")?;
-
-        // Reopen with budget only big enough for one of the two 20-byte blobs.
-        let cas = DiskCas::open(
-            dir.path(),
-            digest_a.size(),
-            ScratchLedger::new(dir.path().to_path_buf()),
-        )
-        .await?;
-        assert!(!dir.path().join(".tmp").exists());
-        assert!(!dir.path().join("tmp/orphan").exists());
-        assert!(!bad_path.exists());
-        assert!(!dir.path().join("00/garbage").exists());
-        assert_eq!(
-            cas.usage(),
-            Some(EngineStore {
-                store: StoreKind::Content,
-                used: digest_a.size(),
-                budget: digest_a.size(),
-                evicted: digest_b.size(),
-            })
-        );
-        Ok(())
+            assert!(!dir.path().join(".tmp").exists());
+            assert!(!dir.path().join("tmp/orphan").exists());
+            assert!(!bad_path.exists());
+            assert!(!dir.path().join("00/garbage").exists());
+            assert_eq!(
+                cas.usage(),
+                Some(EngineStore {
+                    store: StoreKind::Content,
+                    used: digest_a.size(),
+                    budget: digest_a.size(),
+                    evicted: digest_b.size(),
+                })
+            );
+            Ok(())
+        })
     }
 
-    #[tokio::test]
-    async fn warm_corruption_is_removed_and_counted() -> TestResult {
-        let dir = TempDir::new()?;
-        let payload = Bytes::from_static(b"warm-data");
-        let digest = Digest::from_bytes(&payload);
-        {
+    #[test]
+    fn warm_corruption_is_removed_and_counted() -> TestResult {
+        locking(async {
+            let dir = TempDir::new()?;
+            let payload = Bytes::from_static(b"warm-data");
+            let digest = Digest::from_bytes(&payload);
+            {
+                let cas = DiskCas::open(
+                    dir.path(),
+                    1024,
+                    ScratchLedger::new(dir.path().to_path_buf()),
+                )
+                .await?;
+                cas.write(digest, BlobStream::from_bytes(payload)).await?;
+            }
+            let path = blob_path(dir.path(), CacheKey::new(digest, BlobMode::Plain));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            fs::write(&path, b"bad--data")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
             let cas = DiskCas::open(
                 dir.path(),
                 1024,
                 ScratchLedger::new(dir.path().to_path_buf()),
             )
             .await?;
-            cas.write(digest, BlobStream::from_bytes(payload)).await?;
-        }
-        let path = blob_path(dir.path(), CacheKey::new(digest, BlobMode::Plain));
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        fs::write(&path, b"bad--data")?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-        let cas = DiskCas::open(
-            dir.path(),
-            1024,
-            ScratchLedger::new(dir.path().to_path_buf()),
-        )
-        .await?;
-        let absent = Digest::from_bytes(b"not indexed");
-        let mut missing = Vec::new();
-        cas.find_missing(&[digest, absent, Digest::EMPTY], &mut missing)
-            .await?;
-        assert_eq!(missing, [absent]);
-        assert_eq!(
-            cas.warm_verifications(),
-            0,
-            "missing scan must not hash a warm entry"
-        );
-        assert!(cas.read(digest, ByteRange::FULL).await?.is_none());
-        assert_eq!(cas.local_corruptions(), 1);
-        assert_eq!(cas.warm_verifications(), 1);
-        assert_eq!(cas.warm_verified_bytes(), digest.size());
-        assert_eq!(cas.stats().size_bytes(), 0);
-        Ok(())
+            let absent = Digest::from_bytes(b"not indexed");
+            let mut missing = Vec::new();
+            cas.find_missing(&[digest, absent, Digest::EMPTY], &mut missing)
+                .await?;
+            assert_eq!(missing, [absent]);
+            assert_eq!(
+                cas.warm_verifications(),
+                0,
+                "missing scan must not hash a warm entry"
+            );
+            assert!(cas.read(digest, ByteRange::FULL).await?.is_none());
+            assert_eq!(cas.local_corruptions(), 1);
+            assert_eq!(cas.warm_verifications(), 1);
+            assert_eq!(cas.warm_verified_bytes(), digest.size());
+            assert_eq!(cas.stats().size_bytes(), 0);
+            Ok(())
+        })
     }
 
     #[tokio::test]
