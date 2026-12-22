@@ -83,9 +83,11 @@ const ENTRYPOINT_HELPER: ChildTest = ChildTest::new("entrypoint_helper");
 /// The environment variable that makes `entrypoint_helper` do its work.
 const ENTRYPOINT_ENV: &str = "GANG_TEST_ENTRYPOINT";
 /// Memory the bubblewrap helper holds, in bytes.
+#[cfg(target_os = "linux")]
 const BWRAP_HELPER_MEMORY: usize = 330 * 1024 * 1024;
 /// Memory the bubblewrap action reserves, in KiB: its 20% soft ceiling, 307.2 MiB, is below the
 /// helper's footprint, and a live usage report, which needs 100% growth, 512 MiB, is far above it.
+#[cfg(target_os = "linux")]
 const BWRAP_RESERVED_KB: u64 = 262_144;
 /// The address at which an action waits for permission to continue.
 const HOLD_ENV: &str = "GANG_TEST_HOLD";
