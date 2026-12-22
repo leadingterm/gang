@@ -3705,6 +3705,7 @@ mod tests {
     fn ok_usage() -> AttemptUsage {
         AttemptUsage {
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: false,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
@@ -8517,6 +8518,7 @@ mod tests {
             cpu_time: Some(Duration::from_secs(30)),
             wall_time: Duration::from_secs(10),
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: false,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
@@ -8628,6 +8630,7 @@ mod tests {
                     cpu_time: Some(Duration::from_secs(13)),
                     wall_time: Duration::from_secs(8),
                     cpu_pressure: None,
+                    io_pressure: None,
                     cpu_starved: false,
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),

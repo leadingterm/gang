@@ -1293,6 +1293,7 @@ mod tests {
                     attempt_id: attempt_id.clone(),
                     usage: AttemptUsage {
                         cpu_pressure: None,
+                        io_pressure: None,
                         cpu_starved: false,
                         peak_memory: Some(Bytes::mib(256)),
                         peak_disk: Some(Bytes::mib(32)),
@@ -1346,6 +1347,7 @@ mod tests {
         let cpu = Duration::from_secs(910 * 2 + 100 * 12);
         let measured = AttemptUsage {
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: false,
             peak_memory: Some(Bytes::mib(256)),
             peak_disk: Some(Bytes::mib(32)),
@@ -1478,6 +1480,7 @@ mod tests {
                             cpu_time: Some(Duration::from_secs(cpu_secs)),
                             wall_time: Duration::from_secs(10),
                             cpu_pressure: None,
+                            io_pressure: None,
                             cpu_starved: true,
                             peak_memory: Some(Bytes::mib(256)),
                             peak_disk: Some(Bytes::mib(32)),
@@ -2831,6 +2834,7 @@ mod tests {
                     attempt_id: attempt.clone(),
                     usage: AttemptUsage {
                         cpu_pressure: None,
+                        io_pressure: None,
                         cpu_starved: false,
                         peak_memory: Some(Bytes::mib(256)),
                         peak_disk: Some(Bytes::mib(32)),
@@ -3438,6 +3442,7 @@ mod tests {
         worker: WorkerKey,
         id: AttemptId,
         cpu_pressure: Option<Duration>,
+        io_pressure: Option<Duration>,
     ) {
         handle
             .worker_event(
@@ -3446,6 +3451,7 @@ mod tests {
                     attempt_id: id.clone(),
                     usage: AttemptUsage {
                         cpu_pressure,
+                        io_pressure,
                         cpu_time: Some(Duration::from_secs(1)),
                         wall_time: Duration::from_secs(1),
                         ..AttemptUsage::default()
@@ -3494,6 +3500,55 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn attempt_ended_logs_io_pressure_only_when_present() {
+        capture_operation_logs();
+        let (handle, task, _clock) = controller_with_policy(test_policy());
+        let mut worker = handle
+            .register_worker(worker_reg("i-io", 9))
+            .await
+            .expect("register");
+        let mut ops = Vec::new();
+        for (name, seed, io) in [
+            ("operations/io-1", b"io-1", Some(Duration::from_secs(22))),
+            ("operations/io-2", b"io-2", Some(Duration::ZERO)),
+            ("operations/io-3", b"io-3", None),
+        ] {
+            let (_watch, op, id) = start_attempt_on(&handle, &mut worker, name, seed).await;
+            finish_attempt_with_psi(&handle, worker.key, id, None, io).await;
+            ops.push(op);
+        }
+        sync(&handle).await;
+
+        let ended = logged("psi", "attempt_ended");
+        let line_for = |op: &str| {
+            ended
+                .iter()
+                .find(|event| event.get("operation").is_some_and(|name| name == op))
+                .unwrap_or_else(|| panic!("missing attempt_ended for {op}: {ended:?}"))
+        };
+        assert_eq!(
+            line_for(&ops[0]).get("io_pressure_ms").map(String::as_str),
+            Some("22000")
+        );
+        assert_eq!(
+            line_for(&ops[1]).get("io_pressure_ms").map(String::as_str),
+            Some("0")
+        );
+        let unmeasured = line_for(&ops[2]);
+        assert!(
+            !unmeasured.contains_key("io_pressure_ms"),
+            "absent PSI must omit io_pressure_ms, never log 0: {unmeasured:?}"
+        );
+        assert!(
+            !unmeasured.contains_key("cpu_pressure_ms"),
+            "the two pressures are independent: {unmeasured:?}"
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn attempt_ended_logs_cpu_pressure_only_when_present_and_coresident_count() {
         capture_operation_logs();
         let (handle, task, _clock) = controller_with_policy(test_policy());
@@ -3507,13 +3562,20 @@ mod tests {
             start_attempt_on(&handle, &mut worker, "operations/psi-1", b"psi-1").await;
         let (_w2, op2, id2) =
             start_attempt_on(&handle, &mut worker, "operations/psi-2", b"psi-2").await;
-        finish_attempt_with_psi(&handle, worker.key, id1, Some(Duration::from_millis(75))).await;
-        finish_attempt_with_psi(&handle, worker.key, id2, Some(Duration::ZERO)).await;
+        finish_attempt_with_psi(
+            &handle,
+            worker.key,
+            id1,
+            Some(Duration::from_millis(75)),
+            None,
+        )
+        .await;
+        finish_attempt_with_psi(&handle, worker.key, id2, Some(Duration::ZERO), None).await;
 
         // Third attempt runs alone with PSI absent (None): cpu_pressure_ms must be omitted.
         let (_w3, op3, id3) =
             start_attempt_on(&handle, &mut worker, "operations/psi-3", b"psi-3").await;
-        finish_attempt_with_psi(&handle, worker.key, id3, None).await;
+        finish_attempt_with_psi(&handle, worker.key, id3, None, None).await;
         sync(&handle).await;
 
         let ended = logged("psi", "attempt_ended");

@@ -898,17 +898,18 @@ fn parse_executed_frame(
     let timestamps = parse_timestamp_pair(started_proto, finished_proto);
     let wall_time = wall_duration_between(started_proto, finished_proto).unwrap_or(Duration::ZERO);
 
-    let (peak_memory, peak_disk, cpu_time, cpu_pressure, cpu_starved, oom_kills) =
+    let (peak_memory, peak_disk, cpu_time, cpu_pressure, io_pressure, cpu_starved, oom_kills) =
         match executed.usage {
             Some(usage) => (
                 usage.peak_memory_bytes.map(Bytes::new),
                 usage.peak_disk_bytes.map(Bytes::new),
                 usage.cpu_time.as_ref().and_then(proto_to_duration),
                 usage.cpu_pressure.as_ref().and_then(proto_to_duration),
+                usage.io_pressure.as_ref().and_then(proto_to_duration),
                 usage.cpu_starved,
                 usage.oom_kills,
             ),
-            None => (None, None, None, None, false, 0),
+            None => (None, None, None, None, None, false, 0),
         };
 
     let termination = parse_termination(executed.kill.as_ref(), &attempt_id, oom_kills)?;
@@ -925,6 +926,7 @@ fn parse_executed_frame(
             peak_disk,
             cpu_time,
             cpu_pressure,
+            io_pressure,
             cpu_starved,
             wall_time,
             oom_kills,
@@ -1931,6 +1933,42 @@ mod tests {
             parse(None),
             None,
             "absent wire cpu_pressure must decode as None, never zero"
+        );
+    }
+
+    #[test]
+    fn io_pressure_parses_present_zero_and_absent_distinctly() {
+        let id = AttemptId::from_random_bytes([28; 16]);
+        let parse = |io_pressure| {
+            let (executed, _) = parse_executed_frame(proto::Executed {
+                attempt: id.as_str().to_owned(),
+                usage: Some(proto::ResourceUsage {
+                    io_pressure,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect("executed");
+            executed.usage
+        };
+        let measured = parse(Some(prost_types::Duration {
+            seconds: 22,
+            nanos: 0,
+        }));
+        assert_eq!(measured.io_pressure, Some(Duration::from_secs(22)));
+        assert_eq!(measured.cpu_pressure, None);
+        assert_eq!(
+            parse(Some(prost_types::Duration {
+                seconds: 0,
+                nanos: 0,
+            }))
+            .io_pressure,
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse(None).io_pressure,
+            None,
+            "an older worker's Executed has no io_pressure: None, never zero"
         );
     }
 

@@ -63,6 +63,9 @@ const MEMORY_EVENTS_FILE: &str = "memory.events";
 /// `cgroup` v2 file reporting `CPU` time counters (`usage_usec`).
 const CPU_STAT_FILE: &str = "cpu.stat";
 const CPU_PRESSURE_FILE: &str = "cpu.pressure";
+/// `cgroup` v2 file reporting I/O `PSI` stall counters. Like the other pressure files it belongs
+/// to every cgroup the kernel keeps `PSI` for, whichever controllers are enabled for it.
+const IO_PRESSURE_FILE: &str = "io.pressure";
 
 /// Measured resource usage accumulated for one execution attempt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +75,10 @@ pub struct AttemptUsage {
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), when measured.
     /// `None` when `cpu.pressure` is absent or unreadable; never fabricated as zero.
     pub cpu_pressure: Option<Duration>,
+    /// Cumulative I/O pressure stall time (`io.pressure` `some` total), when measured. `None`
+    /// when `io.pressure` is absent or unreadable; never fabricated as zero. A measurement only:
+    /// nothing is scheduled or killed on it.
+    pub io_pressure: Option<Duration>,
     /// True when co-residents denied this attempt its reserved CPU share for at least
     /// [`gang_scheduler::CPU_STARVATION_TIME_PERCENT`] of its sampled lifetime (on a saturated
     /// worker under CPU PSI stall).
@@ -121,13 +128,18 @@ impl AttemptUsage {
         self.cpu_time = Some(self.cpu_time.map_or(cpu_time, |prev| prev.max(cpu_time)));
     }
 
-    /// Records cumulative CPU pressure stall time (`cpu.pressure` `some` total), retaining the
-    /// maximum monotonic reading.
-    pub fn record_cpu_pressure(&mut self, cpu_pressure: Duration) {
-        self.cpu_pressure = Some(
-            self.cpu_pressure
-                .map_or(cpu_pressure, |prev| prev.max(cpu_pressure)),
-        );
+    /// Records the pressure stall times of `sample`, each retaining its maximum monotonic reading
+    /// and staying `None` while the kernel has reported none.
+    pub fn record_pressure(&mut self, sample: &AttemptCgroupSample) {
+        for (slot, total_usec) in [
+            (&mut self.cpu_pressure, sample.cpu_psi_total_usec),
+            (&mut self.io_pressure, sample.io_psi_total_usec),
+        ] {
+            if let Some(total_usec) = total_usec {
+                let stall = Duration::from_micros(total_usec);
+                *slot = Some(slot.map_or(stall, |previous| previous.max(stall)));
+            }
+        }
     }
 
     /// Records hierarchical `OOM` kills, retaining the maximum monotonic count.
@@ -141,6 +153,7 @@ impl AttemptUsage {
         proto::ResourceUsage {
             cpu_time: self.cpu_time.map(duration_to_proto),
             cpu_pressure: self.cpu_pressure.map(duration_to_proto),
+            io_pressure: self.io_pressure.map(duration_to_proto),
             cpu_starved: self.cpu_starved,
             peak_memory_bytes: self.peak_memory_bytes,
             peak_disk_bytes: self.peak_disk_bytes,
@@ -306,6 +319,8 @@ pub struct AttemptCgroupSample {
     pub cpu_time: Option<Duration>,
     /// Cumulative CPU stall time from the attempt's CPU pressure counter.
     pub cpu_psi_total_usec: Option<u64>,
+    /// Cumulative I/O stall time from the attempt's I/O pressure counter.
+    pub io_psi_total_usec: Option<u64>,
     /// Hierarchical `OOM` kills from `memory.events` (`oom_kill`).
     pub oom_kills: u64,
 }
@@ -319,6 +334,7 @@ impl AttemptCgroupSample {
             || self.peak_memory_bytes.is_some()
             || self.cpu_time.is_some()
             || self.cpu_psi_total_usec.is_some()
+            || self.io_psi_total_usec.is_some()
             || self.oom_kills > 0
     }
 }
@@ -431,16 +447,8 @@ impl SampleProbe for SystemProbe {
             .flatten()
             .and_then(|text| parse_cpu_stat_usage(&text))
             .and_then(|duration| u64::try_from(duration.as_micros()).ok());
-        let psi = gang_os::fs::read_to_string_optional(&pool.join(CPU_PRESSURE_FILE))
-            .ok()
-            .flatten()
-            .and_then(|text| parse_psi_total_us(&text))
-            .or_else(|| {
-                gang_os::fs::read_to_string_optional(Path::new("/proc/pressure/cpu"))
-                    .ok()
-                    .flatten()
-                    .and_then(|text| parse_psi_total_us(&text))
-            });
+        let psi = read_psi_total_us(&pool.join(CPU_PRESSURE_FILE))
+            .or_else(|| read_psi_total_us(Path::new("/proc/pressure/cpu")));
         CpuPoolSample {
             usage_usec,
             psi_total_usec: psi,
@@ -539,10 +547,8 @@ pub fn read_cgroup_sample(cgroup: &Path) -> AttemptCgroupSample {
         .ok()
         .flatten()
         .and_then(|text| parse_cpu_stat_usage(&text));
-    let cpu_psi_total_usec = gang_os::fs::read_to_string_optional(&cgroup.join(CPU_PRESSURE_FILE))
-        .ok()
-        .flatten()
-        .and_then(|text| parse_psi_total_us(&text));
+    let cpu_psi_total_usec = read_psi_total_us(&cgroup.join(CPU_PRESSURE_FILE));
+    let io_psi_total_usec = read_psi_total_us(&cgroup.join(IO_PRESSURE_FILE));
     let oom_kills = gang_os::fs::read_to_string_optional(&cgroup.join(MEMORY_EVENTS_FILE))
         .ok()
         .flatten()
@@ -554,8 +560,18 @@ pub fn read_cgroup_sample(cgroup: &Path) -> AttemptCgroupSample {
         peak_memory_bytes,
         cpu_time,
         cpu_psi_total_usec,
+        io_psi_total_usec,
         oom_kills,
     }
+}
+
+/// The cumulative `some` stall time in microseconds of the `PSI` file at `path`, or `None` when
+/// the kernel keeps none (no `PSI`, or not readable): absence is never a measured zero.
+fn read_psi_total_us(path: &Path) -> Option<u64> {
+    gang_os::fs::read_to_string_optional(path)
+        .ok()
+        .flatten()
+        .and_then(|text| parse_psi_total_us(&text))
 }
 
 fn parse_working_set(text: &str, current: Option<u64>) -> Option<u64> {
@@ -688,11 +704,7 @@ const fn read_process_tree_bytes(_wrapper: u32, _sandbox: Option<u32>) -> Option
 /// Reads worker-wide action memory pool `PSI` and available bytes from `pool_cgroup`.
 #[must_use]
 pub fn read_memory_pool_sample(pool_cgroup: &Path) -> MemoryPoolSample {
-    let psi_total_us =
-        gang_os::fs::read_to_string_optional(&pool_cgroup.join(MEMORY_PRESSURE_FILE))
-            .ok()
-            .flatten()
-            .and_then(|text| parse_psi_total_us(&text));
+    let psi_total_us = read_psi_total_us(&pool_cgroup.join(MEMORY_PRESSURE_FILE));
     let current = gang_os::fs::read_to_string_optional(&pool_cgroup.join(MEMORY_CURRENT_FILE))
         .ok()
         .flatten()
@@ -1418,11 +1430,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             entry.cgroup = Some(cgroup);
             entry.usage.record_oom_kills(sample.oom_kills);
-            if let Some(cpu_psi_total_usec) = sample.cpu_psi_total_usec {
-                entry
-                    .usage
-                    .record_cpu_pressure(Duration::from_micros(cpu_psi_total_usec));
-            }
+            entry.usage.record_pressure(&sample);
             let pressure = sample.cpu_psi_total_usec.map(|total| (now, total));
             let previous_pressure = std::mem::replace(&mut entry.cpu_psi_previous, pressure);
             entry.cpu_psi_percent =
@@ -1756,11 +1764,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
             if let Some(cpu_time) = sample.cpu_time {
                 entry.usage.record_cpu_time(cpu_time);
             }
-            if let Some(cpu_psi_total_usec) = sample.cpu_psi_total_usec {
-                entry
-                    .usage
-                    .record_cpu_pressure(Duration::from_micros(cpu_psi_total_usec));
-            }
+            entry.usage.record_pressure(&sample);
             entry.usage.record_oom_kills(sample.oom_kills);
             let observed = sample
                 .working_set_memory_bytes
@@ -2133,6 +2137,7 @@ mod tests {
                     AttemptCgroupSample {
                         cpu_time: Some(Duration::from_micros(cpu)),
                         cpu_psi_total_usec: Some(psi),
+                        io_psi_total_usec: None,
                         ..AttemptCgroupSample::default()
                     },
                 );
@@ -2215,6 +2220,7 @@ mod tests {
                     AttemptCgroupSample {
                         cpu_time: Some(Duration::from_micros(second * cpu)),
                         cpu_psi_total_usec: Some(psi),
+                        io_psi_total_usec: None,
                         ..AttemptCgroupSample::default()
                     },
                 );
@@ -2478,6 +2484,7 @@ mod tests {
                     current_memory_bytes: Some(if second == 5 { 1_400 } else { 1_000 }),
                     cpu_time: Some(Duration::from_millis(second * 1_500)),
                     cpu_psi_total_usec: Some(second * 500_000),
+                    io_psi_total_usec: None,
                     ..AttemptCgroupSample::default()
                 },
             );
@@ -2529,6 +2536,7 @@ mod tests {
                 AttemptCgroupSample {
                     cpu_time: Some(Duration::ZERO),
                     cpu_psi_total_usec: Some(0),
+                    io_psi_total_usec: None,
                     ..AttemptCgroupSample::default()
                 },
             );
@@ -2542,6 +2550,7 @@ mod tests {
                 AttemptCgroupSample {
                     cpu_time: Some(Duration::from_millis(attempt_cpu_ms)),
                     cpu_psi_total_usec: Some(psi_us),
+                    io_psi_total_usec: None,
                     ..AttemptCgroupSample::default()
                 },
             );
@@ -2604,6 +2613,7 @@ mod tests {
             AttemptCgroupSample {
                 cpu_time: Some(Duration::ZERO),
                 cpu_psi_total_usec: Some(0),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
         );
@@ -2620,6 +2630,7 @@ mod tests {
             AttemptCgroupSample {
                 cpu_time: Some(Duration::from_millis(1_500)),
                 cpu_psi_total_usec: Some(500_000),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
         );
@@ -2671,6 +2682,7 @@ mod tests {
             AttemptCgroupSample {
                 cpu_time: Some(Duration::ZERO),
                 cpu_psi_total_usec: Some(0),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
         );
@@ -2692,6 +2704,7 @@ mod tests {
             AttemptCgroupSample {
                 cpu_time: Some(Duration::from_secs(3)),
                 cpu_psi_total_usec: Some(1_000_000),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
         );
@@ -2735,6 +2748,7 @@ mod tests {
             AttemptCgroupSample {
                 cpu_time: Some(Duration::ZERO),
                 cpu_psi_total_usec: Some(0),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
         );
@@ -2749,6 +2763,7 @@ mod tests {
             AttemptCgroupSample {
                 cpu_time: Some(Duration::from_millis(1_500)),
                 cpu_psi_total_usec: Some(500_000),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
         );
@@ -2769,6 +2784,7 @@ mod tests {
                 AttemptCgroupSample {
                     cpu_time: Some(Duration::from_millis(1_500 + healthy_secs * 4_000)),
                     cpu_psi_total_usec: Some(500_000),
+                    io_psi_total_usec: None,
                     ..AttemptCgroupSample::default()
                 },
             );
@@ -2926,6 +2942,7 @@ mod tests {
                 peak_memory_bytes: Some(420_000),
                 cpu_time: Some(Duration::from_millis(50)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -2937,6 +2954,7 @@ mod tests {
                 peak_memory_bytes: Some(260_000),
                 cpu_time: Some(Duration::from_millis(80)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3034,6 +3052,7 @@ mod tests {
                 peak_memory_bytes: None,
                 cpu_time: Some(Duration::from_millis(10)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3046,6 +3065,7 @@ mod tests {
                 peak_memory_bytes: None,
                 cpu_time: Some(Duration::from_millis(10)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3114,6 +3134,7 @@ mod tests {
                 peak_memory_bytes: None,
                 cpu_time: None,
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3130,6 +3151,7 @@ mod tests {
                 peak_memory_bytes: None,
                 cpu_time: None,
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3173,6 +3195,7 @@ mod tests {
                 peak_memory_bytes: None,
                 cpu_time: None,
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3475,6 +3498,7 @@ mod tests {
                 peak_memory_bytes: Some(888),
                 cpu_time: Some(Duration::from_millis(12)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -3794,6 +3818,65 @@ mod tests {
         );
         let absent = AttemptUsage::default();
         assert_eq!(absent.to_proto().cpu_pressure, None);
+        Ok(())
+    }
+
+    #[test]
+    fn io_pressure_round_trips_present_zero_and_absent() -> Result<(), Box<dyn std::error::Error>> {
+        let both = tempfile::tempdir()?;
+        std::fs::write(
+            both.path().join(IO_PRESSURE_FILE),
+            "some avg10=3.00 avg60=1.00 avg300=0.20 total=22000000\nfull avg10=2.00 avg60=0.50 avg300=0.10 total=9000000\n",
+        )?;
+        std::fs::write(
+            both.path().join(CPU_PRESSURE_FILE),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1000\n",
+        )?;
+        let sample = read_cgroup_sample(both.path());
+        assert_eq!(
+            sample.io_psi_total_usec,
+            Some(22_000_000),
+            "the `some` line"
+        );
+        assert_eq!(sample.cpu_psi_total_usec, Some(1_000), "not mixed with CPU");
+
+        let zero = tempfile::tempdir()?;
+        std::fs::write(
+            zero.path().join(IO_PRESSURE_FILE),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )?;
+        assert_eq!(read_cgroup_sample(zero.path()).io_psi_total_usec, Some(0));
+
+        let neither = tempfile::tempdir()?;
+        let absent = read_cgroup_sample(neither.path());
+        assert_eq!(absent.io_psi_total_usec, None, "no PSI file is not zero");
+        assert!(!absent.observed());
+
+        let garbled = tempfile::tempdir()?;
+        std::fs::write(garbled.path().join(IO_PRESSURE_FILE), "not a psi file\n")?;
+        assert_eq!(read_cgroup_sample(garbled.path()).io_psi_total_usec, None);
+
+        let mut usage = AttemptUsage::default();
+        usage.record_pressure(&read_cgroup_sample(both.path()));
+        assert_eq!(usage.io_pressure, Some(Duration::from_secs(22)));
+        assert_eq!(usage.cpu_pressure, Some(Duration::from_millis(1)));
+        usage.record_pressure(&read_cgroup_sample(zero.path()));
+        assert_eq!(
+            usage.io_pressure,
+            Some(Duration::from_secs(22)),
+            "a counter never reads lower than before"
+        );
+        let mut unmeasured = AttemptUsage::default();
+        unmeasured.record_pressure(&absent);
+        assert_eq!(unmeasured.io_pressure, None);
+        assert_eq!(unmeasured.to_proto().io_pressure, None);
+        assert_eq!(
+            usage.to_proto().io_pressure,
+            Some(prost_types::Duration {
+                seconds: 22,
+                nanos: 0,
+            })
+        );
         Ok(())
     }
 }

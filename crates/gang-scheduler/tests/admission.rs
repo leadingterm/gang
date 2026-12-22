@@ -451,6 +451,7 @@ fn adversarial_escalation_kill_sample_and_disk_shortage_cycles() {
             attempt_id: att2_id.clone(),
             usage: AttemptUsage {
                 cpu_pressure: None,
+                io_pressure: None,
                 cpu_starved: false,
                 peak_memory: Some(Bytes::gib(18)),
                 peak_disk: Some(Bytes::gib(2)),
@@ -566,6 +567,7 @@ fn run_memory_step_simulation(half_life_hours: u64) -> Bytes {
                     wall_time: Duration::from_secs(1),
                     oom_kills: 0,
                     cpu_pressure: None,
+                    io_pressure: None,
                 },
                 termination: Termination::Exited,
                 side_channel_memory_failure: false,

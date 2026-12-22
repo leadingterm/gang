@@ -1963,6 +1963,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 .measured
                 .and_then(|measured| measured.cpu_pressure)
                 .map(millis),
+            io_pressure_ms = attempt
+                .measured
+                .and_then(|measured| measured.io_pressure)
+                .map(millis),
             coresident_attempts = attempt.coresident_attempts,
             wall_ms = attempt.measured.map(|measured| millis(measured.wall_time)),
             oom_kills = attempt.measured.map(|measured| measured.oom_kills)

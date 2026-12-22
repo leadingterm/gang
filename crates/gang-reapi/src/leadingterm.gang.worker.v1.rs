@@ -721,6 +721,11 @@ pub struct ResourceUsage {
     /// average below the assigned reservation.
     #[prost(bool, tag = "9")]
     pub cpu_starved: bool,
+    /// Cumulative I/O pressure stall time (`io.pressure` `some` total) observed in the attempt's
+    /// cgroup; absent when the kernel does not expose PSI or the worker did not measure it. A
+    /// measurement only: nothing schedules on it.
+    #[prost(message, optional, tag = "10")]
+    pub io_pressure: ::core::option::Option<::prost_types::Duration>,
 }
 impl ::prost::Name for ResourceUsage {
     const NAME: &'static str = "ResourceUsage";
