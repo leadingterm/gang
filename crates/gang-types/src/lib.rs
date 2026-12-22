@@ -79,8 +79,8 @@ pub mod __private;
 pub use absolute_path::{AbsolutePathBuf, AbsolutePathError};
 pub use action_environment::ActionEnvironment;
 pub use action_policy::{
-    ActionPolicyError, Capability, EgressPolicyError, FORBIDDEN_IPV4, FORBIDDEN_IPV6,
-    FleetActionPolicy, NetworkRequest, PUBLIC_IPV6, PublicEgressPolicy, ResourceCeilings,
+    ActionPolicyError, Capability, CapabilityRequest, EgressPolicyError, FORBIDDEN_IPV4,
+    FORBIDDEN_IPV6, FleetActionPolicy, PUBLIC_IPV6, PublicEgressPolicy, ResourceCeilings,
     is_public_destination,
 };
 pub use attempt::{

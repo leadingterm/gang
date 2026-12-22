@@ -13,7 +13,7 @@ use gang_spi::{
     SIDE_CHANNEL_FILE_ENV, Workspace,
 };
 use gang_spi::{PluginContext, PortError};
-use gang_types::{Capability, NetworkRequest};
+use gang_types::{Capability, CapabilityRequest};
 
 use crate::action_directory::ActionDirectory;
 use crate::errors::ExecError;
@@ -159,14 +159,14 @@ where
 }
 
 fn resolve_network<'a>(
-    request: NetworkRequest,
+    request: CapabilityRequest,
     grants: &std::collections::BTreeSet<Capability>,
     egress: Option<&'a gang_types::PublicEgressPolicy>,
     controller_endpoints: &'a [gang_types::Url],
 ) -> Result<NetworkAccess<'a>, ExecError> {
     match request {
-        NetworkRequest::NotRequested => Ok(NetworkAccess::Offline),
-        NetworkRequest::Requested => {
+        CapabilityRequest::NotRequested => Ok(NetworkAccess::Offline),
+        CapabilityRequest::Requested => {
             if !grants.contains(&Capability::Network) {
                 return Err(ExecError::NetworkNotGranted);
             }

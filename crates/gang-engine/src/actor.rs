@@ -2319,11 +2319,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
         let mut platform: HashMap<String, String> = meta.map_or_else(HashMap::new, |m| {
             m.platform
                 .iter()
-                .filter(|(k, v)| {
-                    !(k.as_str() == gang_types::property::NETWORK
-                        && (v.is_empty()
-                            || v.as_str() == gang_types::NetworkRequest::NotRequested.as_str()))
-                })
+                .filter(|(k, v)| !gang_types::Capability::is_unrequested(k, v))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         });

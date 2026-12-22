@@ -8,8 +8,8 @@ use std::sync::Arc;
 use gang_clock::Clock;
 use gang_config::{ActionsConfig, ExecutionConfig, PluginSet, WorkerConfig, WorkerFleets};
 use gang_spi::{
-    ActionLimitsPort, CacheStorePort, NodeLifecyclePort, ProvisionerPort, SchedulerPort,
-    ScratchVolumePort, WorkloadCredentialPort,
+    ActionLimitsPort, CacheStorePort, CapabilityProbe, NodeLifecyclePort, ProvisionerPort,
+    SchedulerPort, ScratchVolumePort, WorkloadCredentialPort,
 };
 
 use crate::credentials::Enroller;
@@ -25,6 +25,8 @@ pub trait WorkerDeployment: 'static {
         + WorkloadCredentialPort;
     /// The cache stores the worker reads and writes through.
     type Cache: CacheStorePort;
+    /// The probe that proves, on this node, the capabilities its fleet grants.
+    type Capabilities: CapabilityProbe;
     /// The scheduler that builds and runs the worker.
     type Scheduler: SchedulerPort;
     /// The kernel limits each action runs under.
@@ -44,6 +46,8 @@ pub struct WorkerParts<D: WorkerDeployment> {
     pub provisioner: D::Provisioner,
     /// The cache stores the worker reads and writes through.
     pub cache: D::Cache,
+    /// The probe that proves, on this node, the capabilities its fleet grants.
+    pub capabilities: D::Capabilities,
     /// The scheduler that builds and runs the worker.
     pub scheduler: D::Scheduler,
     /// The clock that times certificate refresh and preemption.

@@ -185,6 +185,21 @@ exec_properties = {"ISA": "x86-64", "network": "requested"}
 
 `gang setup` pins the default platforms. A workspace with explicit `exec_properties` must add `gang_action_environment` itself, read from the `GANG_ACTION_ENVIRONMENT` repository environment through a repository rule: copy `bazel/action_environment/repository.bzl` from Gang's repository. Merge it into the platform and keep the ISA of your selected execution platform: `exec_properties = dict(EXEC_PROPERTIES, ISA = "x86-64", network = "requested")`.
 
+### Hardware instruction counters
+
+Instruction-count benchmarks and gates can request user-space hardware counters (`perf_event_open` with `PERF_COUNT_HW_INSTRUCTIONS` and `exclude_kernel`). The fleet declares the capability and each of its workers proves it at startup, so it needs instance types that expose hardware counters to the guest and a fleet of its own. On Gang's production fleet, `r8id.4xlarge` workers exposed them and `r6idn.4xlarge` workers did not; that is an observation of that fleet, not an AWS guarantee, so the worker's startup proof is what decides:
+
+```toml
+[fleets.actions]
+grants = ["perf_counters"]
+```
+
+```starlark
+exec_properties = {"ISA": "x86-64", "perf_counters": "requested"}
+```
+
+A worker whose node cannot open the counter stops with an error naming the fleet, the instance type and the kernel's error instead of running actions that would fail. An action that requests `perf_counters` runs only on a fleet that grants it, and is refused at admission when none does.
+
 The `requires-network` tag alone does not transmit that remote request. See the [specification](docs/SPECIFICATION.md#34-sandboxes-gang-noop-gang-bwrap) for the complete policy, resolver and sandbox contract.
 
 ## Troubleshooting

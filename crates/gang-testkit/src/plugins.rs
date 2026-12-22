@@ -93,7 +93,10 @@ impl SandboxSelection for SandboxConfig {
                 .bwrap
                 .as_ref()
                 .is_some_and(|section| section.0.contains_key("egress")),
-            (SandboxKey::Boxed, gang_types::Capability::Network) => self.boxed.is_some(),
+            (
+                SandboxKey::Boxed,
+                gang_types::Capability::Network | gang_types::Capability::PerfCounters,
+            ) => self.boxed.is_some(),
             _ => false,
         }
     }

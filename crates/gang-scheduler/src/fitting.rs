@@ -4,9 +4,7 @@
 use std::collections::BTreeMap;
 
 use gang_config::{ColdStartTuning, DiskMinReservation, MinReservation};
-use gang_types::{
-    ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
-};
+use gang_types::{ActionResources, Bytes, Capability, FleetCatalog, FleetSet, Refusal, property};
 
 use crate::sketch::{Entry, LiveUsage, MemoryDemand, ResourceSketch, SketchKey};
 
@@ -189,9 +187,7 @@ pub fn validate_properties<'a>(
 ) -> Result<ValidatedProperties, Refusal> {
     let mut normalized: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in properties {
-        if key == property::NETWORK
-            && (value.is_empty() || value == NetworkRequest::NotRequested.as_str())
-        {
+        if Capability::is_unrequested(key, value) {
             continue;
         }
         normalized.insert(key.to_owned(), value.to_owned());

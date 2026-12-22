@@ -1944,6 +1944,71 @@ fn spot_abandoned_withdrawal_precedes_exact_twin_raise() -> TestResult {
     Ok(())
 }
 
+/// Queues `count` one-core actions whose candidates the real catalog derives from `request`.
+fn queue_admitted(
+    w: &mut Workload,
+    catalog: &gang_types::FleetCatalog,
+    request: &[(&str, &str)],
+    count: usize,
+) -> TestResult {
+    let candidates = catalog
+        .admit(request.iter().copied())
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    let start = w.h.snapshot.queued.len();
+    w.h.queue_candidates(candidates, count);
+    for row in &mut w.h.snapshot.queued[start..] {
+        row.resources.cpu_millicores = 1000;
+        row.source = Some(source(1)?);
+        row.expected = Some(secs(3600));
+    }
+    Ok(())
+}
+
+fn perf_workload() -> TestResult<(Workload, gang_types::FleetCatalog)> {
+    let main = fleet("gang-main", 2, 1)?;
+    let mut perf = fleet("gang-perf", 2, 1)?;
+    perf.actions
+        .grants
+        .insert(gang_types::Capability::PerfCounters);
+    let catalog = gang_types::FleetCatalog::try_new(vec![
+        gang_testkit::fleet_of(&main),
+        gang_testkit::fleet_of(&perf),
+    ])?;
+    let mut w = Workload {
+        h: Harness::with_scaling(vec![main, perf], settings(50)?),
+    };
+    w.learn_profile(source(1)?, secs(1800))?;
+    Ok((w, catalog))
+}
+
+#[test]
+fn ordinary_demand_overflows_into_a_later_perf_fleet() -> TestResult {
+    let (mut w, catalog) = perf_workload()?;
+    // Three one-core actions with no capability request: both fleets accept them, and the main
+    // fleet (declared first, at its cap of two) takes what fits before the perf fleet.
+    queue_admitted(&mut w, &catalog, &[], 3)?;
+    assert_eq!(
+        changes(&w.pass()),
+        vec![
+            Change::Scale(0, 0, 2, NeedCause::Demand),
+            Change::Scale(1, 0, 1, NeedCause::Demand)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn perf_counters_demand_never_reaches_the_main_fleet() -> TestResult {
+    let (mut w, catalog) = perf_workload()?;
+    queue_admitted(&mut w, &catalog, &[("perf_counters", "requested")], 3)?;
+    assert_eq!(
+        changes(&w.pass()),
+        vec![Change::Scale(1, 0, 2, NeedCause::Demand)],
+        "only the granting fleet scales, to its cap, and the main fleet buys nothing"
+    );
+    Ok(())
+}
+
 #[test]
 fn failed_launch_request_is_not_repeated_or_abandoned_by_a_timer() -> TestResult {
     let mut w = Workload::new(6, 16, 50)?;

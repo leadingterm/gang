@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
 
 use gang_spi::{ActionLimits, CPU_COUNT_ENV, MEMORY_KB_ENV, NETWORK_ENV};
-use gang_types::{Bytes, NetworkRequest, NonZeroBytes};
+use gang_types::{Bytes, CapabilityRequest, NonZeroBytes};
 
 use crate::{ExecError, PropertyError};
 
@@ -12,7 +12,7 @@ use crate::{ExecError, PropertyError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionProperties {
     /// Whether the action asked for network access.
-    pub network: NetworkRequest,
+    pub network: CapabilityRequest,
     /// The CPUs and memory the action reserves.
     pub limits: ActionLimits,
 }
@@ -25,10 +25,10 @@ impl ActionProperties {
     /// [`ExecError::InvalidProperty`] when a variable's value is not a valid request.
     pub fn from_environment(environment: &[(OsString, OsString)]) -> Result<Self, ExecError> {
         let network = property(environment, NETWORK_ENV, |text| {
-            text.parse::<NetworkRequest>()
+            text.parse::<CapabilityRequest>()
                 .map_err(PropertyError::Network)
         })?
-        .unwrap_or(NetworkRequest::NotRequested);
+        .unwrap_or(CapabilityRequest::NotRequested);
 
         let cpu_count = property(environment, CPU_COUNT_ENV, |text| {
             let count = text.parse::<u32>().map_err(PropertyError::Number)?;

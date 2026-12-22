@@ -47,7 +47,11 @@ fn default_program() -> PathBuf {
 
 impl SandboxPrograms for BwrapConfig {
     fn supports_capability(&self, capability: Capability) -> bool {
-        matches!(capability, Capability::Network) && self.egress.is_some()
+        match capability {
+            Capability::Network => self.egress.is_some(),
+            // The sandbox installs no seccomp filter, so `perf_event_open` reaches the kernel.
+            Capability::PerfCounters => true,
+        }
     }
 
     fn try_for_each_program<E>(
@@ -84,6 +88,7 @@ mod tests {
         let with: BwrapConfig = toml::from_str("root = '/rootfs'\n[egress]").unwrap();
         assert!(!without.supports_capability(Capability::Network));
         assert!(with.supports_capability(Capability::Network));
+        assert!(without.supports_capability(Capability::PerfCounters));
         assert_eq!(with.egress, Some(EgressPrograms::default()));
         assert!(toml::from_str::<BwrapConfig>("root = '/rootfs'\n[egress]\nunknown = 1").is_err());
         for key in ["slirp4netns", "nft", "nsenter", "ip"] {

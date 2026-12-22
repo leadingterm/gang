@@ -12,6 +12,8 @@ use std::ptr;
 use tokio::io::Interest;
 use unix_ready::AsyncDescriptor;
 
+use crate::errors::CounterError;
+
 /// Arms parent-death SIGKILL and checks that the expected parent survived setup.
 ///
 /// # Errors
@@ -119,6 +121,108 @@ pub fn enter_attempt_mounts(supervisor: std::os::fd::BorrowedFd<'_>) -> io::Resu
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The `perf_event_attr` prefix up to `PERF_ATTR_SIZE_VER0`, the oldest layout the kernel accepts.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct PerfEventAttr {
+    kind: u32,
+    size: u32,
+    config: u64,
+    sample_period: u64,
+    sample_type: u64,
+    read_format: u64,
+    flags: u64,
+    wakeup_events: u32,
+    bp_type: u32,
+    config1: u64,
+}
+
+/// Opens an enabled hardware instruction counter that counts user space only, for the calling
+/// process on any CPU, runs a short loop and requires the counter to have counted it: the counter
+/// unprivileged instruction-budget gates read.
+///
+/// # Errors
+/// [`CounterError::Open`] with the kernel's error: `ENOENT` when the host exposes no hardware
+/// counters (a virtual machine without a virtual PMU), `EACCES` or `EPERM` when
+/// `perf_event_paranoid` forbids it, or `ENOSYS` when the kernel lacks `perf_event_open`;
+/// [`CounterError::Read`] when the counter cannot be read; [`CounterError::CountsNothing`] when it
+/// opens and reads but counted no instructions.
+#[cfg(target_os = "linux")]
+pub fn probe_instruction_counter() -> Result<(), CounterError> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    const PERF_TYPE_HARDWARE: u32 = 0;
+    const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+    const PERF_ATTR_SIZE_VER0: u32 = 64;
+    const EXCLUDE_KERNEL: u64 = 1 << 5;
+    const EXCLUDE_HV: u64 = 1 << 6;
+    const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
+    const WORK: u64 = 100_000;
+
+    let attr = PerfEventAttr {
+        kind: PERF_TYPE_HARDWARE,
+        size: PERF_ATTR_SIZE_VER0,
+        config: PERF_COUNT_HW_INSTRUCTIONS,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: 0,
+        flags: EXCLUDE_KERNEL | EXCLUDE_HV,
+        wakeup_events: 0,
+        bp_type: 0,
+        config1: 0,
+    };
+    // SAFETY: attr is a valid perf_event_attr prefix of the size it declares and outlives the
+    // call; the remaining arguments select this process on any CPU with no group leader.
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            &raw const attr,
+            0 as libc::pid_t,
+            -1 as libc::c_int,
+            -1 as libc::c_int,
+            PERF_FLAG_FD_CLOEXEC,
+        )
+    };
+    let Ok(descriptor) = i32::try_from(descriptor) else {
+        return Err(CounterError::Open(io::Error::from_raw_os_error(
+            libc::EOVERFLOW,
+        )));
+    };
+    if descriptor < 0 {
+        return Err(CounterError::Open(io::Error::last_os_error()));
+    }
+    // SAFETY: a successful perf_event_open returned a descriptor this call owns.
+    let counter = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    let mut sink = 0_u64;
+    for step in 0..WORK {
+        sink = std::hint::black_box(sink.wrapping_add(step));
+    }
+    std::hint::black_box(sink);
+    let mut count = [0_u8; 8];
+    let read = rustix::io::read(&counter, &mut count)
+        .map_err(|errno| CounterError::Read(io::Error::from(errno)))?;
+    if read != count.len() {
+        return Err(CounterError::Read(io::Error::from(
+            io::ErrorKind::UnexpectedEof,
+        )));
+    }
+    if u64::from_ne_bytes(count) == 0 {
+        return Err(CounterError::CountsNothing);
+    }
+    Ok(())
+}
+
+/// Hardware counters are probed on Linux only.
+///
+/// # Errors
+/// Always [`CounterError::Open`] with [`io::ErrorKind::Unsupported`].
+#[cfg(not(target_os = "linux"))]
+pub fn probe_instruction_counter() -> Result<(), CounterError> {
+    Err(CounterError::Open(io::Error::from(
+        io::ErrorKind::Unsupported,
+    )))
 }
 
 /// Returns the operating system's reported physical memory in bytes.

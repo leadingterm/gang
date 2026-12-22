@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStringExt;
 
 use gang_exec::{ActionProperties, ExecError, PropertyError};
 use gang_spi::{CPU_COUNT_ENV, MEMORY_KB_ENV, NETWORK_ENV};
-use gang_types::{NetworkRequest, NonZeroBytes};
+use gang_types::{CapabilityRequest, NonZeroBytes};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -27,7 +27,7 @@ fn properties(pairs: &[(&str, &str)]) -> Result<ActionProperties, ExecError> {
 fn empty_environment_requests_nothing() -> TestResult {
     let properties = properties(&[])?;
 
-    assert_eq!(properties.network, NetworkRequest::NotRequested);
+    assert_eq!(properties.network, CapabilityRequest::NotRequested);
     assert_eq!(properties.limits.cpu_count, None);
     assert_eq!(properties.limits.memory, None);
     Ok(())
@@ -37,7 +37,7 @@ fn empty_environment_requests_nothing() -> TestResult {
 fn empty_network_is_not_requested() -> TestResult {
     let properties = properties(&[(NETWORK_ENV, "")])?;
 
-    assert_eq!(properties.network, NetworkRequest::NotRequested);
+    assert_eq!(properties.network, CapabilityRequest::NotRequested);
     Ok(())
 }
 
@@ -45,7 +45,7 @@ fn empty_network_is_not_requested() -> TestResult {
 fn requested_network_is_requested() -> TestResult {
     let properties = properties(&[(NETWORK_ENV, "requested")])?;
 
-    assert_eq!(properties.network, NetworkRequest::Requested);
+    assert_eq!(properties.network, CapabilityRequest::Requested);
     Ok(())
 }
 
@@ -53,7 +53,7 @@ fn requested_network_is_requested() -> TestResult {
 fn not_requested_network_is_not_requested() -> TestResult {
     let properties = properties(&[(NETWORK_ENV, "not-requested")])?;
 
-    assert_eq!(properties.network, NetworkRequest::NotRequested);
+    assert_eq!(properties.network, CapabilityRequest::NotRequested);
     Ok(())
 }
 
@@ -61,7 +61,7 @@ fn not_requested_network_is_not_requested() -> TestResult {
 fn first_non_empty_network_value_wins() -> TestResult {
     let properties = properties(&[(NETWORK_ENV, ""), (NETWORK_ENV, "requested")])?;
 
-    assert_eq!(properties.network, NetworkRequest::Requested);
+    assert_eq!(properties.network, CapabilityRequest::Requested);
     Ok(())
 }
 
@@ -187,7 +187,7 @@ fn unrelated_variables_are_ignored() -> TestResult {
         ("GANG_NETWORK_EXTRA", "garbage"),
     ])?;
 
-    assert_eq!(properties.network, NetworkRequest::NotRequested);
+    assert_eq!(properties.network, CapabilityRequest::NotRequested);
     assert_eq!(properties.limits.cpu_count, None);
     assert_eq!(properties.limits.memory, None);
     Ok(())

@@ -1776,7 +1776,7 @@ impl Simulation {
         if self.behaviour.build == BuildFailure::BeforeScaleOut {
             return Ok(Some(BuildOutcome::new(Some(34), "UNAVAILABLE".to_owned())));
         }
-        if probes.contains(&Probe::NetworkRequested)
+        if probes.contains(&Probe::CapabilityRequested)
             && self.variant.permit_network == PermitNetwork::Denied
             && self.behaviour.routing != Routing::IgnoresProperties
         {

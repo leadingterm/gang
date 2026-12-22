@@ -32,7 +32,9 @@ use gang_worker::{
     WorkerDeployment, WorkerParts, WorkerSettings,
 };
 
-pub use gang_testkit::{Behaviour, FakeCache, FakeScheduler, RecordedSpec, RecordedTls};
+pub use gang_testkit::{
+    Behaviour, FakeCache, FakeScheduler, RecordedSpec, RecordedTls, ScriptedProbe,
+};
 use gang_testkit::{
     BoxedSection, CallCount, CallLog, FakeProvisioner, Opaque, RecordingLimits, SandboxConfig,
     SandboxKey, TestLimits, TestPlugins,
@@ -334,6 +336,7 @@ pub struct FakeDeployment;
 impl WorkerDeployment for FakeDeployment {
     type Provisioner = FakeProvisioner;
     type Cache = FakeCache;
+    type Capabilities = ScriptedProbe;
     type Scheduler = FakeScheduler;
     type Limits = RecordingLimits;
     type Clock = Arc<TestClock>;
@@ -419,6 +422,8 @@ pub struct Harness {
     pub provisioner: FakeProvisioner,
     /// The cache fake.
     pub cache: FakeCache,
+    /// The capability probe: every capability is provided until a test scripts a refusal.
+    pub capabilities: ScriptedProbe,
     /// The scheduler fake.
     pub scheduler: FakeScheduler,
     /// The action limits double.
@@ -473,6 +478,7 @@ impl Harness {
             executable,
             bin,
             cache: FakeCache,
+            capabilities: ScriptedProbe::default(),
             scheduler,
             limits,
             enroller: FakeEnroller::new(),
@@ -521,6 +527,7 @@ impl Harness {
         WorkerParts {
             provisioner: self.provisioner.clone(),
             cache: self.cache,
+            capabilities: self.capabilities.clone(),
             scheduler: self.scheduler.clone(),
             clock: self.clock.clone(),
             transport: if tls {

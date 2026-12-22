@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use crate::{
-    ActionEnvironment, Capability, FleetActionPolicy, FleetName, InstanceType, Isa, NetworkRequest,
+    ActionEnvironment, CapabilityRequest, FleetActionPolicy, FleetName, InstanceType, Isa,
     NonZeroBytes, Resources, property,
 };
 
@@ -128,14 +128,12 @@ impl FleetProperties {
         }));
         let option_count = entries.len() - Self::FIXED_ENTRY_COUNT;
         for capability in &actions.grants {
-            match capability {
-                Capability::Network => entries.push(Entry {
-                    key: capability.property(),
-                    value: NetworkRequest::Requested.as_str().to_owned(),
-                    rule: Rule::Capability,
-                    capacity: None,
-                }),
-            }
+            entries.push(Entry {
+                key: capability.property(),
+                value: CapabilityRequest::Requested.as_str().to_owned(),
+                rule: Rule::Capability,
+                capacity: None,
+            });
         }
         Self {
             entries,
@@ -330,7 +328,7 @@ fn minimum(key: &'static str, capacity: u64, limit: u64) -> Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Bytes, FleetCatalog};
+    use crate::{Bytes, Capability, FleetCatalog};
 
     fn gang_x86() -> FleetProperties {
         let name = FleetName::try_new("gang-x86").unwrap();
@@ -399,6 +397,31 @@ mod tests {
             [],
         );
         assert_eq!(without_options.options().count(), 0);
+    }
+
+    #[test]
+    fn every_grant_registers_its_capability_property() {
+        let actions = FleetActionPolicy {
+            grants: [Capability::Network, Capability::PerfCounters]
+                .into_iter()
+                .collect(),
+            ..FleetActionPolicy::default()
+        };
+        let fleet = FleetProperties::new(
+            &FleetName::try_new("granted").unwrap(),
+            Isa::X86_64,
+            &"bwrap",
+            &"host:test".parse().unwrap(),
+            Resources {
+                vcpus: 4,
+                memory: Bytes::new(8 << 30),
+                disk: Bytes::new(100 << 30),
+            },
+            &actions,
+            [],
+        );
+        assert_eq!(fleet.get(property::NETWORK), Some("requested"));
+        assert_eq!(fleet.get(property::PERF_COUNTERS), Some("requested"));
     }
 
     #[test]

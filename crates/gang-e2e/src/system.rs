@@ -177,7 +177,7 @@ gang_types::string_enum! {
         /// its working directory is writable.
         Isolated = "isolated",
         /// Probes network access with `network = requested`.
-        NetworkRequested = "network_requested",
+        CapabilityRequested = "network_requested",
         /// Records that it ran; sets the `ISA` exec property explicitly.
         Pinned = "pinned",
         /// Copies a large input to a distinct output for cache traffic observation.

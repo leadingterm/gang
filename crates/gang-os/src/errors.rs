@@ -98,6 +98,20 @@ pub enum RunError {
     },
 }
 
+/// Why the hardware instruction counter cannot be relied on.
+#[derive(Debug, thiserror::Error)]
+pub enum CounterError {
+    /// The kernel refused to open the counter.
+    #[error("cannot open a hardware instruction counter")]
+    Open(#[source] io::Error),
+    /// The counter opened but could not be read.
+    #[error("cannot read the hardware instruction counter")]
+    Read(#[source] io::Error),
+    /// The counter opened and read, but counted no instructions of a loop that ran.
+    #[error("the hardware instruction counter counted nothing")]
+    CountsNothing,
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
