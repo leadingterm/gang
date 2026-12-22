@@ -7986,6 +7986,70 @@ mod tests {
     }
 
     #[test]
+    fn an_action_uploading_its_outputs_is_still_running_with_its_waiters() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let worker = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("register");
+        sched
+            .execute(now(2), exec_req("operations/a", b"a", 100), &mut out)
+            .expect("execute");
+        let (_, _, attempt, _) = extract_assign(&out).expect("assigned");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt.clone(),
+            },
+            &mut out,
+        );
+        sched.on_worker(
+            now(4),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: attempt.clone(),
+                usage: AttemptUsage::default(),
+                termination: Termination::Exited,
+                side_channel_memory_failure: false,
+            }),
+            &mut out,
+        );
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert_eq!(
+            waiters,
+            [build()],
+            "the process exited but the build still waits for the outputs"
+        );
+
+        sched.on_worker(
+            now(5),
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id: attempt,
+                status: CompletionStatus::Ok,
+                execution_timestamps: Some((now(3).wall, now(4).wall)),
+            }),
+            &mut out,
+        );
+        let mut view = ActionsView::default();
+        sched.actions(
+            ListingLimits {
+                running: 10,
+                queued: 10,
+                waiters: 4,
+            },
+            &mut view,
+        );
+        assert!(view.running.is_empty(), "a completed action is not running");
+    }
+
+    #[test]
     fn waiters_beyond_the_bound_are_counted_not_listed() {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());

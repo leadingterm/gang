@@ -109,7 +109,7 @@ fn incremental_checker_matches_full_oracle_and_changed_set_is_complete() {
 fn check_projections(sim: &mut Sim, context: &str) {
     sim.check_snapshot_parity(context);
     sim.check_listing_parity(context);
-    let expected_executing = sim.count_executing();
+    let expected_executing = sim.count_listed_running();
     let total_queued = sim.scheduler.queue().len();
     sim.check_full_listing(expected_executing, total_queued);
 

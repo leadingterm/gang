@@ -622,7 +622,8 @@ pub struct ListingLimits {
 /// The actions the scheduler holds, as [`SchedulerPort::actions`] reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ActionsView {
-    /// The running actions, ordered by operation.
+    /// The running actions, ordered by operation: every action on a worker until the worker
+    /// reports it completed, including one whose process exited and whose outputs are uploading.
     pub running: Vec<RunningActionView>,
     /// The queued actions, highest priority first, then oldest.
     pub queued: Vec<QueuedActionView>,

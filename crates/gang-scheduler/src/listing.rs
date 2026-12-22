@@ -1,12 +1,14 @@
 //! Direct domain-to-[`ActionsView`] projection bounded by [`ListingLimits`] (`§5.9`).
 //!
 //! Reads queued operations directly from [`OperationQueue::global_iter`] in `O(limit)` without
-//! sorting, and running operations from [`Attempts`] ordered by operation name.
+//! sorting, and running operations from [`Attempts`] ordered by operation name. A running operation
+//! stays listed until its worker reports `Completed`, outputs uploaded, although the worker's own
+//! count of running actions stops at `Executed`, when CPU and memory are released.
 
 use gang_spi::{ActionInfo, ActionsView, ListingLimits, QueuedActionView, RunningActionView};
 use gang_types::{ActionResources, Refusal};
 
-use crate::attempts::{AttemptPhase, Attempts};
+use crate::attempts::Attempts;
 use crate::operations::{Operation, OperationStage, Operations};
 use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
@@ -33,9 +35,6 @@ pub fn fill_actions(
         let Some(attempt) = attempts.get(attempt_key) else {
             continue;
         };
-        if attempt.phase == AttemptPhase::Executed {
-            continue;
-        }
         let Some(op) = operations.get(op_key) else {
             continue;
         };
