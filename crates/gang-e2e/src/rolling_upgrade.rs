@@ -1654,12 +1654,12 @@ fn is_seed_probe(snap: &gang_scheduler::Snapshot) -> bool {
 }
 
 /// The sample count of every record that decodes as the seed probe's resource history snapshot
-/// (`NLHS` v5 or v6), by key.
+/// (`NLHS` v6), by key.
 fn collect_seed_samples(records: &[(String, Vec<u8>)]) -> BTreeMap<String, u32> {
     records
         .iter()
         .filter_map(|(id, raw)| {
-            let (_, snap) = decode_inline_resource_snapshot(raw)?;
+            let snap = decode_inline_resource_snapshot(raw)?;
             let (_, entry) = snap.entries.first().filter(|_| is_seed_probe(&snap))?;
             Some((id.clone(), entry.samples))
         })
@@ -1667,16 +1667,15 @@ fn collect_seed_samples(records: &[(String, Vec<u8>)]) -> BTreeMap<String, u32> 
 }
 
 fn format_history_versions<'a>(records: impl IntoIterator<Item = &'a [u8]>) -> String {
-    let (mut v5, mut v6, mut other, mut total) = (0_usize, 0_usize, 0_usize, 0_usize);
+    let (mut v6, mut other) = (0_usize, 0_usize);
     for raw in records {
-        total += 1;
-        match decode_inline_resource_snapshot(raw).map(|(version, _)| version) {
-            Some(5) => v5 += 1,
-            Some(6) => v6 += 1,
-            _ => other += 1,
+        if decode_inline_resource_snapshot(raw).is_some() {
+            v6 += 1;
+        } else {
+            other += 1;
         }
     }
-    format!("v5={v5} v6={v6} other={other} total={total}")
+    format!("v6={v6} other={other} total={}", v6 + other)
 }
 
 /// Validates the resource history after the candidate's upgrade build: the candidate adds no key,
@@ -1708,7 +1707,7 @@ fn collect_carried_history(
             let Some(&before_samples) = before.get(*id) else {
                 return false;
             };
-            let Some((6, snap)) = decode_inline_resource_snapshot(raw) else {
+            let Some(snap) = decode_inline_resource_snapshot(raw) else {
                 return false;
             };
             snap.generations == expected_gens
@@ -1730,8 +1729,8 @@ fn collect_carried_history(
 }
 
 /// Strips the 56-byte `GH01` inline `LearnedHistoryStore` head envelope and decodes the inner
-/// `NLHS` resource snapshot, returning `(snapshot_version, Snapshot)`.
-fn decode_inline_resource_snapshot(raw: &[u8]) -> Option<(u8, gang_scheduler::Snapshot)> {
+/// `NLHS` resource snapshot.
+fn decode_inline_resource_snapshot(raw: &[u8]) -> Option<gang_scheduler::Snapshot> {
     const HEAD_HEADER_BYTES: usize = 56;
     if raw.len() < HEAD_HEADER_BYTES + 14 || &raw[..4] != b"GH01" || raw[52..56] != [0, 0, 0, 0] {
         return None;
@@ -1740,14 +1739,7 @@ fn decode_inline_resource_snapshot(raw: &[u8]) -> Option<(u8, gang_scheduler::Sn
     if body[0] != 1 || &body[9..13] != b"NLHS" {
         return None;
     }
-    let version = body[13];
-    let snap = gang_scheduler::Snapshot::decode(
-        &body[9..],
-        1,
-        Duration::from_hours(gang_scheduler::DEFAULT_HALF_LIFE_HOURS),
-    )
-    .ok()?;
-    Some((version, snap))
+    gang_scheduler::Snapshot::decode(&body[9..], 1).ok()
 }
 
 impl Upgrade<'_> {
@@ -2444,8 +2436,7 @@ mod tests {
     #[test]
     fn inline_history_envelope_decodes_the_record_and_counts_its_samples() {
         let record = learned_record(&HISTORY_SEED_PROBE.label(), 2);
-        let (version, snap) = decode_inline_resource_snapshot(&record).expect("decodes");
-        assert_eq!(version, 6);
+        let snap = decode_inline_resource_snapshot(&record).expect("decodes");
         assert_eq!(
             snap.generations,
             gang_scheduler::ResourceGenerations::CURRENT
@@ -2453,7 +2444,7 @@ mod tests {
         assert_eq!(snap.entries[0].1.samples, 2);
         assert_eq!(
             format_history_versions([record.as_slice(), b"not-a-snapshot".as_slice()]),
-            "v5=0 v6=1 other=1 total=2"
+            "v6=1 other=1 total=2"
         );
         let other = learned_record(&Probe::ControllerLoss0.label(), 7);
         assert_eq!(

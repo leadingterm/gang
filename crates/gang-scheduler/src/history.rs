@@ -141,7 +141,9 @@ impl Histories {
 
     /// Restores compatible live resource and duration records, clearing prior entries.
     ///
-    /// Incompatible, expired, seeded, or malformed records are silently discarded.
+    /// Incompatible, expired, seeded, or malformed records are discarded. Returns how many live
+    /// resource records for the current window were discarded because their snapshot could not
+    /// be decoded: a format this controller does not read, or a corrupt body.
     ///
     /// # Errors
     ///
@@ -150,7 +152,7 @@ impl Histories {
         &mut self,
         now: Timestamp,
         records: &[LearnedHistory],
-    ) -> Result<(), SketchError> {
+    ) -> Result<usize, SketchError> {
         self.restore_for_generations(now, records, ResourceGenerations::CURRENT)
     }
 
@@ -159,10 +161,10 @@ impl Histories {
         now: Timestamp,
         records: &[LearnedHistory],
         expected: ResourceGenerations,
-    ) -> Result<(), SketchError> {
+    ) -> Result<usize, SketchError> {
         let window = self.resource.window().as_secs();
-        let half_life = self.resource.half_life();
         let mut entries = Vec::new();
+        let mut undecodable = 0;
         for record in records {
             if record.key.kind != RecordKind::ResourceHistory
                 || record.expires_at <= now
@@ -172,7 +174,8 @@ impl Histories {
             {
                 continue;
             }
-            let Ok(mut snapshot) = Snapshot::decode(&record.body[9..], 1, half_life) else {
+            let Ok(mut snapshot) = Snapshot::decode(&record.body[9..], 1) else {
+                undecodable += 1;
                 continue;
             };
             if !snapshot.generations.any_matches(expected) || snapshot.entries.len() != 1 {
@@ -207,7 +210,7 @@ impl Histories {
             .load_for_generations(snapshot, now.as_unix_millis() / 1000, expected)?;
         self.resource.age_out(now.as_unix_millis() / 1000);
         self.durations.restore(now, records);
-        Ok(())
+        Ok(undecodable)
     }
 }
 

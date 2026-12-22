@@ -212,7 +212,8 @@ impl LearnedSlot {
     }
 
     /// Restores compatible live learned histories, handling live-to-retained exit races cleanly
-    /// without holding any lock across `.await` (`§6.1`).
+    /// without holding any lock across `.await` (`§6.1`). Resource records in a format this
+    /// controller does not read are discarded and logged.
     ///
     /// # Errors
     ///
@@ -223,6 +224,21 @@ impl LearnedSlot {
         now: Timestamp,
         records: &[LearnedHistory],
     ) -> Result<(), PortError> {
+        let undecodable = self.restore_counting_undecodable(now, records).await?;
+        if undecodable > 0 {
+            tracing::warn!(
+                undecodable,
+                "learned history records in a format this controller does not read were discarded"
+            );
+        }
+        Ok(())
+    }
+
+    async fn restore_counting_undecodable(
+        &self,
+        now: Timestamp,
+        records: &[LearnedHistory],
+    ) -> Result<usize, PortError> {
         let live_tx = {
             let mut guard = self.state.lock();
             match &mut *guard {

@@ -103,7 +103,8 @@ impl Learned {
     }
 
     /// Restores compatible live resource and duration records, discarding expired or mismatched
-    /// entries (`§5.6`, `§6.1`).
+    /// entries (`§5.6`, `§6.1`). Returns how many live resource records could not be decoded
+    /// (see [`Histories::restore`]).
     ///
     /// # Errors
     ///
@@ -112,7 +113,7 @@ impl Learned {
         &mut self,
         now: Timestamp,
         records: &[LearnedHistory],
-    ) -> Result<(), SketchError> {
+    ) -> Result<usize, SketchError> {
         self.histories.restore(now, records)
     }
 }

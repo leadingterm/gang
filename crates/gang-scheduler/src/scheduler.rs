@@ -1728,7 +1728,8 @@ impl Scheduler {
         self.learned.snapshot(now, into);
     }
 
-    /// Restores compatible live learned resource and duration histories (`§5.6`).
+    /// Restores compatible live learned resource and duration histories (`§5.6`). Returns how
+    /// many live resource records could not be decoded and were discarded.
     ///
     /// # Errors
     ///
@@ -1737,7 +1738,7 @@ impl Scheduler {
         &mut self,
         now: Timestamp,
         records: &[LearnedHistory],
-    ) -> Result<(), SketchError> {
+    ) -> Result<usize, SketchError> {
         self.learned.restore(now, records)
     }
 
@@ -5718,8 +5719,7 @@ mod tests {
             .iter()
             .find(|record| record.key == crate::history::resource_key(key))
             .expect("exported history");
-        let half_life = sched.policy().actions.history_half_life.get();
-        let snapshot = crate::sketch::Snapshot::decode(&record.body[9..], 1, half_life)
+        let snapshot = crate::sketch::Snapshot::decode(&record.body[9..], 1)
             .expect("unchanged v1 payload codec");
         let exported = &snapshot.entries[0].1;
         assert_eq!(exported.current.max_memory_kb, peak_kb);

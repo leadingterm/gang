@@ -72,7 +72,7 @@ impl HistoryFixture {
         self.0.lock().snapshot(now, into);
     }
 
-    fn restore(&self, now: Timestamp, records: &[LearnedHistory]) -> Result<(), PortError> {
+    fn restore(&self, now: Timestamp, records: &[LearnedHistory]) -> Result<usize, PortError> {
         self.0
             .lock()
             .restore(now, records)
@@ -401,11 +401,7 @@ pub async fn history_incompatible<D: ExpiringRecordPort + LeaderLeasePort>(db: &
     for record in &mut records {
         match record.key.kind {
             RecordKind::ResourceHistory => {
-                let mut snap = Snapshot::decode(
-                    &record.body[9..],
-                    1,
-                    Duration::from_hours(DEFAULT_HALF_LIFE_HOURS),
-                )?;
+                let mut snap = Snapshot::decode(&record.body[9..], 1)?;
                 let label = match &snap
                     .entries
                     .first()
@@ -521,150 +517,57 @@ pub async fn history_resource_eviction<D: ExpiringRecordPort + LeaderLeasePort>(
     Ok(())
 }
 
-/// Encodes a single-entry v0.4.11 (`NLHS\x05`, unweighted count 1, single generation 4) resource
-/// history payload for `target` + `mnemonic` at `last_seen_s` inside a 2-day window.
-fn encode_v5_resource_record(
-    target: &str,
-    mnemonic: &str,
-    last_seen_s: u64,
-    window_s: u64,
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.push(1); // outer version
-    body.extend_from_slice(&window_s.to_be_bytes());
-    body.extend_from_slice(b"NLHS");
-    body.push(5); // v5 snapshot format
-    body.extend_from_slice(&4_u32.to_le_bytes()); // single sampler_generation = 4
-    body.extend_from_slice(&last_seen_s.to_le_bytes()); // written_at_s
-    body.extend_from_slice(&1_u64.to_le_bytes()); // count = 1
-    body.push(0); // SketchKey::Target
-    body.extend_from_slice(
-        &u32::try_from(target.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    body.extend_from_slice(target.as_bytes());
-    body.push(1); // Some(mnemonic)
-    body.extend_from_slice(
-        &u32::try_from(mnemonic.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    body.extend_from_slice(mnemonic.as_bytes());
-    body.extend_from_slice(&1_u32.to_le_bytes()); // samples = 1
-    // current half: 1 bucket each (count = 1) for memory, cpu, disk + maxes
-    body.push(1);
-    body.push(5);
-    body.extend_from_slice(&1_u64.to_le_bytes());
-    body.push(1);
-    body.push(11);
-    body.extend_from_slice(&1_u64.to_le_bytes());
-    body.push(1);
-    body.push(1);
-    body.extend_from_slice(&1_u64.to_le_bytes());
-    body.extend_from_slice(&22_387_u64.to_le_bytes());
-    body.extend_from_slice(&1_500_u64.to_le_bytes());
-    body.extend_from_slice(&1_536_u64.to_le_bytes());
-    // previous half: empty
-    body.extend_from_slice(&[0, 0, 0]);
-    body.extend_from_slice(&0_u64.to_le_bytes());
-    body.extend_from_slice(&0_u64.to_le_bytes());
-    body.extend_from_slice(&0_u64.to_le_bytes());
-    body.extend_from_slice(&last_seen_s.to_le_bytes());
-    let half_s = (window_s / 2).max(1);
-    body.extend_from_slice(&(last_seen_s / half_s).to_le_bytes());
-    body.push(0); // seeded = false
-    body
-}
-
-/// Upgrading from a v0.4.11 (`NLHS\x05`) record migrates in place to one `NLHS\x06` record under
-/// the same key (no dual write), and a rollback reader that skips v6 preserves it in the store.
+/// A controller that rolls back to a version that cannot read the current `NLHS\x06` records
+/// starts cold and leaves them in the store.
 ///
 /// # Errors
 /// Returns fixture or storage errors.
 /// # Panics
-/// Panics if migration duplicates keys, loses samples, or rollback deletes the v6 record.
-pub async fn history_v5_upgrade_and_v6_rollback<D: ExpiringRecordPort + LeaderLeasePort>(
+/// Panics if the record is duplicated, loses samples, or the rollback deletes it.
+pub async fn history_rollback_preserves_unread_records<D: ExpiringRecordPort + LeaderLeasePort>(
     db: &D,
 ) -> TestResult {
-    let target = "//pkg:upgrade_target";
+    let target = "//pkg:rollback_target";
     let mnemonic = "Rustc";
     let key = SketchKey::for_attempt(Some(target), Some(mnemonic), "");
     let record_key = gang_spi::RecordKey {
         kind: RecordKind::ResourceHistory,
         id: gang_scheduler::history_id(0, &[target, mnemonic]),
     };
-    let window_s = 2 * 86_400;
     let started_ms = START;
-    let at_sec = started_ms / 1000;
-    let v5_body = encode_v5_resource_record(target, mnemonic, at_sec, window_s);
 
-    // Phase 1: v0.4.11 persists an NLHS\x05 record under the single key domain.
-    let v5_lease = lease(db, "v0-4-11", started_ms, started_ms + 10 * DAY).await?;
-    let v5_record = LearnedHistory {
-        key: record_key,
-        body: v5_body,
-        expires_at: at(started_ms + 2 * DAY),
-    };
-    store()
-        .flush(db, &v5_lease, at(started_ms), &[v5_record])
-        .await?;
-
-    // Phase 2: candidate v0.4.12 restores v5, records a second observation, and flushes v6 under
-    // the exact same key (one record per key, no dual write).
-    let v6_lease = successor(db, &v5_lease, started_ms + 2_000).await?;
-    let candidate = source(2)?;
-    let mut candidate_store = store();
-    restore(
-        db,
-        &v6_lease,
-        &mut candidate_store,
-        &candidate,
-        started_ms + 2_000,
-    )
-    .await?;
-    let restored = candidate
-        .lookup_shape(&key, (started_ms + 2_000) / 1000)
-        .ok_or("v0.4.12 must restore v5 memory and disk history")?;
-    assert_eq!(
-        restored.cpu_count, None,
-        "CPU generation bump (4 -> 5) must drop v0.4.11 window-quantile CPU history"
-    );
-    assert!(
-        restored.memory_kb > 0 && restored.disk_kb > 0,
-        "v0.4.12 must preserve v5 memory and disk history across CPU generation bump"
-    );
-    candidate.observe(&key, started_ms + 4_000);
-    candidate_store
+    // Phase 1: the running controller observes the key twice and flushes one `NLHS\x06` record.
+    let lease = lease(db, "running", started_ms, started_ms + 10 * DAY).await?;
+    let running = source(2)?;
+    running.observe(&key, started_ms + 1_000);
+    running.observe(&key, started_ms + 2_000);
+    let mut running_store = store();
+    running_store
         .flush(
             db,
-            &v6_lease,
+            &lease,
             at(started_ms + 4_000),
-            &snapshot(&candidate, started_ms + 4_000),
+            &snapshot(&running, started_ms + 4_000),
         )
         .await?;
 
     let mut loaded = Vec::new();
-    candidate_store
-        .load(db, &v6_lease, at(started_ms + 4_000), &mut loaded)
+    running_store
+        .load(db, &lease, at(started_ms + 4_000), &mut loaded)
         .await?;
-    assert_eq!(loaded.len(), 1, "one record per key, no dual write");
+    assert_eq!(loaded.len(), 1, "one record per key");
     assert_eq!(loaded[0].key, record_key);
     assert_eq!(&loaded[0].body[9..14], b"NLHS\x06");
-    let v6_snap = Snapshot::decode(
-        &loaded[0].body[9..],
-        1,
-        Duration::from_hours(DEFAULT_HALF_LIFE_HOURS),
-    )?;
+    let snap = Snapshot::decode(&loaded[0].body[9..], 1)?;
     assert_eq!(
-        v6_snap.generations,
+        snap.generations,
         gang_scheduler::ResourceGenerations::CURRENT
     );
-    assert_eq!(v6_snap.entries.len(), 1);
-    assert_eq!(v6_snap.entries[0].1.samples, 2);
+    assert_eq!(snap.entries.len(), 1);
+    assert_eq!(snap.entries[0].1.samples, 2);
 
     assert_rollback_cold_start_and_preservation(
-        db, &v6_lease, record_key, &key, &loaded[0], started_ms,
+        db, &lease, record_key, &key, &loaded[0], started_ms,
     )
     .await
 }
@@ -696,7 +599,11 @@ async fn assert_rollback_cold_start_and_preservation<D: ExpiringRecordPort + Lea
     let mut future = v6_record.clone();
     future.body[13] = 7;
     let cold = source(2)?;
-    cold.restore(at(started_ms + 6_000), &[future])?;
+    assert_eq!(
+        cold.restore(at(started_ms + 6_000), &[future])?,
+        1,
+        "the record of an unknown future version is counted as discarded"
+    );
     assert!(
         cold.lookup_shape(key, (started_ms + 6_000) / 1000)
             .is_none(),
