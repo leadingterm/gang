@@ -31,6 +31,7 @@ portable_ci() {
   tools/ci-pr_test.sh
   tools/ci-targets_test.sh
   tools/ci-seeds_test.sh
+  tools/downloader-config_test.sh
 }
 
 portable_cache() {
