@@ -206,6 +206,24 @@ impl FleetView<'_> {
     }
 }
 
+/// What a pass of the generation rollout did for a fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rolled {
+    /// The rollout planned a step or is waiting on one; the rest of the pass is skipped.
+    Acted,
+    /// The rollout planned nothing, but wants this many instances requested above the fleet's
+    /// physical members while the provider refuses to launch them.
+    Surging(u32),
+    /// The rollout has nothing to do.
+    Idle,
+}
+
+impl Rolled {
+    fn acted(acted: bool) -> Self {
+        if acted { Self::Acted } else { Self::Idle }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Pass<'a> {
     hosted: &'a HostedSnapshot,
@@ -949,11 +967,22 @@ impl Reconciler {
             self.observations.reset_dwell(index);
             return;
         }
-        if pass.demand_settled && self.roll_generation(pass, view, plan) {
-            self.observations.reset_dwell(index);
-            return;
+        let mut rollout_surge = 0;
+        if pass.demand_settled {
+            match self.roll_generation(pass, view, plan) {
+                Rolled::Acted => {
+                    self.observations.reset_dwell(index);
+                    return;
+                }
+                Rolled::Surging(surge) => rollout_surge = surge,
+                Rolled::Idle => {}
+            }
         }
         let usable = usable.saturating_add(resumed);
+        // The surge the rollout still wants is not surplus while the provider refuses it: it
+        // stays requested, and the provider keeps trying, instead of being withdrawn and bought
+        // again on the next pass.
+        let unborn = unborn.saturating_sub(rollout_surge);
         let withdrawn = if view.supply_blocked() {
             unborn.min(usable.saturating_add(unborn).saturating_sub(view.needed))
         } else {
@@ -1053,10 +1082,15 @@ impl Reconciler {
         started
     }
 
-    fn roll_generation(&mut self, pass: &Pass<'_>, view: &FleetView<'_>, plan: &mut Plan) -> bool {
+    fn roll_generation(
+        &mut self,
+        pass: &Pass<'_>,
+        view: &FleetView<'_>,
+        plan: &mut Plan,
+    ) -> Rolled {
         let budget = u32::from(self.scaling.max_cordons);
         if budget == 0 {
-            return false;
+            return Rolled::Idle;
         }
         let index = view.index;
         let census = self.census[index].census;
@@ -1077,7 +1111,7 @@ impl Reconciler {
             .saturating_into();
         let available = budget.saturating_sub(census.busy_cordons.saturating_add(retiring));
         if available == 0 {
-            return awaiting_replacement;
+            return Rolled::acted(awaiting_replacement);
         }
         if let Some(standby) =
             standby_stale.filter(|standby| standby.instance_bound == Some(true) || !active_bound)
@@ -1086,15 +1120,15 @@ impl Reconciler {
                 fleet: view.index,
                 action: Action::ReplaceInstance(view.supply.instances[standby.instance].id.clone()),
             });
-            return true;
+            return Rolled::Acted;
         }
         if active_stale == 0 {
             if census.replacing == 0
                 && Self::withdraw_surplus_surge(pass, view, &self.serving[range], plan)
             {
-                return true;
+                return Rolled::Acted;
             }
-            return census.replacing > 0 && awaiting_replacement;
+            return Rolled::acted(census.replacing > 0 && awaiting_replacement);
         }
         let max = view.policy.instances.max().get();
         let target = view.needed.max(view.ceiling).max(self.planner.work(index));
@@ -1116,29 +1150,32 @@ impl Reconciler {
                 surplus.saturating_sub(standby_current).saturating_into(),
                 plan,
             );
-            return true;
+            return Rolled::Acted;
         }
         if awaiting_replacement {
-            return true;
+            return Rolled::Acted;
         }
         let uncertain = view.supply.instances.iter().any(|instance| {
             instance.lifecycle != InstanceLifecycle::Terminating
                 && instance.generation == InstanceGeneration::Unknown
         });
-        if uncertain || census.transient > 0 || view.supply_blocked() {
-            return false;
+        if uncertain || census.transient > 0 || view.hold.is_some() {
+            return Rolled::Idle;
         }
         let physical: u32 = view.supply.instances.len().saturating_into();
-        let to = physical
+        let surge_to = physical
             .saturating_add(available.min(active_stale))
-            .min(max.saturating_add(budget))
-            .min(Self::purchase_ceiling(view, census, view.supply.desired));
+            .min(max.saturating_add(budget));
+        if view.supply_blocked() {
+            return Rolled::Surging(surge_to.saturating_sub(physical));
+        }
+        let to = surge_to.min(Self::purchase_ceiling(view, census, view.supply.desired));
         if to <= view.supply.desired || to <= physical {
             if standby_stale.is_some() && active_bound {
                 Self::rollout_drains(pass, view, &mut self.serving[range], 1, 1, plan);
-                return true;
+                return Rolled::Acted;
             }
-            return false;
+            return Rolled::Idle;
         }
         plan.steps.push(PlanStep {
             fleet: index,
@@ -1149,7 +1186,7 @@ impl Reconciler {
                 summary: self.planner.scale_decision(index),
             },
         });
-        true
+        Rolled::Acted
     }
 
     fn withdraw_surplus_surge(
