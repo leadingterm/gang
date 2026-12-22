@@ -809,19 +809,26 @@ impl Sim {
         });
 
         let entry = QueueKey::new(op.priority, op.seq, op_key);
-        let expected = expected_best_worker(
-            &self.pre_workers,
-            &op.environment,
-            op.candidates,
-            op.reservation,
-            entry,
-            |fleet, worker| {
-                self.scheduler
-                    .queue()
-                    .headrooms(fleet)
-                    .find_map(|(head, held)| (held == worker).then_some(head))
-            },
-        );
+        // A higher tier passes a hold only while it has dispatch credit, which this oracle cannot
+        // see (a step can spend it between two placements), so the placement must be the best
+        // worker under either reading: the held workers it may pass, or not.
+        let expect_with = |higher_tier_passes| {
+            expected_best_worker(
+                &self.pre_workers,
+                &op.environment,
+                op.candidates,
+                op.reservation,
+                entry,
+                higher_tier_passes,
+                |fleet, worker| {
+                    self.scheduler
+                        .queue()
+                        .headrooms(fleet)
+                        .find_map(|(head, held)| (held == worker).then_some(head))
+                },
+            )
+        };
+        let (expected_passing, expected) = (expect_with(true), expect_with(false));
         if let Some((worker, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }))) =
             assigned
         {
@@ -860,10 +867,10 @@ impl Sim {
             );
             return;
         }
-        assert_eq!(
-            assigned.map(|(worker, _)| worker),
-            expected,
-            "seed={} step={}: distributed placement for {op_key:?}",
+        let placed = assigned.map(|(worker, _)| worker);
+        assert!(
+            placed == expected || placed == expected_passing,
+            "seed={} step={}: distributed placement for {op_key:?}: placed {placed:?}, best {expected:?} without passing a hold, {expected_passing:?} passing one",
             self.seed,
             self.step
         );
@@ -2561,6 +2568,7 @@ pub(crate) fn expected_best_worker(
     candidates: FleetSet,
     reservation: ActionResources,
     entry: QueueKey,
+    higher_tier_passes: bool,
     held: impl Fn(usize, WorkerKey) -> Option<QueueKey>,
 ) -> Option<WorkerKey> {
     for fleet in candidates {
@@ -2571,8 +2579,11 @@ pub(crate) fn expected_best_worker(
             }
             let other = held(fleet, key).filter(|&head| head != entry);
             if other.is_some_and(|head| {
-                PriorityTier::from_priority(entry.priority.0)
-                    <= PriorityTier::from_priority(head.priority.0)
+                let (tier, held_tier) = (
+                    PriorityTier::from_priority(entry.priority.0),
+                    PriorityTier::from_priority(head.priority.0),
+                );
+                tier <= held_tier || !higher_tier_passes
             }) {
                 continue;
             }

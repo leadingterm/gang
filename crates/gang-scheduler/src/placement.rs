@@ -260,9 +260,13 @@ fn other_head(
 
 /// Whether `head`'s hold on a worker in `fleet` lets `entry` use that worker.
 ///
-/// Higher tiers always pass. While the holder has spent its tier credit, a singleton fleet's
-/// hold yields to lower tiers that still have credit. Same-tier work never passes. A yield never
-/// releases the hold: every placement is checked against it again.
+/// A higher tier passes only while it has dispatch credit on the fleet. Without that bound a
+/// stream of higher-tier work would refill the held worker as fast as it drains, and the head
+/// would wait for the stream to end instead of for the worker: once a hold has aged one `wait`,
+/// the head starts within the drain of its worker, behind only the older heads of its own tier.
+/// While the holder has spent its tier credit, a singleton fleet's hold yields to lower tiers
+/// that still have credit. Same-tier work never passes. A yield never releases the hold: every
+/// placement is checked against it again.
 fn hold_admits(
     queue: &OperationQueue,
     workers: &WorkerRegistry,
@@ -270,7 +274,7 @@ fn hold_admits(
     head: QueueKey,
     entry: QueueKey,
 ) -> bool {
-    entry.tier() > head.tier()
+    (entry.tier() > head.tier() && queue.allows_dispatch_on_fleet(fleet, entry.priority.0))
         || (entry.tier() < head.tier()
             && is_singleton_fleet(fleet, workers)
             && !queue.allows_dispatch_on_fleet(fleet, head.priority.0)

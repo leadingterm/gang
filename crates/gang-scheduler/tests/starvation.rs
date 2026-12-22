@@ -1,0 +1,433 @@
+//! Aged heads are not starved by a steady stream of higher-tier work that uses more CPU than it
+//! reserves (the ARM fleet at 17:00 to 18:00Z on 22 Dec 2026, where medium Gate and Interactive
+//! actions waited 50 to 60 minutes).
+//!
+//! Four 15-core workers. Small Gate actions reserve 0.5 core and use 1.1; about twelve run per worker,
+//! so every worker measures above the saturation line while its ledger has room. Medium actions
+//! arrive once the fleet is full.
+
+#![cfg(test)]
+
+mod support;
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use gang_config::WholeKib;
+use gang_scheduler::{
+    AttemptUsage, CompletionStatus, Effect, HigherTierCpuLoad, OperationKey, PriorityTier,
+    Termination, TierCpuLoad, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
+    WorkerLoadSnapshot,
+};
+use gang_types::{AttemptId, InstanceId, Mnemonic, TargetLabel, property};
+use support::{Sim, headroom_catalog, headroom_policy, simple_request};
+
+const WORKERS: usize = 4;
+const PHYSICAL: u64 = 15_000;
+const SMALL_RESERVE: u32 = 500;
+const SMALL_USE: u64 = 1_100;
+const ARRIVAL_EVERY_MS: u64 = 700;
+const LARGE_AT_MS: u64 = 130_000;
+const LOAD_EVERY_MS: u64 = 2_000;
+
+struct Running {
+    worker: usize,
+    attempt_id: AttemptId,
+    end_ms: u64,
+    use_mc: u64,
+    started_ms: u64,
+    assign_seq: u64,
+}
+
+struct Arm {
+    sim: Sim,
+    workers: Vec<WorkerKey>,
+    running: HashMap<OperationKey, Running>,
+    use_by_op: HashMap<OperationKey, (u64, u64)>,
+    observed: Vec<u64>,
+    saturated: Vec<bool>,
+    sample_seq: u64,
+    admitted_seq: Vec<u64>,
+    started: HashMap<OperationKey, u64>,
+    queued_at: HashMap<OperationKey, u64>,
+    next: u64,
+    held_since: HashMap<WorkerKey, (PriorityTier, u64)>,
+    gate_starts_on_old_interactive_holds: Vec<(u64, usize)>,
+}
+
+fn small_request(name: &str) -> gang_scheduler::AdmissionRequest {
+    let mut request = simple_request(
+        name,
+        name.as_bytes(),
+        200,
+        false,
+        Some(TargetLabel::try_new("//arm:small").expect("target")),
+        Some(Mnemonic::try_new("Tlc").expect("mnemonic")),
+    );
+    request.skip_cache_lookup = true;
+    request
+}
+
+fn large_request(name: &str, priority: i32, cpu: u64) -> gang_scheduler::AdmissionRequest {
+    let mut request = simple_request(
+        name,
+        name.as_bytes(),
+        priority,
+        false,
+        Some(TargetLabel::try_new(format!("//arm:{name}")).expect("target")),
+        Some(Mnemonic::try_new("Tlc").expect("mnemonic")),
+    );
+    request.skip_cache_lookup = true;
+    request
+        .platform_properties
+        .insert(property::CPU_MILLICORES.to_owned(), cpu.to_string());
+    request
+}
+
+impl Arm {
+    fn new() -> Self {
+        let mut policy = headroom_policy(17);
+        policy.actions.cold_start.cpu_millicores = NonZeroU32::new(SMALL_RESERVE).expect("nonzero");
+        policy.actions.cold_start.memory = WholeKib::from_units(1024 * 1024);
+        policy.actions.cold_start.disk = WholeKib::from_units(1024 * 1024);
+        policy.attempt_budget = Duration::from_hours(2);
+        policy.completion_timeout = Duration::from_hours(2);
+        policy.dispatch_ack_timeout = Duration::from_hours(2);
+        policy.worker_timeout = Duration::from_hours(2);
+        policy.client_action_timeout = Duration::from_hours(4);
+        let mut sim = Sim::new(17, headroom_catalog(), policy);
+        let mut workers = Vec::new();
+        let count = WORKERS;
+        for index in 0..count {
+            let instance = InstanceId::try_new(format!("i-arm-{index}")).expect("instance");
+            workers.push(
+                sim.register_new_worker(0, std::sync::Arc::new(instance), false, false, None)
+                    .expect("worker"),
+            );
+        }
+        Self {
+            sim,
+            workers,
+            running: HashMap::new(),
+            use_by_op: HashMap::new(),
+            observed: vec![0; count],
+            saturated: vec![false; count],
+            sample_seq: 0,
+            admitted_seq: vec![0; count],
+            started: HashMap::new(),
+            queued_at: HashMap::new(),
+            next: 0,
+            held_since: HashMap::new(),
+            gate_starts_on_old_interactive_holds: Vec::new(),
+        }
+    }
+
+    fn event(&mut self, worker: WorkerKey, event: WorkerEvent) {
+        self.sim.effects.clear();
+        let now = self.sim.now();
+        self.sim
+            .scheduler
+            .on_worker(now, worker, event, &mut self.sim.effects);
+    }
+
+    fn submit(
+        &mut self,
+        request: gang_scheduler::AdmissionRequest,
+        use_mc: u64,
+        ms: u64,
+    ) -> OperationKey {
+        self.sim.effects.clear();
+        let now = self.sim.now();
+        let key = self
+            .sim
+            .scheduler
+            .execute(now, request, &mut self.sim.effects)
+            .expect("admitted");
+        self.use_by_op.insert(key, (use_mc, ms));
+        self.queued_at.insert(key, self.sim.tick_ms);
+        self.accept();
+        key
+    }
+
+    fn accept(&mut self) {
+        loop {
+            let assigned: Vec<(WorkerKey, AttemptId, OperationKey, u64)> = self
+                .sim
+                .effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        worker,
+                        attempt_id,
+                        operation,
+                        assign_seq,
+                        ..
+                    } => Some((*worker, attempt_id.clone(), *operation, *assign_seq)),
+                    _ => None,
+                })
+                .collect();
+            if assigned.is_empty() {
+                return;
+            }
+            for (worker, attempt_id, operation, assign_seq) in assigned {
+                let (use_mc, ms) = self.use_by_op[&operation];
+                self.event(
+                    worker,
+                    WorkerEvent::Accept {
+                        attempt_id: attempt_id.clone(),
+                    },
+                );
+                self.started.entry(operation).or_insert(self.sim.tick_ms);
+                let priority = self
+                    .sim
+                    .scheduler
+                    .operations()
+                    .get(operation)
+                    .map_or(0, |op| op.priority);
+                if priority >= 200
+                    && let Some(&(PriorityTier::Interactive, since)) = self.held_since.get(&worker)
+                    && self.sim.tick_ms > since + 31_000
+                {
+                    let index = self
+                        .workers
+                        .iter()
+                        .position(|&w| w == worker)
+                        .expect("worker");
+                    self.gate_starts_on_old_interactive_holds
+                        .push((self.sim.tick_ms, index));
+                }
+                let index = self
+                    .workers
+                    .iter()
+                    .position(|&w| w == worker)
+                    .expect("worker");
+                self.running.insert(
+                    operation,
+                    Running {
+                        worker: index,
+                        attempt_id,
+                        end_ms: self.sim.tick_ms + ms,
+                        use_mc,
+                        started_ms: self.sim.tick_ms,
+                        assign_seq,
+                    },
+                );
+            }
+            // Accepting may place more work; the loop reads the effects of the last event.
+        }
+    }
+
+    fn finish_due(&mut self) {
+        let now = self.sim.tick_ms;
+        let due: Vec<OperationKey> = self
+            .running
+            .iter()
+            .filter(|(_, run)| run.end_ms <= now)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            let run = self.running.remove(&key).expect("running");
+            let worker = self.workers[run.worker];
+            self.event(
+                worker,
+                WorkerEvent::Executed(WorkerExecuted {
+                    attempt_id: run.attempt_id.clone(),
+                    usage: AttemptUsage::default(),
+                    termination: Termination::Exited,
+                    side_channel_memory_failure: false,
+                }),
+            );
+            self.accept();
+            self.event(
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id: run.attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+            );
+            self.accept();
+        }
+    }
+
+    fn load_tick(&mut self) {
+        for index in 0..self.workers.len() {
+            let mut demand = 0;
+            let mut seq = self.admitted_seq[index];
+            for run in self.running.values().filter(|run| run.worker == index) {
+                demand += run.use_mc;
+                if run.started_ms + LOAD_EVERY_MS <= self.sim.tick_ms {
+                    seq = seq.max(run.assign_seq);
+                }
+            }
+            let old = self.observed[index];
+            let observed = if demand >= old {
+                demand
+            } else {
+                old - u64::try_from(u128::from(old - demand) * 2_000 / 27_000).expect("decay")
+            };
+            let percent = u128::from(observed.min(PHYSICAL)) * 100;
+            let psi = if demand > PHYSICAL {
+                u32::try_from((demand - PHYSICAL) * 100 / demand).expect("psi")
+            } else {
+                0
+            };
+            self.saturated[index] = if self.saturated[index] {
+                !(percent <= u128::from(PHYSICAL) * 75 && psi <= 5)
+            } else {
+                percent >= u128::from(PHYSICAL) * 85 || psi >= 10
+            };
+            self.observed[index] = observed;
+            self.admitted_seq[index] = seq;
+            self.sample_seq += 1;
+            let saturated = self.saturated[index];
+            let tier = TierCpuLoad {
+                observed_millicores: observed,
+                saturated,
+                elastic_millicores: observed,
+                cpu_psi_percent: Some(u8::try_from(psi.min(100)).expect("percent")),
+            };
+            let load = WorkerLoadSnapshot {
+                observed_cpu_millicores: observed,
+                non_guaranteed_observed_cpu_millicores: observed,
+                cpu_psi_percent: psi,
+                cpu_saturated: saturated,
+                reclaimable_cpu_millicores: if saturated {
+                    0
+                } else {
+                    PHYSICAL
+                        .saturating_sub(observed)
+                        .saturating_sub(PHYSICAL * 15 / 100)
+                },
+                sample_seq: self.sample_seq,
+                observed_assign_seq: seq,
+                higher_tier_cpu: Some(HigherTierCpuLoad::new(tier, tier)),
+            };
+            let worker = self.workers[index];
+            self.event(
+                worker,
+                WorkerEvent::KeepAlive {
+                    cache: None,
+                    memory_capacity: None,
+                    load: Some(load),
+                    inflight: Vec::new(),
+                },
+            );
+            self.accept();
+        }
+    }
+
+    /// Plays `until_ms` of simulated time in one-second steps: arrivals, completions, load, timers.
+    fn run_until(&mut self, until_ms: u64, mut large: impl FnMut(&mut Self, u64)) {
+        while self.sim.tick_ms < until_ms {
+            self.sim.advance_clock(1_000, false);
+            let now = self.sim.tick_ms;
+            let holds = self.holds();
+            self.held_since
+                .retain(|worker, (tier, _)| holds.iter().any(|(t, w)| w == worker && t == tier));
+            for (tier, worker) in holds {
+                self.held_since.entry(worker).or_insert((tier, now));
+            }
+            self.finish_due();
+            while self.next * ARRIVAL_EVERY_MS + 1_000 <= now {
+                let name = format!("operations/small-{}", self.next);
+                self.next += 1;
+                // Durations spread over 20 to 100 s (a fixed LCG) so completions do not come in lockstep.
+                let ms = 20_000 + (self.next.wrapping_mul(2_654_435_761) % 80) * 1_000;
+                self.submit(small_request(&name), SMALL_USE, ms);
+            }
+            large(self, now);
+            if now.is_multiple_of(LOAD_EVERY_MS) {
+                self.load_tick();
+            }
+            self.sim.effects.clear();
+            let now_t = self.sim.now();
+            self.sim.scheduler.on_timer(now_t, &mut self.sim.effects);
+            self.accept();
+        }
+    }
+
+    fn holds(&self) -> Vec<(PriorityTier, WorkerKey)> {
+        self.sim
+            .scheduler
+            .queue()
+            .headrooms(0)
+            .map(|(head, worker)| (PriorityTier::from_priority(head.priority.0), worker))
+            .collect()
+    }
+}
+
+/// Interactive 4 to 6 core actions already queued when the Gate stream saturates the fleet, as the Drey trial left them.
+const EARLY_INTERACTIVE: usize = 4;
+const EARLY_BASE: u64 = 8_000;
+/// A wait (30 s) and the longest drain of a worker held for it: the longest small action runs 100 s.
+const BOUND_MS: u64 = 130_000;
+
+/// An aged Interactive head waits for a worker to drain; the Gate stream must not refill it. Four
+/// Interactive heads and a Gate head queue ahead of it; it starts within a wait and the drain of a
+/// worker, 102 s here, not when the Gate stream dries up (271 s without the credit rule).
+#[test]
+fn an_interactive_head_starts_within_a_wait_and_a_drain_of_holding_a_worker() {
+    let mut arm = Arm::new();
+    let mut interactive = None;
+    arm.run_until(LARGE_AT_MS + 600_000, |arm, now| {
+        if now == 120_000 {
+            for index in 0..EARLY_INTERACTIVE {
+                arm.submit(
+                    large_request(
+                        &format!("early-interactive-{index}"),
+                        100,
+                        EARLY_BASE + 400 * index as u64,
+                    ),
+                    3_500,
+                    60_000,
+                );
+            }
+        }
+        if now == LARGE_AT_MS {
+            arm.submit(large_request("gate-6core", 200, 6_000), 4_000, 60_000);
+            interactive = Some(arm.submit(
+                large_request("interactive-5core", 100, 5_000),
+                4_000,
+                60_000,
+            ));
+        }
+    });
+    let wait = arm
+        .started
+        .get(&interactive.expect("interactive"))
+        .map(|at| at - LARGE_AT_MS);
+    assert!(
+        wait.is_some_and(|ms| ms <= BOUND_MS),
+        "the 5-core Interactive action waited {wait:?} ms against {BOUND_MS}"
+    );
+}
+
+/// A hold that has outlasted `wait` is the head's: Gate work passes it only with Gate dispatch
+/// credit, so a Gate stream cannot keep a worker busy that an Interactive head is draining.
+#[test]
+fn a_gate_stream_does_not_refill_a_worker_an_interactive_head_has_held_for_a_wait() {
+    let mut arm = Arm::new();
+    arm.run_until(LARGE_AT_MS + 400_000, |arm, now| {
+        if now == 120_000 {
+            for index in 0..EARLY_INTERACTIVE {
+                arm.submit(
+                    large_request(
+                        &format!("early-interactive-{index}"),
+                        100,
+                        EARLY_BASE + 400 * index as u64,
+                    ),
+                    3_500,
+                    60_000,
+                );
+            }
+        }
+    });
+    assert!(
+        arm.gate_starts_on_old_interactive_holds.is_empty(),
+        "{} Gate actions started on a worker an Interactive head had held for over 30 s; first at {:?}",
+        arm.gate_starts_on_old_interactive_holds.len(),
+        arm.gate_starts_on_old_interactive_holds.first()
+    );
+}
