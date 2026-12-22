@@ -109,7 +109,7 @@ pub fn build_args(
         "--noshow_progress",
         "--verbose_failures",
         "--keep_going",
-        "--lockfile_mode=off",
+        "--lockfile_mode=error",
         "--disk_cache=",
         "--spawn_strategy=remote",
         "--noremote_local_fallback",
@@ -123,6 +123,9 @@ pub fn build_args(
         action_tools.shell.display()
     ));
     args.push("--incompatible_strict_action_env".to_owned());
+    if let Some(cache) = &settings.repository_cache {
+        args.push(format!("--repository_cache={}", cache.display()));
+    }
     if let Some(run) = run {
         args.push(format!("--define={RUN_DEFINE}={run}"));
     }

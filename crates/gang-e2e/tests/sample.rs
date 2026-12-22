@@ -90,6 +90,7 @@ fn parameters() -> SampleParameters {
         requested_sandbox: Sandbox::Noop,
         noop_environment: "host:e2e".to_owned(),
         glibc_tool: None,
+        repository_cache: None,
     }
 }
 
@@ -209,6 +210,7 @@ fn staged_glibc_tool_keeps_content_and_permissions() {
     let destination = work.path().join("staged");
     let parameters = SampleParameters {
         glibc_tool: Some(tool),
+        repository_cache: None,
         ..parameters()
     };
 
@@ -223,6 +225,36 @@ fn staged_glibc_tool_keeps_content_and_permissions() {
             .mode()
             & 0o777,
         0o755
+    );
+}
+
+#[test]
+fn staged_bazelrc_names_the_repository_cache_after_the_sample_rc() {
+    let work = tempfile::tempdir().expect("work directory is created");
+    let source = work.path().join("source");
+    fs::create_dir(&source).expect("source is created");
+    fs::write(
+        source.join("BUILD.bazel"),
+        build_file(Probe::ALL).expect("build file formats"),
+    )
+    .expect("build file is written");
+    fs::write(source.join(".bazelrc"), "common --lockfile_mode=error\n").expect("rc is written");
+    let destination = work.path().join("staged");
+    let parameters = SampleParameters {
+        repository_cache: Some(PathBuf::from("/bundle/repository-cache")),
+        ..parameters()
+    };
+
+    stage(&source, &destination, &parameters).expect("sample stages");
+
+    assert_eq!(
+        fs::read_to_string(destination.join(".bazelrc")).expect("rc is staged"),
+        "common --lockfile_mode=error\ncommon --repository_cache=/bundle/repository-cache\n"
+    );
+    assert_eq!(
+        fs::read_to_string(source.join(".bazelrc")).expect("source rc is read"),
+        "common --lockfile_mode=error\n",
+        "the source sample is left alone"
     );
 }
 

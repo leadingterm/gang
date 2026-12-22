@@ -117,10 +117,15 @@ fn every_build_keeps_going_after_a_failed_action() {
 }
 
 #[test]
-fn every_build_disables_lockfile_updates() {
+fn every_build_resolves_modules_from_the_lock_and_the_repository_cache() {
+    let settings = Settings {
+        repository_cache: Some(PathBuf::from("/bundle/repository-cache")),
+        ..settings()
+    };
     for remote in [gang(), plain()] {
-        let args = build_args(&settings(), &action_tools(), &remote, probes(), None);
-        assert!(args.iter().any(|arg| arg == "--lockfile_mode=off"));
+        let args = build_args(&settings, &action_tools(), &remote, probes(), None);
+        assert!(args.contains(&"--lockfile_mode=error".to_owned()));
+        assert!(args.contains(&"--repository_cache=/bundle/repository-cache".to_owned()));
     }
 }
 

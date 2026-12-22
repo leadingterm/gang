@@ -445,6 +445,14 @@ opentofu_source(
     version = OPENTOFU_VERSION,
 )
 
+# Every file the e2e sample's lock selects: the harness's builds run offline against it.
+e2e_module_cache = use_repo_rule("//bazel/module_cache:repository.bzl", "module_cache")
+
+e2e_module_cache(
+    name = "e2e_module_cache",
+    lock = "//e2e:sample/MODULE.bazel.lock",
+)
+
 provider_mirror(
     name = "tofu_providers_linux_arm64",
     platform = "linux_arm64",
