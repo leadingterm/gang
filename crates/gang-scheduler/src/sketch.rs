@@ -57,16 +57,6 @@ impl ResourceGenerations {
         disk: 4,
     };
 
-    /// Uniform generations mapped from a legacy single-generation v5 header.
-    #[must_use]
-    pub const fn uniform(generation: u32) -> Self {
-        Self {
-            cpu: generation,
-            memory: generation,
-            disk: generation,
-        }
-    }
-
     /// Whether at least one dimension matches `expected`.
     #[must_use]
     pub const fn any_matches(self, expected: Self) -> bool {
@@ -115,7 +105,6 @@ pub const DEFAULT_HALF_LIFE_HOURS: u64 = 24;
 pub const DEFAULT_HEADROOM_PERCENT: u64 = 20;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"NLHS";
-const SNAPSHOT_VERSION_V5: u8 = 5;
 const SNAPSHOT_VERSION: u8 = 6;
 
 /// Fractional-half-life quantization steps: `WEIGHT_TABLE[j] = round(2^32 * 2^(j / 64))`.
@@ -814,12 +803,6 @@ impl CpuHist {
         }
     }
 
-    fn scale(&mut self, unit: u64) {
-        for weight in &mut self.0 {
-            *weight = weight.saturating_mul(unit);
-        }
-    }
-
     /// Returns the total weight across all buckets.
     #[must_use]
     pub fn total(&self) -> u64 {
@@ -886,12 +869,6 @@ impl Hist {
         }
     }
 
-    fn scale(&mut self, unit: u64) {
-        for weight in &mut self.0 {
-            *weight = weight.saturating_mul(unit);
-        }
-    }
-
     /// Returns the total weight across all buckets.
     #[must_use]
     pub fn total(&self) -> u64 {
@@ -940,12 +917,6 @@ impl Half {
         self.memory.decay(bits);
         self.cpu.decay(bits);
         self.disk.decay(bits);
-    }
-
-    fn scale(&mut self, unit: u64) {
-        self.memory.scale(unit);
-        self.cpu.scale(unit);
-        self.disk.scale(unit);
     }
 
     fn is_empty(&self) -> bool {
@@ -1416,12 +1387,6 @@ impl ResourceSketch {
     #[must_use]
     pub const fn window(&self) -> Duration {
         self.window
-    }
-
-    /// Returns the recency half-life.
-    #[must_use]
-    pub const fn half_life(&self) -> Duration {
-        self.half_life
     }
 
     /// Removes all learned entries and probation while retaining cumulative statistics.
@@ -2244,21 +2209,20 @@ impl Snapshot {
         out
     }
 
-    fn read_header(r: &mut Reader<'_>) -> Result<(u8, ResourceGenerations, u64), SketchError> {
+    fn read_header(r: &mut Reader<'_>) -> Result<(ResourceGenerations, u64), SketchError> {
         if r.take(4)? != SNAPSHOT_MAGIC {
             return Err(SketchError::InvalidMagic);
         }
         let version = r.u8()?;
-        let generations = match version {
-            SNAPSHOT_VERSION_V5 => ResourceGenerations::uniform(r.u32()?),
-            SNAPSHOT_VERSION => ResourceGenerations {
-                cpu: r.u32()?,
-                memory: r.u32()?,
-                disk: r.u32()?,
-            },
-            _ => return Err(SketchError::UnsupportedVersion { version }),
+        if version != SNAPSHOT_VERSION {
+            return Err(SketchError::UnsupportedVersion { version });
+        }
+        let generations = ResourceGenerations {
+            cpu: r.u32()?,
+            memory: r.u32()?,
+            disk: r.u32()?,
         };
-        Ok((version, generations, r.u64()?))
+        Ok((generations, r.u64()?))
     }
 
     /// Reads the snapshot timestamp only when its format and at least one sampler generation are
@@ -2268,7 +2232,7 @@ impl Snapshot {
     ///
     /// Returns [`SketchError`] if the header is invalid or no sampler generation matches.
     pub fn compatible_written_at(bytes: &[u8]) -> Result<u64, SketchError> {
-        let (_, generations, written_at) = Self::read_header(&mut Reader { bytes, at: 0 })?;
+        let (generations, written_at) = Self::read_header(&mut Reader { bytes, at: 0 })?;
         if !generations.any_matches(ResourceGenerations::CURRENT) {
             return Err(SketchError::IncompatibleSampler {
                 found: generations,
@@ -2278,29 +2242,20 @@ impl Snapshot {
         Ok(written_at)
     }
 
-    /// Decodes a v5 or v6 snapshot while enforcing an upper bound of `max_entries`.
-    ///
-    /// Legacy v5 counts are migrated in place to fixed-point weights using the entry's own
-    /// `last_seen_s` unit weight under `half_life`, and its single generation maps to all three
-    /// dimensions.
+    /// Decodes a v6 snapshot while enforcing an upper bound of `max_entries`.
     ///
     /// # Errors
     ///
     /// Returns [`SketchError`] if the header, entry count, UTF-8 strings, histograms, or framing
     /// are invalid.
-    pub fn decode(
-        bytes: &[u8],
-        max_entries: usize,
-        half_life: Duration,
-    ) -> Result<Self, SketchError> {
+    pub fn decode(bytes: &[u8], max_entries: usize) -> Result<Self, SketchError> {
         const MIN_ENTRY_BYTES: usize = 80;
         let mut r = Reader { bytes, at: 0 };
-        let (version, generations, written_at_s) = Self::read_header(&mut r)?;
+        let (generations, written_at_s) = Self::read_header(&mut r)?;
         let count = usize::try_from(r.u64()?).map_err(|_| SketchError::InvalidEntryCount)?;
         if count > max_entries || count > (bytes.len() - r.at) / MIN_ENTRY_BYTES {
             return Err(SketchError::InvalidEntryCount);
         }
-        let half_life_s = half_life.as_secs().max(1);
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let key = match r.u8()? {
@@ -2314,16 +2269,11 @@ impl Snapshot {
                 tag => return Err(SketchError::UnknownKeyTag { tag }),
             };
             let samples = r.u32()?;
-            let mut current = r.half()?;
-            let mut previous = r.half()?;
+            let current = r.half()?;
+            let previous = r.half()?;
             let last_seen_s = r.u64()?;
             let period = r.u64()?;
             let seeded = r.u8()? == 1;
-            if version == SNAPSHOT_VERSION_V5 {
-                let unit = unit_weight(last_seen_s, half_life_s);
-                current.scale(unit);
-                previous.scale(unit);
-            }
             entries.push((
                 key,
                 Entry {
@@ -2619,7 +2569,7 @@ mod tests {
         let entry = sketch.lookup(&key, 55).expect("rotated");
         assert_eq!(sketch.shape(&entry, burst).cpu_count, Some(3_000));
         let bytes = sketch.encode_snapshot(55);
-        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
         let mut restored = ResourceSketch::with_shards(
             policy(20, 50, Vec::new()),
             small_budget(),
@@ -3090,7 +3040,7 @@ mod tests {
         let mut sketch = kill_sketch();
         kill_memory(&mut sketch, &mut OperationPeaks::default(), 40_000, 10);
         let bytes = sketch.encode_snapshot(10);
-        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
         assert_eq!(decoded.entries[0].1.max_memory_kb(), 40_001);
         assert_eq!(decoded.encode(), bytes);
     }
@@ -3204,7 +3154,7 @@ mod tests {
             );
         }
         let bytes = sketch.encode_snapshot(10);
-        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
         let cpu = decoded.entries[0].1.current.cpu;
         for millicores in [100, 1_500, 5_000, 400_000] {
             assert_eq!(cpu.0[CpuHist::bucket(millicores)], UNIT_W0, "{millicores}");
@@ -3231,16 +3181,18 @@ mod tests {
             &mut OperationPeaks::default(),
         );
         let current = sketch.encode_snapshot(10);
-        let mut old_format = current.clone();
-        old_format[4] = 3;
-        assert_eq!(
-            Snapshot::decode(&old_format, usize::MAX, TEST_HALF_LIFE),
-            Err(SketchError::UnsupportedVersion { version: 3 })
-        );
-        assert_eq!(
-            Snapshot::compatible_written_at(&old_format),
-            Err(SketchError::UnsupportedVersion { version: 3 })
-        );
+        for version in [3, 5] {
+            let mut old_format = current.clone();
+            old_format[4] = version;
+            assert_eq!(
+                Snapshot::decode(&old_format, usize::MAX),
+                Err(SketchError::UnsupportedVersion { version })
+            );
+            assert_eq!(
+                Snapshot::compatible_written_at(&old_format),
+                Err(SketchError::UnsupportedVersion { version })
+            );
+        }
         let mut old_generation = current;
         for slot in [5..9, 9..13, 13..17] {
             old_generation[slot].copy_from_slice(&2_u32.to_le_bytes());
@@ -3248,7 +3200,11 @@ mod tests {
         assert_eq!(
             Snapshot::compatible_written_at(&old_generation),
             Err(SketchError::IncompatibleSampler {
-                found: ResourceGenerations::uniform(2),
+                found: ResourceGenerations {
+                    cpu: 2,
+                    memory: 2,
+                    disk: 2,
+                },
                 expected: ResourceGenerations::CURRENT
             })
         );
@@ -3531,12 +3487,9 @@ mod tests {
 
         let snapshot = sketch.snapshot(105);
         let bytes = sketch.encode_snapshot(105);
-        assert_eq!(
-            Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE),
-            Ok(snapshot)
-        );
+        assert_eq!(Snapshot::decode(&bytes, usize::MAX), Ok(snapshot));
         assert_eq!(Snapshot::compatible_written_at(&bytes), Ok(105));
-        let decoded = Snapshot::decode(&bytes, usize::MAX, TEST_HALF_LIFE).expect("valid snapshot");
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("valid snapshot");
         assert_eq!(decoded.encode(), bytes);
 
         let mut restored = ResourceSketch::with_shards(
@@ -3590,23 +3543,23 @@ mod tests {
         );
         let bytes = sketch.encode_snapshot(10);
         assert_eq!(
-            Snapshot::decode(&bytes, 0, TEST_HALF_LIFE),
+            Snapshot::decode(&bytes, 0),
             Err(SketchError::InvalidEntryCount)
         );
         assert!(matches!(
-            Snapshot::decode(&bytes[..bytes.len() - 1], usize::MAX, TEST_HALF_LIFE),
+            Snapshot::decode(&bytes[..bytes.len() - 1], usize::MAX),
             Err(SketchError::Truncated { .. })
         ));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert_eq!(
-            Snapshot::decode(&trailing, usize::MAX, TEST_HALF_LIFE),
+            Snapshot::decode(&trailing, usize::MAX),
             Err(SketchError::TrailingBytes { remaining: 1 })
         );
         let mut bad_magic = bytes;
         bad_magic[0] = b'X';
         assert_eq!(
-            Snapshot::decode(&bad_magic, usize::MAX, TEST_HALF_LIFE),
+            Snapshot::decode(&bad_magic, usize::MAX),
             Err(SketchError::InvalidMagic)
         );
     }
@@ -4083,29 +4036,6 @@ mod tests {
         }
     }
 
-    fn encode_legacy_v5_entry(key: &SketchKey, last_seen_s: u64) -> Vec<u8> {
-        let mut v5_entry = Entry {
-            samples: 1,
-            last_seen_s,
-            period: 0,
-            ..Entry::default()
-        };
-        v5_entry.current.memory.add(40_000, 1);
-        v5_entry.current.max_memory_kb = 40_000;
-        v5_entry.current.cpu.add(2_000, 1);
-        v5_entry.current.max_cpu_millicores = 2_000;
-        v5_entry.current.disk.add(8_000, 1);
-        v5_entry.current.max_disk_kb = 8_000;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(SNAPSHOT_MAGIC);
-        bytes.push(SNAPSHOT_VERSION_V5);
-        bytes.extend_from_slice(&4_u32.to_le_bytes());
-        bytes.extend_from_slice(&last_seen_s.to_le_bytes());
-        bytes.extend_from_slice(&1_u64.to_le_bytes());
-        encode_entry(&mut bytes, key, &v5_entry);
-        bytes
-    }
-
     #[test]
     fn per_dimension_generations_clear_only_mismatched_dimensions() {
         let h = Duration::from_hours(24);
@@ -4147,7 +4077,7 @@ mod tests {
         let mut v6_bytes = source.encode_snapshot(43_200);
         v6_bytes[5..9].copy_from_slice(&4_u32.to_le_bytes());
         assert_eq!(Snapshot::compatible_written_at(&v6_bytes), Ok(43_200));
-        let decoded = Snapshot::decode(&v6_bytes, usize::MAX, h).expect("v6 decode");
+        let decoded = Snapshot::decode(&v6_bytes, usize::MAX).expect("v6 decode");
         let mut restored = make();
         assert_eq!(restored.load(decoded, 43_201), Ok(1));
         assert!(
@@ -4170,7 +4100,7 @@ mod tests {
         let mut mem_disk_bad = source.encode_snapshot(43_200);
         mem_disk_bad[9..13].copy_from_slice(&3_u32.to_le_bytes());
         mem_disk_bad[13..17].copy_from_slice(&3_u32.to_le_bytes());
-        let decoded_md = Snapshot::decode(&mem_disk_bad, usize::MAX, h).expect("md decode");
+        let decoded_md = Snapshot::decode(&mem_disk_bad, usize::MAX).expect("md decode");
         let mut restored_md = make();
         assert_eq!(restored_md.load(decoded_md, 43_201), Ok(2));
         let md_entry = restored_md.lookup(&both_key, 43_201).expect("md both");
@@ -4179,38 +4109,6 @@ mod tests {
         assert_eq!(md_entry.max_disk_kb(), 0);
         assert_eq!(md_entry.current.memory.total(), 0);
         assert_eq!(md_entry.current.disk.total(), 0);
-    }
-
-    #[test]
-    fn v5_record_under_bumped_cpu_generation_keeps_memory_and_disk() {
-        let h = Duration::from_hours(24);
-        let both_key = SketchKey::for_attempt(Some("//pkg:both"), Some("Rustc"), "");
-        // Legacy v5 record (generation 4 -> 4/4/4) restored under CURRENT (5/4/4): migrates
-        // memory & disk using U = TABLE[j(last_seen_s)] and clears only CPU.
-        let v5_bytes = encode_legacy_v5_entry(&both_key, 43_200);
-        let migrated = Snapshot::decode(&v5_bytes, usize::MAX, h).expect("v5 decode");
-        assert_eq!(migrated.generations, ResourceGenerations::uniform(4));
-        let expected_unit = unit_weight(43_200, 86_400);
-        assert_eq!(expected_unit, WEIGHT_TABLE[32]);
-        assert_eq!(
-            migrated.entries[0].1.current.memory.0[Hist::bucket(40_000)],
-            expected_unit
-        );
-        let mut next_gen = ResourceSketch::with_shards(
-            policy(20, 50, Vec::new()),
-            small_budget(),
-            Duration::from_hours(48),
-            h,
-            1,
-        );
-        assert_eq!(next_gen.load(migrated, 43_201), Ok(1));
-        let entry = next_gen.lookup(&both_key, 43_201).expect("migrated entry");
-        assert_eq!(entry.max_cpu_millicores(), 0);
-        assert_eq!(entry.current.cpu.total(), 0);
-        assert_eq!(entry.max_memory_kb(), 40_000);
-        assert_eq!(entry.current.memory.0[Hist::bucket(40_000)], expected_unit);
-        assert_eq!(entry.max_disk_kb(), 8_000);
-        assert_eq!(entry.current.disk.0[Hist::bucket(8_000)], expected_unit);
     }
 
     #[test]

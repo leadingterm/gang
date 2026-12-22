@@ -16,7 +16,7 @@ mod sqlite {
     gang_testkit::database_contract!(@history fresh, crate::support::history_contract);
     gang_testkit::database_contract!(
         @history_cases fresh, crate::support::history_contract;
-        history_v5_upgrade_and_v6_rollback
+        history_rollback_preserves_unread_records
     );
 
     fn fresh() -> std::future::Ready<Result<Fixture<Sqlite>, Box<dyn Error>>> {
@@ -45,7 +45,7 @@ mod postgres {
     gang_testkit::database_contract!(@history fresh, crate::support::history_contract);
     gang_testkit::database_contract!(
         @history_cases fresh, crate::support::history_contract;
-        history_v5_upgrade_and_v6_rollback
+        history_rollback_preserves_unread_records
     );
 
     async fn fresh() -> Result<Fixture<Postgres>, Box<dyn Error>> {
@@ -82,7 +82,7 @@ mod dynamodb {
     gang_testkit::database_contract!(@history fresh, crate::support::history_contract);
     gang_testkit::database_contract!(
         @history_cases fresh, crate::support::history_contract;
-        history_v5_upgrade_and_v6_rollback
+        history_rollback_preserves_unread_records
     );
 
     struct AdvancingClock(TestClock);

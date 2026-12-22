@@ -521,7 +521,7 @@ pub enum ControlMsg {
         /// Persisted records to restore.
         records: Vec<LearnedHistory>,
         /// Reply channel reporting success or [`SketchError`].
-        reply: oneshot::Sender<Result<(), SketchError>>,
+        reply: oneshot::Sender<Result<usize, SketchError>>,
     },
     /// Cooperatively stop the actor and retain [`gang_scheduler::Learned`] in [`LearnedSlot`].
     Shutdown {

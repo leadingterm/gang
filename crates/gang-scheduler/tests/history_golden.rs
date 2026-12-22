@@ -1,5 +1,5 @@
-//! Golden-fixture tests pinning the learned-history wire format (v5 migration and v6
-//! recency-weighted encoding), `SHA-256` keys, and shaped resource/duration reservations.
+//! Golden-fixture tests pinning the learned-history wire format (v6 recency-weighted encoding),
+//! `SHA-256` keys, and shaped resource/duration reservations.
 
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
@@ -30,19 +30,6 @@ const TARGET_RESOURCE_BODY_V5: &[u8] = &[
     0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// Expected v6 encoding after migrating [`TARGET_RESOURCE_BODY_V5`] (unit weight `2^32` for
-/// `last_seen_s = 172_800` at 24 h half-life, per-dimension generations `5/4/4` which clears
-/// v0.4.11 window-quantile CPU buckets and maxima while preserving memory and disk).
-const TARGET_RESOURCE_BODY_V6_MIGRATED: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 5, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
-    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110,
-    1, 10, 0, 0, 0, 67, 112, 112, 67, 111, 109, 112, 105, 108, 101, 3, 0, 0, 0, 1, 5, 0, 0, 0, 0,
-    1, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 8, 0, 0, 0, 0, 0, 0, 2, 5, 0, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0,
-    0, 0, 1, 0, 0, 0, 65, 156, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
-    163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
 /// Golden v6 encoding produced live by replaying the observations at `t = 86_400` (previous half,
 /// decayed by one 24 h half-life to `2^31`) and `t = 172_800` (current half, `2^32`), with
 /// per-dimension generations `5/4/4`.
@@ -60,27 +47,6 @@ const TARGET_RESOURCE_BODY_V6: &[u8] = &[
 const COMMAND_RESOURCE_ID: [u8; 32] = [
     14, 222, 137, 161, 18, 161, 103, 147, 222, 51, 208, 202, 208, 160, 6, 238, 235, 72, 250, 185,
     195, 33, 168, 136, 108, 30, 250, 198, 123, 208, 114, 189,
-];
-
-/// Frozen v0.4.11 (snapshot v5) command resource record.
-const COMMAND_RESOURCE_BODY_V5: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 5, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
-    0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102, 47, 54, 52, 1, 0, 0, 0, 1,
-    5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 115,
-    87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0,
-    0, 0, 0, 0, 0,
-];
-
-/// Expected v6 command record after migrating [`COMMAND_RESOURCE_BODY_V5`] under `5/4/4` (clears
-/// v0.4.11 CPU history while preserving memory and disk).
-const COMMAND_RESOURCE_BODY_V6_MIGRATED: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 6, 5, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 0, 163, 2,
-    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102,
-    47, 54, 52, 1, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 115, 87,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0,
-    0, 0, 0,
 ];
 
 /// Golden v6 command resource record produced live at `t = 172_800` under `5/4/4`.
@@ -156,8 +122,9 @@ fn records_with(target_body: &[u8], command_body: &[u8]) -> Vec<LearnedHistory> 
     ]
 }
 
+/// The key identifiers still hold: they are the same under every snapshot format.
 #[test]
-fn golden_v5_records_migrate_to_v6_under_same_keys_and_preserve_shapes() {
+fn record_identifiers_are_stable() {
     assert_eq!(
         history_id(0, &["//app:bin", "CppCompile"]),
         RecordId::new(TARGET_RESOURCE_ID)
@@ -170,75 +137,40 @@ fn golden_v5_records_migrate_to_v6_under_same_keys_and_preserve_shapes() {
         history_id(0, &["CppCompile", "//app:bin"]),
         RecordId::new(TARGET_DURATION_ID)
     );
+}
 
-    let v5 = records_with(TARGET_RESOURCE_BODY_V5, COMMAND_RESOURCE_BODY_V5);
-    let expected_v6 = records_with(
-        TARGET_RESOURCE_BODY_V6_MIGRATED,
-        COMMAND_RESOURCE_BODY_V6_MIGRATED,
-    );
+/// A record written by v0.4.11 or older (snapshot v5) is skipped and counted, and never keeps
+/// the records around it from restoring.
+#[test]
+fn a_v0_4_11_record_is_discarded_and_counted_while_the_current_ones_restore() {
+    let records = records_with(TARGET_RESOURCE_BODY_V5, COMMAND_RESOURCE_BODY_V6);
     let now = Timestamp::from_unix_millis(172_801_000);
     let now_s = now.as_unix_millis() / 1000;
+    let mut histories = make_histories(50);
 
-    let mut median = make_histories(50);
-    median.restore(now, &v5).expect("golden v5 migrate");
+    let undecodable = histories.restore(now, &records).expect("restore");
 
+    assert_eq!(undecodable, 1, "the v0.4.11 record is counted");
     let target_key = SketchKey::for_attempt(Some("//app:bin"), Some("CppCompile"), "");
     let cmd_key = SketchKey::for_attempt(None, None, "deadbeef/64");
-
-    let target_entry = median
-        .resource_mut()
-        .lookup(&target_key, now_s)
-        .expect("target restored");
-    assert_eq!(
-        median.resource().shape(&target_entry, LiveUsage::default()),
-        Shaped {
-            cpu_count: None,
-            memory_kb: 48_002,
-            memory_demand: MemoryDemand { kb: 40_001 },
-            disk_kb: 2_458,
-            class: None,
-        }
+    assert!(
+        histories
+            .resource_mut()
+            .lookup(&target_key, now_s)
+            .is_none(),
+        "a v0.4.11 record is not decoded"
     );
-
-    let cmd_entry = median
-        .resource_mut()
-        .lookup(&cmd_key, now_s)
-        .expect("command restored");
-    assert_eq!(
-        median.resource().shape(&cmd_entry, LiveUsage::default()),
-        Shaped {
-            cpu_count: None,
-            memory_kb: 26_865,
-            memory_demand: MemoryDemand { kb: 22_387 },
-            disk_kb: 1_844,
-            class: None,
-        }
+    assert!(
+        histories.resource_mut().lookup(&cmd_key, now_s).is_some(),
+        "the records around it restore"
     );
-
     assert_eq!(
-        median
+        histories
             .durations_mut()
             .expected("//app:bin", "CppCompile", now),
-        Some(Duration::from_millis(1_200))
+        Some(Duration::from_millis(1_200)),
+        "so do the durations"
     );
-    assert_eq!(
-        median
-            .durations_mut()
-            .p99("//app:bin", "CppCompile", now, NonZeroU32::MIN),
-        None
-    );
-
-    let mut reencoded = Vec::new();
-    median.snapshot(now, &mut reencoded);
-    assert_eq!(reencoded.len(), expected_v6.len());
-    for expected in &expected_v6 {
-        let actual = reencoded
-            .iter()
-            .find(|r| r.key == expected.key)
-            .expect("golden key present after v5 -> v6 migration");
-        assert_eq!(actual.expires_at, expected.expires_at);
-        assert_eq!(actual.body, expected.body);
-    }
 }
 
 fn replay_golden_observations(target_key: &SketchKey, cmd_key: SketchKey) -> Histories {
