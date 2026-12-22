@@ -143,11 +143,16 @@ mod linux {
         let second = UnixListener::bind(dirs[1].join("control.sock"))?;
         let a = start(root, pool, names[0], network, "barrier", "127.0.0.1")?;
         let b = start(root, pool, names[1], network, "barrier", "127.0.0.1")?;
+        let both_bound = format!(
+            "{} and {} did not both bind 127.0.0.1:30000 in time",
+            names[0], names[1]
+        );
         let ((mut a_control, _), (mut b_control, _)) =
             tokio::time::timeout(Duration::from_secs(30), async {
                 tokio::try_join!(first.accept(), second.accept())
             })
-            .await??;
+            .await
+            .map_err(|_| both_bound.clone())??;
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut a_ready = [0];
             let mut b_ready = [0];
@@ -158,7 +163,8 @@ mod linux {
             a_control.write_all(b"x").await?;
             b_control.write_all(b"x").await
         })
-        .await??;
+        .await
+        .map_err(|_| both_bound)??;
         a.wait(0).await?;
         b.wait(0).await?;
         eprintln!(
