@@ -374,7 +374,10 @@ impl VfsPressure {
 #[cfg(target_os = "linux")]
 mod vfs;
 #[cfg(target_os = "linux")]
-use vfs::{lifecycle as vfs_lifecycle, resources as vfs_resources, status as vfs_status};
+use vfs::{
+    lifecycle as vfs_lifecycle, reaping as vfs_reaping, resources as vfs_resources,
+    status as vfs_status,
+};
 
 impl ContentStore for TrackedContentStore {
     async fn find_missing(
@@ -5282,10 +5285,8 @@ async fn assert_vfs_pressure(
         () = pressure.requested.notified() => {},
         result = &mut execution => return Err(format!("mmap pressure did not reach a cold read: {result:?}").into()),
     }
-    let supervisor = vfs_lifecycle::supervisor(work)?
-        .as_raw_nonzero()
-        .get()
-        .cast_unsigned();
+    let supervisor_pid = vfs_lifecycle::supervisor(work)?;
+    let supervisor = supervisor_pid.as_raw_nonzero().get().cast_unsigned();
     let listener =
         tokio::net::UnixListener::bind(active_attempt_tmp(work)?.join("vfs-pressure.sock"))?;
     pressure.release.send_replace(true);
@@ -5322,10 +5323,12 @@ async fn assert_vfs_pressure(
     );
     resources.settled().await?;
     DescriptorSnapshot::capture()?.assert_no_new(&worker_descriptors);
-    assert!(
-        !Path::new(&format!("/proc/{supervisor}/fd")).exists(),
-        "mmap pressure supervisor was not reaped"
-    );
+    vfs_reaping::wait_reaped(
+        supervisor_pid,
+        "mmap pressure supervisor",
+        vfs_reaping::limit(),
+    )
+    .await?;
     Ok(())
 }
 
