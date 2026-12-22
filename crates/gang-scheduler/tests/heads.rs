@@ -108,9 +108,9 @@ fn same_tier_heads_each_drain_their_own_worker() {
 }
 
 /// The `gang#97` Gate shard cohort: 24 whole-worker shards learned at 600 s on 13 saturated
-/// workers, with a placeable Gate backlog refilling every freed slot. The fleet hold limit
-/// (drainable workers minus one: 12) is the only cap, so the 12 earliest-draining workers
-/// each start a shard the moment they drain and the other 12 shards follow as those finish:
+/// workers, with a placeable Gate backlog refilling every freed slot. Whatever the hold limit
+/// (two fifths of 13 workers: 6), the 12 earliest-draining workers each start a shard the
+/// moment they drain and the other 12 shards follow as those finish:
 /// two waves, the last shard starting no later than the 12th drain plus one shard runtime.
 #[test]
 fn gate_shards_start_in_two_waves() {
@@ -212,14 +212,14 @@ fn early_capacity_goes_to_the_older_same_tier_head() {
     }
 }
 
-/// The review's eviction scenario on four workers (hold limit 3): a Gate head and two
+/// The review's eviction scenario on six workers (hold limit 3): a Gate head and two
 /// Interactive heads hold the drains at 100, 200 and 300 s. A second Gate head ages: with
 /// three slots Gate's share is two and Interactive's one, so the youngest Interactive hold,
 /// beyond that share, gives way and Gate pins its drain, while the Interactive tier's first
 /// keeps its own; no Interactive head is left ranking ahead of a holder.
 #[test]
 fn a_gate_eviction_keeps_the_interactive_first_hold() {
-    let drains = [100_000, 200_000, 300_000, 400_000];
+    let drains = [100_000, 200_000, 300_000, 400_000, 500_000, 600_000];
     let history = drains.map(|runtime_ms| (format!("//evict:{runtime_ms}"), "Block", runtime_ms));
     let mut fleet = DrainFleet::with_history(&history);
     for runtime_ms in drains {
