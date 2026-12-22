@@ -160,7 +160,8 @@ yq -o=json '.runs.steps' "$save_action" | jq -e '
   ([.[] | select((.uses // "") | startswith("actions/cache/save@")) | .if] == ["steps.admit.outcome == '\''success'\''"]) and
   ([.[] | select(.name == "Verify publication and retire the previous generation") | .if] == ["steps.verify.outcome == '\''success'\''"]) and
   ([.[] | select(.id == "admit") | .if] == ["steps.current.outputs.current == '\''true'\''"]) and
-  ([.[] | select(.name == "Retire caches that no job can restore") | .if] == ["steps.current.outputs.current == '\''true'\''"])
+  ([.[] | select(.name == "Retire caches that no job can restore") | .if] == ["steps.current.outputs.current == '\''true'\''"]) and
+  ([.[] | select(.name == "Prepare snapshot") | .shell] == ["nix develop -c bash --noprofile --norc -euo pipefail {0}"])
 ' >/dev/null
 
 bazel=$(yq -er '.runs.steps[] | select(.name == "Mark the start of the build") | .env.SAVE' "$setup")

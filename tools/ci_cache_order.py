@@ -17,10 +17,7 @@ Usage: ci_cache_order.py [--uses USES] --fetch-rate BYTES_PER_SECOND STAGE
        ci_cache_order.py --check-uses USES
 USES is a NUL-delimited `<count> <path>` record per unit: the number of jobs that used it, absent meaning
 one. The plan is one NUL-terminated `<compressed bytes freed>\\t<path>...` record per eviction, paths
-relative to STAGE. --dangling lists the results that name a blob the stage lacks.
-
-Standard library only, on the interpreter the promotion step finds: the runner's own python3 (3.12), not the
-devShell's."""
+relative to STAGE. --dangling lists the results that name a blob the stage lacks."""
 
 from __future__ import annotations
 
