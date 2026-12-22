@@ -187,7 +187,7 @@ exec_properties = {"ISA": "x86-64", "network": "requested"}
 
 ### Hardware instruction counters
 
-Instruction-count benchmarks and gates can request user-space hardware counters (`perf_event_open` with `PERF_COUNT_HW_INSTRUCTIONS` and `exclude_kernel`). The fleet declares the capability and each of its workers proves it at startup, so it needs instance types that expose a virtual PMU (for example `r8id`; `r6idn` and `r5d` do not) and its own fleet:
+Instruction-count benchmarks and gates can request user-space hardware counters (`perf_event_open` with `PERF_COUNT_HW_INSTRUCTIONS` and `exclude_kernel`). The fleet declares the capability and each of its workers proves it at startup, so it needs instance types that expose hardware counters to the guest and a fleet of its own. On Gang's production fleet, `r8id.4xlarge` workers exposed them and `r6idn.4xlarge` workers did not; that is an observation of that fleet, not an AWS guarantee, so the worker's startup proof is what decides:
 
 ```toml
 [fleets.actions]
