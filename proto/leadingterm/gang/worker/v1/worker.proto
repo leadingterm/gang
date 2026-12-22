@@ -399,7 +399,8 @@ enum InputFetchSource {
 enum EvacuationReason {
   // No request to drain and replace the worker.
   EVACUATION_REASON_UNSPECIFIED = 0;
-  // A provider recommendation issued before interruption is certain.
+  // Deprecated: a provider recommendation issued before interruption is certain. Earlier workers
+  // report it and the controller ignores it; no current worker sends it.
   EVACUATION_REASON_REBALANCE_RECOMMENDATION = 1;
   // The provider has announced a Spot interruption.
   EVACUATION_REASON_SPOT_INTERRUPTION = 2;

@@ -814,7 +814,8 @@ impl InputFetchSource {
 pub enum EvacuationReason {
     /// No request to drain and replace the worker.
     Unspecified = 0,
-    /// A provider recommendation issued before interruption is certain.
+    /// Deprecated: a provider recommendation issued before interruption is certain. Earlier workers
+    /// report it and the controller ignores it; no current worker sends it.
     RebalanceRecommendation = 1,
     /// The provider has announced a Spot interruption.
     SpotInterruption = 2,

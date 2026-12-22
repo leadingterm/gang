@@ -1857,10 +1857,6 @@ async fn a_replacement_the_scheduler_reports_is_audited_with_its_cause() -> Test
             gang_wire::Cause::SpotInterruption,
         ),
         (
-            gang_spi::ReplacementReason::RebalanceRecommendation,
-            gang_wire::Cause::RebalanceRecommendation,
-        ),
-        (
             gang_spi::ReplacementReason::Retirement,
             gang_wire::Cause::Retirement,
         ),

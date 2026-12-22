@@ -260,6 +260,26 @@ mod tests {
     }
 
     #[test]
+    fn a_row_recorded_for_a_rebalance_recommendation_still_decodes() -> gang_testkit::TestResult {
+        let stored = ScalingAuditEvent {
+            at: Timestamp::UNIX_EPOCH,
+            fleet: FleetName::try_new("workers")?,
+            kind: ScalingEventKind::DrainStarted {
+                worker: WorkerId::try_new("i-0abc-6c5e4f3a-9b1d-4e2a-8f7c-000000000001")?,
+                detail: Some("reason=rebalance_recommendation".to_owned()),
+            },
+            cause: None,
+        };
+        let wire = wire(stored);
+        assert_eq!(wire.cause, Some(Cause::RebalanceRecommendation));
+        let EventChange::DrainStarted { detail, .. } = wire.change else {
+            return Err("expected a drain".into());
+        };
+        assert_eq!(detail, None);
+        Ok(())
+    }
+
+    #[test]
     fn a_reason_of_the_cause_column_is_not_a_detail_cause() {
         assert_eq!(detail_cause("reason=demand"), None);
         assert_eq!(detail_cause("reason=unknown"), None);

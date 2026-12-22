@@ -41,7 +41,8 @@ wire_enum! {
         VersionSkew = "VERSION_SKEW",
         /// The provider announced a Spot interruption of the worker's instance.
         SpotInterruption = "SPOT_INTERRUPTION",
-        /// The provider recommended rebalancing the worker's instance before an interruption.
+        /// Historical: v0.4.13 cordoned an instance on a provider rebalance recommendation. Later
+        /// releases ignore the recommendation; the cause stays so those rows still decode.
         RebalanceRecommendation = "REBALANCE_RECOMMENDATION",
         /// The worker reported that its retirement had started.
         Retirement = "RETIREMENT",
