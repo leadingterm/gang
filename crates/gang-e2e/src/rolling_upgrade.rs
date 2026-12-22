@@ -1556,11 +1556,12 @@ impl Upgrade<'_> {
     ) -> Result<Check> {
         let timeout = self.cluster.stack().settings().startup_timeout;
         let stop_timeout = self.releases.candidate.controller.ecs_stop_timeout()?;
-        let before = collect_learned_samples(seeded_history);
+        let before = collect_seed_samples(seeded_history);
         if before.is_empty() {
             return Err(E2eError::system(format!(
-                "published N-1 controller ({}) persisted no decodable resource history records ({})",
+                "published N-1 controller ({}) persisted no decodable resource history record for the seed probe {} ({})",
                 self.releases.old_version,
+                HISTORY_SEED_PROBE.label(),
                 format_history_versions(seeded_history.iter().map(|(_, raw)| raw.as_slice()))
             )));
         }
@@ -1642,15 +1643,25 @@ impl Upgrade<'_> {
     }
 }
 
-/// The sample count of every record that decodes as a resource history snapshot (`NLHS` v5 or v6),
-/// by key.
-fn collect_learned_samples(records: &[(String, Vec<u8>)]) -> BTreeMap<String, u32> {
+/// Whether `snap` is the history of the seed probe's target, whichever way Bazel spells the label
+/// (`//:pinned`, `@//:pinned`, `@@//:pinned`).
+fn is_seed_probe(snap: &gang_scheduler::Snapshot) -> bool {
+    let seed = HISTORY_SEED_PROBE.label();
+    snap.entries.first().is_some_and(|(key, _)| {
+        matches!(key, gang_scheduler::SketchKey::Target { target, .. }
+            if target.trim_start_matches('@') == seed)
+    })
+}
+
+/// The sample count of every record that decodes as the seed probe's resource history snapshot
+/// (`NLHS` v5 or v6), by key.
+fn collect_seed_samples(records: &[(String, Vec<u8>)]) -> BTreeMap<String, u32> {
     records
         .iter()
         .filter_map(|(id, raw)| {
             let (_, snap) = decode_inline_resource_snapshot(raw)?;
-            let samples = snap.entries.first()?.1.samples;
-            Some((id.clone(), samples))
+            let (_, entry) = snap.entries.first().filter(|_| is_seed_probe(&snap))?;
+            Some((id.clone(), entry.samples))
         })
         .collect()
 }
@@ -1669,9 +1680,13 @@ fn format_history_versions<'a>(records: impl IntoIterator<Item = &'a [u8]>) -> S
 }
 
 /// Validates the resource history after the candidate's upgrade build: the candidate adds no key,
-/// and at least one key the predecessor persisted holds a current-format record with the current
-/// generations and more samples than before, so what the predecessor learned was carried forward
-/// and a cold start would not pass. Returns those records.
+/// and a key `before` holds, the seed probe's history the predecessor persisted, holds a
+/// current-format record with the current generations and more samples than before, so what the
+/// predecessor learned was carried forward and a cold start would not pass. Returns those records.
+///
+/// `before` is only ever the seed probe's key: `HISTORY_SEED_PROBE` is built nowhere else in this
+/// scenario, between the predecessor's snapshot and this one, while the other probes run again in
+/// the held and the final builds, so a cold start reaches a higher count on their keys too.
 fn collect_carried_history(
     before_keys: &BTreeSet<String>,
     before: &BTreeMap<String, u32>,
@@ -2428,7 +2443,7 @@ mod tests {
 
     #[test]
     fn inline_history_envelope_decodes_the_record_and_counts_its_samples() {
-        let record = learned_record(2);
+        let record = learned_record(&HISTORY_SEED_PROBE.label(), 2);
         let (version, snap) = decode_inline_resource_snapshot(&record).expect("decodes");
         assert_eq!(version, 6);
         assert_eq!(
@@ -2440,13 +2455,15 @@ mod tests {
             format_history_versions([record.as_slice(), b"not-a-snapshot".as_slice()]),
             "v5=0 v6=1 other=1 total=2"
         );
+        let other = learned_record(&Probe::ControllerLoss0.label(), 7);
         assert_eq!(
-            collect_learned_samples(&[
+            collect_seed_samples(&[
                 ("k1".to_owned(), record),
                 ("k2".to_owned(), b"not-a-snapshot".to_vec()),
+                ("k3".to_owned(), other),
             ]),
             BTreeMap::from([("k1".to_owned(), 2_u32)]),
-            "only decodable records count"
+            "only a decodable record of the seed probe counts"
         );
     }
 
@@ -2462,29 +2479,37 @@ mod tests {
             collect_carried_history(&before_keys, &before, &after)
         };
 
-        let carried = carry(&[("k1", learned_record(3))]).expect("a key with more samples");
+        let carried = carry(&[("k1", learned_record(&HISTORY_SEED_PROBE.label(), 3))])
+            .expect("a key with more samples");
         assert_eq!(carried.keys().collect::<Vec<_>>(), ["k1"]);
 
         // A cold start rewrites the same key from nothing: its samples do not exceed the earlier
         // count of the predecessor's own v6 record.
-        assert!(carry(&[("k1", learned_record(1))]).is_err(), "cold start");
         assert!(
-            carry(&[("k1", learned_record(2))]).is_err(),
+            carry(&[("k1", learned_record(&HISTORY_SEED_PROBE.label(), 1))]).is_err(),
+            "cold start"
+        );
+        assert!(
+            carry(&[("k1", learned_record(&HISTORY_SEED_PROBE.label(), 2))]).is_err(),
             "no new sample"
         );
         // A key the predecessor never persisted carries nothing forward, whatever its samples.
-        assert!(carry(&[("k2", learned_record(5))]).is_err());
+        assert!(carry(&[("k2", learned_record(&HISTORY_SEED_PROBE.label(), 5))]).is_err());
         assert!(carry(&[("k1", b"not-a-snapshot".to_vec())]).is_err());
         assert!(carry(&[]).is_err());
         // The upgrade adds no key.
         assert!(
-            carry(&[("k1", learned_record(3)), ("k3", learned_record(3))]).is_err(),
+            carry(&[
+                ("k1", learned_record(&HISTORY_SEED_PROBE.label(), 3)),
+                ("k3", learned_record(&HISTORY_SEED_PROBE.label(), 3))
+            ])
+            .is_err(),
             "extra key"
         );
     }
 
-    /// A `GH01`-enveloped `NLHS` v6 record of one key observed `observations` times.
-    fn learned_record(observations: u32) -> Vec<u8> {
+    /// A `GH01`-enveloped `NLHS` v6 record of the key `target` observed `observations` times.
+    fn learned_record(target: &str, observations: u32) -> Vec<u8> {
         let mut head = vec![0_u8; 56];
         head[..4].copy_from_slice(b"GH01");
         let mut sketch = gang_scheduler::ResourceSketch::with_shards(
@@ -2507,7 +2532,7 @@ mod tests {
             Duration::from_hours(gang_scheduler::DEFAULT_HALF_LIFE_HOURS),
             1,
         );
-        let key = gang_scheduler::SketchKey::for_attempt(Some("//probe:p1"), Some("Run"), "");
+        let key = gang_scheduler::SketchKey::for_attempt(Some(target), Some("Run"), "");
         let obs = gang_scheduler::Observation {
             peak_memory_kb: 20_000,
             cpu_millicores: Some(1_000),
@@ -2526,5 +2551,24 @@ mod tests {
         head.extend_from_slice(&172_800_u64.to_be_bytes());
         head.extend_from_slice(&sketch.encode_snapshot(1_000));
         head
+    }
+
+    /// A key the seed probe does not feed must not stand in for it: `ControllerLoss0` runs again
+    /// in the final build, so a cold start reaches 2 samples on it whatever it held before.
+    #[test]
+    fn upgrade_cannot_pass_on_a_key_other_than_the_seed_probes() {
+        let seed = HISTORY_SEED_PROBE.label();
+        let other = Probe::ControllerLoss0.label();
+        let before_records = [
+            ("seed".to_owned(), learned_record(&seed, 1)),
+            ("other".to_owned(), learned_record(&other, 1)),
+        ];
+        let before = collect_seed_samples(&before_records);
+        let before_keys = BTreeSet::from(["seed".to_owned(), "other".to_owned()]);
+        let after = BTreeMap::from([
+            ("seed".to_owned(), learned_record(&seed, 1)),
+            ("other".to_owned(), learned_record(&other, 2)),
+        ]);
+        assert!(collect_carried_history(&before_keys, &before, &after).is_err());
     }
 }
