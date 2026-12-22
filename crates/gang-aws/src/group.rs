@@ -100,12 +100,7 @@ impl<'snapshot> Group<'snapshot> {
         let max_size = group
             .max_size()
             .ok_or_else(|| AwsError::malformed(DESCRIBE_GROUPS, "maximum size"))?;
-        let template = group.launch_template().or_else(|| {
-            group
-                .mixed_instances_policy()
-                .and_then(|policy| policy.launch_template())
-                .and_then(|launch| launch.launch_template_specification())
-        });
+        let template = target_template(group);
         let members = group
             .instances()
             .iter()
@@ -247,15 +242,36 @@ fn member(
         healthy: instance
             .health_status()
             .is_some_and(|state| state.eq_ignore_ascii_case("healthy")),
-        generation: match (
-            template.and_then(template_generation),
-            instance.launch_template().and_then(template_generation),
-        ) {
-            (Some(target), Some(actual)) if target == actual => InstanceGeneration::Current,
-            (Some(_), Some(_)) => InstanceGeneration::Stale,
-            _ => InstanceGeneration::Unknown,
-        },
+        generation: generation_of(instance, template),
     })
+}
+
+/// The launch template a group launches new instances from.
+pub(crate) fn target_template(
+    group: &AutoScalingGroup,
+) -> Option<&aws_sdk_autoscaling::types::LaunchTemplateSpecification> {
+    group.launch_template().or_else(|| {
+        group
+            .mixed_instances_policy()
+            .and_then(|policy| policy.launch_template())
+            .and_then(|launch| launch.launch_template_specification())
+    })
+}
+
+/// An instance's relation to its group's target launch template version: `Current` when both
+/// are resolved and equal, `Stale` when both are resolved and differ, `Unknown` otherwise.
+pub(crate) fn generation_of(
+    instance: &AutoScalingInstance,
+    template: Option<&aws_sdk_autoscaling::types::LaunchTemplateSpecification>,
+) -> InstanceGeneration {
+    match (
+        template.and_then(template_generation),
+        instance.launch_template().and_then(template_generation),
+    ) {
+        (Some(target), Some(actual)) if target == actual => InstanceGeneration::Current,
+        (Some(_), Some(_)) => InstanceGeneration::Stale,
+        _ => InstanceGeneration::Unknown,
+    }
 }
 
 fn template_generation(template: &LaunchTemplateSpecification) -> Option<(&str, u64)> {
