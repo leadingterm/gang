@@ -25,7 +25,7 @@ from collections import defaultdict
 from compression import zstd
 from dataclasses import dataclass, field
 from pathlib import Path
-import os
+import hashlib
 import re
 import sys
 
@@ -46,6 +46,8 @@ DIRECTORY_FILES = 1
 FILE_NODE_DIGEST = 2
 
 HASH = re.compile(r"^[0-9a-f]{64}$")
+# Bazel never stores the empty blob: every result with an empty stream names it.
+EMPTY = hashlib.sha256(b"").hexdigest()
 USE_COUNT = re.compile(r"^ *([0-9]+) ([^\s]+)$")
 CHUNK = 1 << 20
 
@@ -101,7 +103,7 @@ def message(data: bytes, number: int):
 def digest_hash(data: bytes) -> str | None:
     for value in message(data, DIGEST_HASH):
         text = value.decode("ascii", "replace")
-        return text if HASH.match(text) else None
+        return text if HASH.match(text) and text != EMPTY else None
     return None
 
 

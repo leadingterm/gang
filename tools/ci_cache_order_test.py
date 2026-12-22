@@ -127,6 +127,15 @@ class PlanTest(unittest.TestCase):
         self.assertEqual({n for s in steps[:2] for n in self.names(s)}, {key(0x77), key(4)})
         self.assertEqual(self.names(steps[2])[0], key(1))
 
+    def test_a_result_with_an_empty_stream_is_not_dead(self):
+        # Bazel does not store the empty blob, so a result naming it still hits.
+        empty = order.EMPTY
+        self.write("cas", 0x10, noise(1, 5000))
+        self.write("ac", 6, result(3.0, outputs=[key(0x10)], stdout=empty))
+        self.assertEqual(order.dangling(self.stage), [])
+        (only,) = self.plan()
+        self.assertEqual(sorted(self.names(only)), sorted([key(6), key(0x10)]))
+
     def test_an_entry_that_is_not_a_result_is_dead(self):
         self.write("ac", 5, b"\xff\xff")
         self.assertEqual(order.dangling(self.stage), [f"disk/ac/{key(5)[:2]}/{key(5)}"])
