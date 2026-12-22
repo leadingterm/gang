@@ -757,6 +757,15 @@ impl OperationQueue {
             .map(|hold| now.saturating_duration_since(hold.started_at))
     }
 
+    /// Whether `head`'s hold in `fleet` is younger than `[actions.headroom] wait`: until then a
+    /// higher tier may still use the held worker, after it the worker takes only its head.
+    #[must_use]
+    pub(crate) fn hold_is_young(&self, fleet: usize, head: QueueKey) -> bool {
+        self.hold(fleet, head).is_some_and(|hold| {
+            self.headroom_now < hold.started_at + self.headroom_tuning.wait.get()
+        })
+    }
+
     /// Monotonic ages of the holds of `tier` in `fleet`.
     pub fn headroom_ages(
         &self,
