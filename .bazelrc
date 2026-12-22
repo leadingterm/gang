@@ -5,6 +5,8 @@ startup --max_idle_secs=60
 common --enable_bzlmod
 common --enable_platform_specific_config
 common --lockfile_mode=error
+# Zig tarballs: Bazel's mirror, then ziglang.org (see bazel/downloader.cfg).
+common --downloader_config=bazel/downloader.cfg
 common --repo_env=ASPECT_TOOLS_TELEMETRY=-all
 # Repository rules see the client environment; the devShell's :local config pins only action PATH.
 common --incompatible_repo_env_ignores_action_env
