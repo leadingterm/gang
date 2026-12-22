@@ -548,3 +548,19 @@ fn on_one_worker_a_hold_closes_after_one_wait() {
         "the 5-core Interactive action waited {wait:?} ms against {bound}"
     );
 }
+
+/// The production x86 fleet: twelve workers, a hold limit of five. Four Interactive heads and a fifth
+/// queue behind a Gate stream that oversubscribes the fleet; with five holds, up to five Interactive
+/// heads hold workers at once. Each hold closes after one wait, and the last head starts within two
+/// waits and the drains of its position (one Interactive slot when Gate also has work).
+#[test]
+fn on_twelve_workers_a_gate_stream_does_not_refill_old_holds() {
+    let (arm, _, interactive) = scenario("twelve-workers", 12, false, 4);
+    assert_closed(&arm);
+    let bound = 2 * WAIT_MS + 5 * LONGEST_SMALL_MS;
+    let wait = arm.wait_ms(interactive);
+    assert!(
+        wait.is_some_and(|ms| ms <= bound),
+        "the 5-core Interactive action waited {wait:?} ms against {bound}"
+    );
+}
