@@ -59,9 +59,9 @@ pub enum WorkerError {
         capability: Capability,
         /// The provider's machine type of the node.
         instance_type: InstanceType,
-        /// Why the operating system refused.
+        /// Why the hardware counter cannot be relied on.
         #[source]
-        cause: std::io::Error,
+        cause: gang_os::CounterError,
     },
     /// The scratch volume leaves the worker's actions less disk than its fleet declares.
     #[error(
@@ -171,7 +171,7 @@ mod tests {
                 fleet: fleet("linux-arm64"),
                 capability: Capability::PerfCounters,
                 instance_type: InstanceType::try_new("r6idn.4xlarge").expect("valid type"),
-                cause: io::Error::from_raw_os_error(2),
+                cause: gang_os::CounterError::Open(io::Error::from_raw_os_error(2)),
             },
             WorkerError::FleetDiskUnavailable {
                 fleet: fleet("linux-arm64"),

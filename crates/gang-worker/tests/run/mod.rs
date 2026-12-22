@@ -344,14 +344,16 @@ async fn a_granted_capability_the_node_provides_is_registered() {
 #[tokio::test]
 async fn a_granted_capability_the_node_lacks_stops_the_worker_before_it_registers() {
     const NO_SUCH_DEVICE: i32 = 2;
-    let probe = crate::support::ScriptedProbe::default()
-        .failing(gang_types::Capability::PerfCounters, NO_SUCH_DEVICE);
+    let probe = crate::support::ScriptedProbe::default().failing(
+        gang_types::Capability::PerfCounters,
+        gang_testkit::Refusal::Open(NO_SUCH_DEVICE),
+    );
     let (harness, result) = run_with_perf_grant(probe).await;
     let Err(WorkerError::CapabilityUnavailable {
         fleet,
         capability,
         instance_type,
-        cause,
+        cause: gang_os::CounterError::Open(source),
     }) = result
     else {
         panic!("expected CapabilityUnavailable, got {result:?}");
@@ -359,7 +361,7 @@ async fn a_granted_capability_the_node_lacks_stops_the_worker_before_it_register
     assert_eq!(fleet.as_str(), "example-fleet");
     assert_eq!(capability, gang_types::Capability::PerfCounters);
     assert_eq!(instance_type, gang_types::InstanceType::LOCAL);
-    assert_eq!(cause.raw_os_error(), Some(NO_SUCH_DEVICE));
+    assert_eq!(source.raw_os_error(), Some(NO_SUCH_DEVICE));
     assert!(
         harness.scheduler.specs().is_empty(),
         "a worker that cannot prove its fleet's grant never registers"
@@ -368,11 +370,33 @@ async fn a_granted_capability_the_node_lacks_stops_the_worker_before_it_register
 }
 
 #[tokio::test]
+async fn a_counter_that_opens_but_counts_nothing_stops_the_worker_too() {
+    let probe = crate::support::ScriptedProbe::default().failing(
+        gang_types::Capability::PerfCounters,
+        gang_testkit::Refusal::CountsNothing,
+    );
+    let (harness, result) = run_with_perf_grant(probe).await;
+    assert!(
+        matches!(
+            result,
+            Err(WorkerError::CapabilityUnavailable {
+                cause: gang_os::CounterError::CountsNothing,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(harness.scheduler.specs().is_empty());
+}
+
+#[tokio::test]
 async fn a_capability_the_fleet_does_not_grant_is_never_probed() {
     let harness = {
         let mut harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
-        harness.capabilities = crate::support::ScriptedProbe::default()
-            .failing(gang_types::Capability::PerfCounters, 2);
+        harness.capabilities = crate::support::ScriptedProbe::default().failing(
+            gang_types::Capability::PerfCounters,
+            gang_testkit::Refusal::CountsNothing,
+        );
         harness
     };
     harness.scheduler.set_behaviour(Behaviour::Finish);

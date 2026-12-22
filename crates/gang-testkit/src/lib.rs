@@ -106,7 +106,7 @@ pub use plugins::{
 pub use postgres::{
     POSTGRES_ARCHIVE_ENV, PostgresError, PostgresServer, SUPERUSER, shared_postgres,
 };
-pub use probe::ScriptedProbe;
+pub use probe::{Refusal, ScriptedProbe};
 pub use provisioner::{FakeProvisioner, FleetCall};
 #[cfg(unix)]
 pub use pty::{PtyOutput, run_answering};

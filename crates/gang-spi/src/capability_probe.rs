@@ -1,7 +1,6 @@
 //! Whether a node provides a capability its fleet grants to actions.
 
-use std::io;
-
+use gang_os::CounterError;
 use gang_types::Capability;
 
 /// A capability the node cannot provide, and the operating system's reason.
@@ -10,9 +9,9 @@ use gang_types::Capability;
 pub struct ProbeFailure {
     /// The capability that was probed.
     pub capability: Capability,
-    /// Why the operating system refused.
+    /// Why the hardware counter cannot be relied on.
     #[source]
-    pub cause: io::Error,
+    pub cause: CounterError,
 }
 
 /// Proves, on the node itself, a capability a fleet declares.

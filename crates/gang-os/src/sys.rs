@@ -12,6 +12,8 @@ use std::ptr;
 use tokio::io::Interest;
 use unix_ready::AsyncDescriptor;
 
+use crate::errors::CounterError;
+
 /// Arms parent-death SIGKILL and checks that the expected parent survived setup.
 ///
 /// # Errors
@@ -137,23 +139,27 @@ struct PerfEventAttr {
     config1: u64,
 }
 
-/// Opens, then closes, a disabled hardware instruction counter that counts user space only, for
-/// the calling process on any CPU: the counter unprivileged benchmarks open.
+/// Opens an enabled hardware instruction counter that counts user space only, for the calling
+/// process on any CPU, runs a short loop and requires the counter to have counted it: the counter
+/// unprivileged instruction-budget gates read.
 ///
 /// # Errors
-/// Returns the kernel's error: `ENOENT` when the host exposes no hardware counters (a virtual
-/// machine without a virtual PMU), `EACCES` or `EPERM` when `perf_event_paranoid` forbids it, or
-/// `ENOSYS` when the kernel lacks `perf_event_open`.
+/// [`CounterError::Open`] with the kernel's error: `ENOENT` when the host exposes no hardware
+/// counters (a virtual machine without a virtual PMU), `EACCES` or `EPERM` when
+/// `perf_event_paranoid` forbids it, or `ENOSYS` when the kernel lacks `perf_event_open`;
+/// [`CounterError::Read`] when the counter cannot be read; [`CounterError::CountsNothing`] when it
+/// opens and reads but counted no instructions.
 #[cfg(target_os = "linux")]
-pub fn probe_instruction_counter() -> io::Result<()> {
+pub fn probe_instruction_counter() -> Result<(), CounterError> {
     use std::os::fd::{FromRawFd as _, OwnedFd};
 
     const PERF_TYPE_HARDWARE: u32 = 0;
     const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
     const PERF_ATTR_SIZE_VER0: u32 = 64;
-    const DISABLED: u64 = 1 << 0;
     const EXCLUDE_KERNEL: u64 = 1 << 5;
+    const EXCLUDE_HV: u64 = 1 << 6;
     const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
+    const WORK: u64 = 100_000;
 
     let attr = PerfEventAttr {
         kind: PERF_TYPE_HARDWARE,
@@ -162,7 +168,7 @@ pub fn probe_instruction_counter() -> io::Result<()> {
         sample_period: 0,
         sample_type: 0,
         read_format: 0,
-        flags: DISABLED | EXCLUDE_KERNEL,
+        flags: EXCLUDE_KERNEL | EXCLUDE_HV,
         wakeup_events: 0,
         bp_type: 0,
         config1: 0,
@@ -180,23 +186,43 @@ pub fn probe_instruction_counter() -> io::Result<()> {
         )
     };
     let Ok(descriptor) = i32::try_from(descriptor) else {
-        return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
+        return Err(CounterError::Open(io::Error::from_raw_os_error(
+            libc::EOVERFLOW,
+        )));
     };
     if descriptor < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(CounterError::Open(io::Error::last_os_error()));
     }
     // SAFETY: a successful perf_event_open returned a descriptor this call owns.
-    drop(unsafe { OwnedFd::from_raw_fd(descriptor) });
+    let counter = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    let mut sink = 0_u64;
+    for step in 0..WORK {
+        sink = std::hint::black_box(sink.wrapping_add(step));
+    }
+    std::hint::black_box(sink);
+    let mut count = [0_u8; 8];
+    let read = rustix::io::read(&counter, &mut count)
+        .map_err(|errno| CounterError::Read(io::Error::from(errno)))?;
+    if read != count.len() {
+        return Err(CounterError::Read(io::Error::from(
+            io::ErrorKind::UnexpectedEof,
+        )));
+    }
+    if u64::from_ne_bytes(count) == 0 {
+        return Err(CounterError::CountsNothing);
+    }
     Ok(())
 }
 
 /// Hardware counters are probed on Linux only.
 ///
 /// # Errors
-/// Always [`io::ErrorKind::Unsupported`].
+/// Always [`CounterError::Open`] with [`io::ErrorKind::Unsupported`].
 #[cfg(not(target_os = "linux"))]
-pub fn probe_instruction_counter() -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+pub fn probe_instruction_counter() -> Result<(), CounterError> {
+    Err(CounterError::Open(io::Error::from(
+        io::ErrorKind::Unsupported,
+    )))
 }
 
 /// Returns the operating system's reported physical memory in bytes.
