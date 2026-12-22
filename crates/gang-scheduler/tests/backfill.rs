@@ -14,7 +14,7 @@ use gang_scheduler::{
     PriorityTier, Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure,
     WorkerFailureCode, WorkerKey,
 };
-use gang_spi::ListingLimits;
+use gang_spi::{ListingLimits, ReplacementReason};
 use gang_types::{AttemptId, InstanceId, Mnemonic};
 use support::{
     Sim, backfill_request, easy_fixture, easy_fixture_with_policy, easy_fixture_with_timeouts,
@@ -589,6 +589,16 @@ fn speculative_assignments_preserve_the_background_dispatch_bound() {
     panic!("credited Background never dispatched while backfill was active");
 }
 
+/// The reason `instance` is cordoned for replacement, if it is.
+fn replacement_reason(sim: &Sim, instance: &InstanceId) -> Option<ReplacementReason> {
+    let mut cordons = Vec::new();
+    sim.scheduler.cordons().snapshot_into(&mut cordons);
+    cordons
+        .iter()
+        .find(|cordon| *cordon.instance == *instance)
+        .and_then(|cordon| cordon.replacing)
+}
+
 #[test]
 fn easy_backfill_fences_a_connected_worker_that_never_cleans_up() {
     let (mut sim, worker, head, blocker) = easy_fixture(true);
@@ -601,6 +611,14 @@ fn easy_backfill_fences_a_connected_worker_that_never_cleans_up() {
     assert!(sim.effects.iter().any(
         |effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == overrun)
     ));
+    let instance = Arc::clone(
+        &sim.scheduler
+            .workers()
+            .get(worker)
+            .expect("worker")
+            .instance,
+    );
+    assert_eq!(replacement_reason(&sim, &instance), None);
     let grace = sim.scheduler.policy().actions.backfill_cleanup_grace();
     sim.advance_clock(
         u64::try_from(grace.as_millis()).expect("finite grace") - 1,
@@ -616,6 +634,11 @@ fn easy_backfill_fences_a_connected_worker_that_never_cleans_up() {
             .any(|effect| matches!(effect, Effect::CloseWorker { worker: key } if *key == worker))
     );
     assert!(sim.scheduler.workers().get(worker).is_none());
+    assert_eq!(
+        replacement_reason(&sim, &instance),
+        Some(ReplacementReason::BackfillFence),
+        "the fenced instance is cordoned for the fence, not for a rollout"
+    );
     let replacement = sim
         .register_new_worker(
             0,
