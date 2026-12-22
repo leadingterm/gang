@@ -1971,7 +1971,7 @@ async fn an_audited_replacement_is_found_beyond_the_first_page_of_the_log() -> T
     fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
     fixture.control().pass().await;
     let other = worker_on(&instance_id("other-1"))?;
-    for _ in 0..=crate::control::AUDIT_PAGE.get() * 2 {
+    for _ in 0..=crate::replacements::AUDIT_PAGE.get() * 2 {
         fixture
             .repository
             .record_scaling_event(&ScalingAuditEvent {
@@ -2008,6 +2008,237 @@ async fn a_replacement_waits_for_the_provider_to_list_its_instance() -> TestResu
     control.pass().await;
     control.pass().await;
     assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    Ok(())
+}
+
+/// A fixture with two long-launched instances, `local-1` and `local-2`, each with a worker.
+fn two_instances(
+    fixture: &ReplacementFixture,
+    cordoned: &[(&str, gang_spi::ReplacementReason)],
+) -> TestResult {
+    let launched = Timestamp::from_unix_millis(0);
+    let member = |name: &str| FleetInstance {
+        generation: gang_spi::InstanceGeneration::Unknown,
+        id: instance_id(name),
+        lifecycle: InstanceLifecycle::InService,
+        launched_at: launched,
+        release_first: false,
+    };
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        FleetSupply {
+            desired: 2,
+            instances: vec![member("local-1"), member("local-2")],
+            ..FleetSupply::default()
+        },
+    );
+    let workers = ["local-1", "local-2"]
+        .iter()
+        .map(|name| {
+            // Not yet drained, so the reconciler finishes none of them.
+            idle_worker(&instance_id(name), fixture.clock.wall())
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    fixture.scheduler.set_snapshot(SchedulerSnapshot {
+        cordons: cordoned
+            .iter()
+            .map(|(name, reason)| gang_spi::InstanceCordon {
+                replacing: Some(*reason),
+                ..owned_cordon(&instance_id(name))
+            })
+            .collect(),
+        workers,
+        ..SchedulerSnapshot::default()
+    });
+    Ok(())
+}
+
+/// Fills the audit log with `count` events of no interest, at the fixture's time.
+async fn fill_log(fixture: &ReplacementFixture, count: usize) -> TestResult {
+    let other = worker_on(&instance_id("other-1"))?;
+    for _ in 0..count {
+        fixture
+            .repository
+            .record_scaling_event(&ScalingAuditEvent {
+                at: Timestamp::from_unix_millis(1),
+                fleet: fleet_name(),
+                kind: ScalingEventKind::WorkerRegistered {
+                    worker: other.clone(),
+                },
+                cause: None,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+fn pages(events: usize) -> usize {
+    events.div_ceil(crate::replacements::AUDIT_PAGE.get())
+}
+
+#[tokio::test]
+async fn cordons_appearing_in_different_passes_cost_one_lookback() -> TestResult {
+    use gang_spi::ReplacementReason::SpotInterruption;
+    let fixture = ReplacementFixture::new()?;
+    fill_log(&fixture, 600).await?;
+    let mut control = fixture.control();
+    two_instances(&fixture, &[("local-1", SpotInterruption)])?;
+    control.pass().await;
+    let after_first = fixture.repository.scaling_read_count();
+    assert_eq!(after_first, pages(600), "one read back through the log");
+    two_instances(
+        &fixture,
+        &[("local-1", SpotInterruption), ("local-2", SpotInterruption)],
+    )?;
+    control.pass().await;
+    control.pass().await;
+    assert_eq!(
+        fixture.repository.scaling_read_count(),
+        after_first,
+        "a later cordon of an instance the read already covers costs no read"
+    );
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_page_resumes_the_lookback() -> TestResult {
+    use gang_spi::ReplacementReason::SpotInterruption;
+    let fixture = ReplacementFixture::new()?;
+    fill_log(&fixture, 600).await?;
+    let mut control = fixture.control();
+    two_instances(&fixture, &[("local-1", SpotInterruption)])?;
+    fixture.repository.fail_scaling_reads_after(Some(1));
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository), []);
+    assert_eq!(
+        fixture.repository.scaling_read_count(),
+        2,
+        "one page read, the next one failed"
+    );
+    fixture.repository.fail_scaling_reads_after(None);
+    control.pass().await;
+    assert_eq!(
+        fixture.repository.scaling_read_count(),
+        pages(600) + 1,
+        "every page was read once, and the failed one twice"
+    );
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_term_finds_the_drain_start_of_an_instance_cordoned_after_its_first_read()
+-> TestResult {
+    use gang_spi::ReplacementReason::SpotInterruption;
+    let fixture = ReplacementFixture::new()?;
+    // Term one audits local-2 (launched long ago) and then local-1 (launched a minute ago).
+    two_instances(&fixture, &[("local-2", SpotInterruption)])?;
+    fixture.control().pass().await;
+    fill_log(&fixture, 300).await?;
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        FleetSupply {
+            desired: 2,
+            instances: ["local-1", "local-2"]
+                .iter()
+                .zip([60_000, 0])
+                .map(|(name, launched)| FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
+                    id: instance_id(name),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: Timestamp::from_unix_millis(launched),
+                    release_first: false,
+                })
+                .collect(),
+            ..FleetSupply::default()
+        },
+    );
+    let mut term_two = fixture.control();
+    // Term two meets local-1's cordon first, which needs only the log since its launch.
+    fixture.scheduler.set_snapshot(SchedulerSnapshot {
+        cordons: vec![gang_spi::InstanceCordon {
+            replacing: Some(SpotInterruption),
+            ..owned_cordon(&instance_id("local-1"))
+        }],
+        workers: vec![WorkerState {
+            draining: true,
+            ..idle_worker(&instance_id("local-1"), fixture.clock.wall())?
+        }],
+        ..SchedulerSnapshot::default()
+    });
+    term_two.pass().await;
+    let starts = recorded_drain_starts(&fixture.repository).len();
+    // Then local-2, older than anything that read covered, is cordoned again in this term.
+    two_instances(
+        &fixture,
+        &[("local-1", SpotInterruption), ("local-2", SpotInterruption)],
+    )?;
+    term_two.pass().await;
+    assert_eq!(
+        recorded_drain_starts(&fixture.repository).len(),
+        starts,
+        "local-2's drain start was written by term one and is found, not repeated"
+    );
+    Ok(())
+}
+
+/// The kinds of the drain starts and terminations the audit log holds, in order.
+fn drain_and_terminate_kinds(repository: &FakeRepository) -> Vec<&'static str> {
+    repository
+        .scaling_events()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            ScalingEventKind::DrainStarted { .. } => Some("drain_started"),
+            ScalingEventKind::Terminated { .. } => Some("terminated"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A fixture one pass into a new term whose replacement drain has finished: its worker is
+/// cordoned and idle, and the reroute bound since the term began has passed.
+async fn finished_replacement(fixture: &ReplacementFixture) -> TestResult<FixtureControl<'_>> {
+    let mut control = fixture.control();
+    fixture.observe(None)?;
+    control.pass().await;
+    fixture
+        .clock
+        .advance(gang_types::health::CLIENT_REROUTE_BOUND);
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    Ok(control)
+}
+
+#[tokio::test]
+async fn a_drain_that_finishes_in_the_first_pass_after_a_takeover_is_audited_first() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    fill_log(&fixture, 600).await?;
+    let mut control = finished_replacement(&fixture).await?;
+    control.pass().await;
+    assert_eq!(fixture.provisioner.termination_calls().len(), 1);
+    assert_eq!(
+        fixture.repository.scaling_read_count(),
+        pages(600),
+        "the lookback spans several pages and still ends before the pass plans"
+    );
+    assert_eq!(
+        drain_and_terminate_kinds(&fixture.repository),
+        ["drain_started", "terminated"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_audit_log_does_not_keep_a_finished_instance_running() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    let mut control = finished_replacement(&fixture).await?;
+    fixture.repository.fail_scaling_reads(true);
+    control.pass().await;
+    assert_eq!(
+        fixture.provisioner.termination_calls().len(),
+        1,
+        "the audit records decisions and never blocks them"
+    );
     Ok(())
 }
 

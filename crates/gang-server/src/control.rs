@@ -17,8 +17,8 @@ use gang_spi::{
     CapacityChange, ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled,
     FleetSupply, InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record,
     RecordId, RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
-    RemovalIntent, ReplacementReason, ScalingAuditEvent, ScalingEventKind, ScalingEventSeq,
-    SchedulerPort, SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
+    RemovalIntent, ReplacementReason, ScalingAuditEvent, ScalingEventKind, SchedulerPort,
+    SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
 };
 use gang_state::PassStatus;
 use gang_types::{
@@ -29,6 +29,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge};
 
 use crate::publish::StatePublisher;
+use crate::replacements::ReplacementAudit;
 use crate::rollout::Rollouts;
 use crate::worker_lifecycle::{NeverRegistered, Presence, WorkerLifecycle};
 
@@ -97,10 +98,8 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     roster_pending: WorkerRoster,
     /// The worker registration and deregistration events of the current pass, before recording.
     worker_changes: Vec<ScalingAuditEvent>,
-    /// Replacement cordons this term has accounted for.
-    replacements: ReplacementRoster,
-    /// Scratch roster, committed only after its audit events are recorded.
-    replacements_pending: ReplacementRoster,
+    /// The replacement drain starts the audit log holds, as this term knows them.
+    replacements: ReplacementAudit,
     /// Last recorded launch failure reason for each fleet.
     launch_failures: Vec<Option<String>>,
     configured_fleets: bool,
@@ -189,8 +188,7 @@ where
             roster: WorkerRoster::default(),
             roster_pending: WorkerRoster::default(),
             worker_changes: Vec::new(),
-            replacements: ReplacementRoster::default(),
-            replacements_pending: ReplacementRoster::default(),
+            replacements: ReplacementAudit::default(),
             launch_failures,
             configured_fleets: false,
             infrastructure_window: settings.infrastructure_window,
@@ -739,29 +737,25 @@ where
 
     /// Records the drain start of each replacing cordon the audit log lacks, whoever decided the
     /// cordon: the reconciler for a rollout, the engine for a worker's own report. The cordon
-    /// carries its reason, so the audit row and its cause derive from the one fact.
+    /// carries its reason, so the audit row and its cause derive from the one fact. The audit
+    /// records decisions and never blocks them: a log that cannot be read or written leaves the
+    /// drain start for a later pass, and the pass plans on.
     async fn record_replacements(&mut self, at: Timestamp) {
-        self.replacements_pending.clear();
-        let mut unaudited = Vec::new();
-        self.replacements.diff(
-            &self.hosted,
-            &self.passes,
-            &mut self.replacements_pending,
-            &mut unaudited,
-        );
+        self.replacements.retain_live(&self.hosted, &self.passes);
+        let unaudited = self.replacements.find_unaudited(&self.hosted, &self.passes);
         if unaudited.is_empty() {
-            std::mem::swap(&mut self.replacements, &mut self.replacements_pending);
             return;
         }
-        let Some(audited) = self.audited_replacements(&unaudited).await else {
+        if let Err(error) = self
+            .replacements
+            .read_back(self.repository, &self.passes, &unaudited)
+            .await
+        {
+            tracing::warn!(%error, "cannot read the scaling audit log; replacement drains wait");
             return;
-        };
-        let mut recorded = true;
-        for (replacement, audited) in unaudited.into_iter().zip(audited) {
-            self.replacements_pending
-                .accounted
-                .push((replacement.fleet, Arc::clone(&replacement.instance)));
-            if audited {
+        }
+        for replacement in unaudited {
+            if self.replacements.is_audited(&replacement) {
                 continue;
             }
             let event = ScalingAuditEvent {
@@ -773,64 +767,16 @@ where
                 },
                 cause: Some(replacement.reason.into()),
             };
-            recorded &=
-                Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
-                    .await
-                    .is_ok();
-        }
-        if recorded && self.fence.holds() {
-            self.replacements_pending
-                .accounted
-                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            std::mem::swap(&mut self.replacements, &mut self.replacements_pending);
-        }
-    }
-
-    /// Whether the audit log holds a replacement drain start for each of `replacements`, read
-    /// newest first back to the oldest launch among them: an instance's drain start cannot
-    /// predate its launch. `None` when the log cannot be read; the pass retries.
-    async fn audited_replacements(
-        &self,
-        replacements: &[UnauditedReplacement],
-    ) -> Option<Vec<bool>> {
-        let oldest = replacements
-            .iter()
-            .map(|replacement| replacement.launched_at)
-            .min()?;
-        let mut audited = vec![false; replacements.len()];
-        let mut page = Vec::new();
-        let mut before = None;
-        loop {
-            let more = self
-                .repository
-                .scaling_events(ScalingEventSeq::default(), before, AUDIT_PAGE, &mut page)
+            if Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
                 .await
-                .inspect_err(|error| tracing::warn!(%error, "cannot read the scaling audit log"))
-                .ok()?;
-            for recorded in &page {
-                let ScalingEventKind::DrainStarted {
-                    worker,
-                    detail: Some(detail),
-                } = &recorded.event.kind
-                else {
-                    continue;
-                };
-                if crate::events::detail_cause(detail).is_none() {
-                    continue;
-                }
-                for (replacement, found) in replacements.iter().zip(&mut audited) {
-                    *found |= recorded.event.at >= replacement.launched_at
-                        && worker.instance_name() == Some(replacement.instance.as_str())
-                        && self.passes[replacement.fleet].policy.name == recorded.event.fleet;
-                }
+                .is_ok()
+            {
+                self.replacements.wrote(
+                    replacement.fleet,
+                    replacement.instance,
+                    at.max(replacement.launched_at),
+                );
             }
-            let Some(first) = page.first() else {
-                return Some(audited);
-            };
-            if !more || first.event.at < oldest {
-                return Some(audited);
-            }
-            before = Some(first.seq);
         }
     }
 
@@ -1586,79 +1532,6 @@ fn infrastructure_key(id: &str) -> RecordKey {
     }
 }
 
-/// Events one read of the audit log returns.
-pub(crate) const AUDIT_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-
-/// A replacing cordon of the current pass that this term has not accounted for yet.
-struct UnauditedReplacement {
-    fleet: usize,
-    instance: Arc<InstanceId>,
-    worker: WorkerId,
-    reason: ReplacementReason,
-    launched_at: Timestamp,
-}
-
-/// Replacement cordons this term has accounted for, sorted by fleet index and instance. A cordon
-/// is accounted for once the audit log holds its drain start, written by this term or an earlier
-/// one: the log, not this roster, owns that fact, so a new term starts empty and asks the log.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ReplacementRoster {
-    accounted: Vec<(usize, Arc<InstanceId>)>,
-}
-
-impl ReplacementRoster {
-    fn clear(&mut self) {
-        self.accounted.clear();
-    }
-
-    /// Carries the cordons accounted for earlier into `next`, and lists in `unaudited` every
-    /// other replacing cordon whose instance is provisioned and has a connected worker to name.
-    /// A cordon with no such worker, or whose instance the provider has not listed (yet), is
-    /// retried each pass until it appears or the cordon ends.
-    fn diff(
-        &self,
-        hosted: &HostedSnapshot,
-        passes: &[FleetPass],
-        next: &mut Self,
-        unaudited: &mut Vec<UnauditedReplacement>,
-    ) {
-        for cordon in &hosted.snapshot().cordons {
-            let Some(reason) = cordon.replacing else {
-                continue;
-            };
-            let key = (cordon.fleet, Arc::clone(&cordon.instance));
-            if self.accounted.binary_search(&key).is_ok() {
-                next.accounted.push(key);
-                continue;
-            }
-            let Some(pass) = passes.get(cordon.fleet) else {
-                continue;
-            };
-            let Some(member) = pass
-                .supply
-                .instances
-                .iter()
-                .find(|member| member.id == *cordon.instance)
-            else {
-                continue;
-            };
-            let Some(worker) = hosted
-                .workers_on(&pass.policy.name, &cordon.instance)
-                .next()
-            else {
-                continue;
-            };
-            unaudited.push(UnauditedReplacement {
-                fleet: cordon.fleet,
-                instance: Arc::clone(&cordon.instance),
-                worker: hosted.snapshot().workers[worker].id.clone(),
-                reason,
-                launched_at: member.launched_at,
-            });
-        }
-    }
-}
-
 /// Workers seen in the previous completed pass, sorted by worker id.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct WorkerRoster {
@@ -2010,6 +1883,109 @@ mod tests {
             .collect();
         assert_eq!(starts.len(), 1, "{starts:?}");
         assert_eq!(starts[0].cause, Some(gang_wire::Cause::VersionSkew));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_applied_steps_audit_write_may_outlast_the_call_timeout() -> gang_testkit::TestResult
+    {
+        use gang_reconciler::DrainReason;
+        let fleets = crate::test_support::fleets_of(vec![("first", 4)]);
+        let provisioner = gang_testkit::FakeProvisioner::default();
+        let scheduler = gang_testkit::FakeScheduler::new()?;
+        let repository = gang_testkit::FakeRepository::default();
+        let clock = crate::test_support::clock_at(1_000_000);
+        let (fence, keeper) = gang_spi::Fence::lease(clock.clone(), NonZeroDuration::from_secs(1));
+        keeper.extend_to(gang_clock::Tick::from_elapsed(Duration::MAX));
+        let instance = InstanceId::try_new("local-1")?;
+        let mut control = fenced_control(
+            &fleets,
+            &crate::control::ControlPorts {
+                provisioner: &provisioner,
+                scheduler: &scheduler,
+                repository: &repository,
+                clock: &clock,
+            },
+            fence,
+        );
+        control.plan.steps = vec![PlanStep {
+            fleet: 0,
+            action: Action::StartDrain {
+                worker: gang_testkit::worker_on(&instance)?,
+                reason: DrainReason::IdleTimeout,
+                summary: None,
+            },
+        }];
+        // A throttled write that the client's own retries land after the call timeout passed.
+        let (arrived, release) = repository.gate_scaling_write();
+        let mut apply = std::pin::pin!(control.apply_plan());
+        assert!(poll!(apply.as_mut()).is_pending());
+        arrived.notified().await;
+        clock.advance(Duration::from_secs(3));
+        assert!(
+            poll!(apply.as_mut()).is_pending(),
+            "the step waits for its audit write past the call timeout"
+        );
+        release.notify_one();
+        assert_eq!(
+            apply.await,
+            PassOutcome::Completed {
+                applied: 1,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            repository.scaling_events().len(),
+            1,
+            "the audit row of an applied step is not dropped at the call timeout"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_known_replacement_goes_away_with_its_instance() -> gang_testkit::TestResult {
+        let fleets = crate::test_support::fleets();
+        let provisioner = gang_testkit::FakeProvisioner::default();
+        let scheduler = gang_testkit::FakeScheduler::new()?;
+        let repository = gang_testkit::FakeRepository::default();
+        let clock = crate::test_support::clock_at(1_000_000);
+        let instance = InstanceId::try_new("local-1")?;
+        let fleet = fleets.iter().next().ok_or("no fleet")?.policy.name.clone();
+        let supply = |present: bool| FleetSupply {
+            desired: u32::from(present),
+            instances: present
+                .then(|| FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
+                    id: instance.clone(),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: Timestamp::from_unix_millis(0),
+                    release_first: false,
+                })
+                .into_iter()
+                .collect(),
+            ..FleetSupply::default()
+        };
+        provisioner.set_supply(&fleet, supply(true));
+        scheduler.set_snapshot(SchedulerSnapshot {
+            cordons: vec![InstanceCordon {
+                fleet: 0,
+                instance: Arc::new(instance.clone()),
+                replacing: Some(ReplacementReason::SpotInterruption),
+            }],
+            workers: vec![draining_worker_state(
+                gang_testkit::worker_on(&instance)?,
+                fleet.clone(),
+                clock.wall(),
+            )?],
+            ..SchedulerSnapshot::default()
+        });
+        let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock);
+        control.pass().await;
+        assert_eq!(control.replacements.known(), 1);
+        provisioner.set_supply(&fleet, supply(false));
+        scheduler.set_snapshot(SchedulerSnapshot::default());
+        control.pass().await;
+        assert_eq!(control.replacements.known(), 0);
         Ok(())
     }
 

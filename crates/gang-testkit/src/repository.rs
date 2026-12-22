@@ -64,6 +64,8 @@ struct State {
     fail_revoke_serial: Option<CertSerial>,
     forget_certificates: bool,
     scaling_reads: Arc<AtomicUsize>,
+    /// Audit reads after this many have been made fail.
+    scaling_reads_allowed: Option<usize>,
     watch_scaling_reads: Option<Arc<AtomicUsize>>,
     reads_at_first_write: Option<usize>,
 }
@@ -95,12 +97,20 @@ impl State {
     }
 }
 
+/// Where a held scaling audit write waits: it signals `arrived`, then waits for `release`.
+#[derive(Debug, Clone)]
+struct WriteGate {
+    arrived: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 /// An in-memory state repository that can be told to fail its operations.
 #[derive(Debug, Clone, Default)]
 pub struct FakeRepository {
     state: Arc<Mutex<State>>,
     restore_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     record_issued_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    scaling_write_gate: Arc<Mutex<Option<WriteGate>>>,
 }
 
 impl FakeRepository {
@@ -139,6 +149,19 @@ impl FakeRepository {
     /// Pauses the next `record_issued` before durable mutation until `gate` is notified.
     pub fn gate_record_issued(&self, gate: Arc<tokio::sync::Notify>) {
         *self.record_issued_gate.lock() = Some(gate);
+    }
+
+    /// Holds the next scaling audit write. Returns the signal the write sends on arrival and the
+    /// one that releases it. A write dropped while held is never stored.
+    #[must_use]
+    pub fn gate_scaling_write(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let gate = WriteGate {
+            arrived: Arc::default(),
+            release: Arc::default(),
+        };
+        let signals = (Arc::clone(&gate.arrived), Arc::clone(&gate.release));
+        *self.scaling_write_gate.lock() = Some(gate);
+        signals
     }
 
     /// Every certificate record written so far, in write order.
@@ -225,6 +248,18 @@ impl FakeRepository {
     /// Makes scaling audit reads fail while `fail` is `true`.
     pub fn fail_scaling_reads(&self, fail: bool) {
         self.set_failure(Failure::ScalingRead, fail);
+    }
+
+    /// Lets `reads` scaling audit reads in all succeed and fails every later one, until called
+    /// with `None`.
+    pub fn fail_scaling_reads_after(&self, reads: Option<usize>) {
+        self.state.lock().scaling_reads_allowed = reads;
+    }
+
+    /// How many scaling audit page reads were attempted, failed ones included.
+    #[must_use]
+    pub fn scaling_read_count(&self) -> usize {
+        self.state.lock().scaling_reads.load(Ordering::Relaxed)
     }
 
     /// Makes `revoke` fail while `fail` is `true`.
@@ -400,6 +435,11 @@ impl StateRepositoryPort for FakeRepository {
         event: &ScalingAuditEvent,
     ) -> Result<ScalingEventSeq, PortError> {
         event.kind.validate().map_err(PortError::backend)?;
+        let gate = self.scaling_write_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+        }
         let mut state = self.state.lock();
         if state.fails(Failure::ScalingWrite) {
             return Err(PortError::backend("scaling audit log is unavailable"));
@@ -425,8 +465,12 @@ impl StateRepositoryPort for FakeRepository {
         into: &mut Vec<RecordedScalingEvent>,
     ) -> Result<bool, PortError> {
         let state = self.state.lock();
-        state.scaling_reads.fetch_add(1, Ordering::Relaxed);
-        if state.fails(Failure::ScalingRead) {
+        let attempted = state.scaling_reads.fetch_add(1, Ordering::Relaxed);
+        if state.fails(Failure::ScalingRead)
+            || state
+                .scaling_reads_allowed
+                .is_some_and(|allowed| attempted >= allowed)
+        {
             return Err(PortError::unavailable("scaling audit log is unavailable"));
         }
         let window: Vec<&RecordedScalingEvent> = state
