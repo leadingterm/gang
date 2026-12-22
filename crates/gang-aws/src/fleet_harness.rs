@@ -89,8 +89,27 @@ impl Harness {
     }
 
     /// Adds a group built by the test, with its own protection, warm pool and simulation.
+    /// EC2 knows every member of the group, as of now, unless the test says otherwise with
+    /// [`Harness::forget_launch`].
     pub(crate) fn add_group_with(&self, group: FakeGroup) {
-        self.fake.state().groups.push(group);
+        let mut state = self.fake.state();
+        for id in group
+            .instances
+            .iter()
+            .map(|instance| &instance.id)
+            .chain(&group.warm_pool)
+        {
+            state
+                .launch_times
+                .entry(id.clone())
+                .or_insert_with(|| rfc3339_ago(0));
+        }
+        state.groups.push(group);
+    }
+
+    /// Makes EC2 not know the instance, as for a launch it has not recorded yet.
+    pub(crate) fn forget_launch(&self, id: &str) {
+        self.fake.state().launch_times.remove(id);
     }
 
     /// Records the EC2 launch time of an instance, RFC 3339.
@@ -99,6 +118,11 @@ impl Harness {
             .state()
             .launch_times
             .insert(id.to_owned(), launched.to_owned());
+    }
+
+    /// Stops EC2 from tagging an instance with its group, as when it is detached.
+    pub(crate) fn untag(&self, id: &str) {
+        self.fake.state().untagged.insert(id.to_owned());
     }
 
     /// Records a scaling activity of a group, so scale-out failure history can be queried.

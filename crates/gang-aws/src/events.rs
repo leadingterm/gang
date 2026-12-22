@@ -1119,6 +1119,9 @@ mod tests {
         fake.state()
             .groups
             .push(FakeGroup::new(FLEET, 1, &[(OLD, "InService")]));
+        fake.state()
+            .launch_times
+            .insert(OLD.to_owned(), "2026-11-19T09:50:15.786Z".to_owned());
         seed_activity(
             &fake,
             "1af687cc-db1b-a9c8-77cd-29ab9168eb4b",
@@ -1171,6 +1174,9 @@ mod tests {
         clock.advance(Duration::from_millis(65_258));
         fake.state().groups[0] =
             FakeGroup::new(FLEET, 1, &[(OLD, "InService"), (NEW, "InService")]);
+        fake.state()
+            .launch_times
+            .insert(NEW.to_owned(), "2026-11-19T09:51:20.000Z".to_owned());
         seed_activity(
             &fake,
             LAUNCH_ID,

@@ -307,6 +307,9 @@ pub(crate) struct FakeState {
     pub(crate) write_applied: Arc<tokio::sync::Notify>,
     pub(crate) removal_markers: HashSet<String>,
     pub(crate) terminated_instances: HashSet<String>,
+    /// Instances EC2 no longer tags with their group, as when one is detached; a request for the
+    /// instance by id still finds it.
+    pub(crate) untagged: HashSet<String>,
     /// Clock to advance after the next protection write is answered.
     pub(crate) advance_after_protection: Option<Arc<TestClock>>,
     /// Scaling activities answered by `DescribeScalingActivities`, in the order they were recorded.
@@ -355,6 +358,7 @@ impl Default for FakeState {
             write_applied: Arc::new(tokio::sync::Notify::new()),
             removal_markers: HashSet::new(),
             terminated_instances: HashSet::new(),
+            untagged: HashSet::new(),
             advance_after_protection: None,
             activities: Vec::new(),
             target_lifecycle_state: None,
@@ -1375,6 +1379,7 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
             .iter()
             .filter(|group| names.contains(&group.name.as_str()))
             .flat_map(|group| group.instances.iter().map(|instance| instance.id.as_str()))
+            .filter(|id| !state.untagged.contains(*id))
             .collect()
     });
     let requested_ids = members(params, "InstanceId.");

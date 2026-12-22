@@ -80,6 +80,7 @@ async fn ec2_not_found_detaches_without_decrementing_or_terminating() -> gang_te
         launched_at: Timestamp::from_rfc3339("2027-01-15T07:58:00Z")?,
     };
     harness.add_group(FLEET, 1, &[(instance, "InService")]);
+    harness.forget_launch(instance);
     let fence = gang_testkit::fence::valid_fence();
     let intent = RemovalIntent {
         epoch: LeaseEpoch::new(1),

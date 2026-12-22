@@ -12,8 +12,9 @@ use std::time::Duration;
 use aws_config::SdkConfig;
 use aws_sdk_autoscaling::operation::describe_auto_scaling_groups::DescribeAutoScalingGroupsOutput;
 use aws_sdk_autoscaling::types::Filter as ScalingFilter;
+use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::builders::FilterBuilder;
-use aws_sdk_ec2::types::{Filter, Instance, InstanceStateName};
+use aws_sdk_ec2::types::{Filter, Instance, InstanceStateName, Reservation};
 use aws_smithy_types::retry::RetryConfig;
 use gang_aws_sdk::call_error;
 use gang_clock::{Clock, Tick, Timestamp};
@@ -401,7 +402,8 @@ impl Fleets {
         let names = GroupNames::of(fleet);
         let output = self.observe_groups(&names).await?;
         let groups = FleetGroups::read(&output, &names)?;
-        let launched = self.observe_admission(fleet.name, &names, &groups).await?;
+        let mut launched = self.observe_admission(fleet.name, &names, &groups).await?;
+        self.complete_launches(&groups, &mut launched).await?;
         let (desired, spot_down, abandoned) = match &groups {
             FleetGroups::Plain(group) => (group.reported(), false, 0),
             FleetGroups::Fallback { spot, twin, policy } => {
@@ -429,7 +431,6 @@ impl Fleets {
             }
         }
         let member_count: usize = groups.groups().map(|group| group.members.len()).sum();
-        let now = self.clock.wall();
         into.target_generation = groups
             .groups()
             .map(|group| {
@@ -475,17 +476,18 @@ impl Fleets {
                 group
                     .members
                     .iter()
-                    .map(|member| fleet_instance(member, false, &launched, now)),
+                    .filter_map(|member| fleet_instance(member, false, &launched)),
             ),
             FleetGroups::Fallback { spot, twin, policy } => {
                 into.instances.extend(
                     spot.members
                         .iter()
-                        .map(|member| fleet_instance(member, false, &launched, now)),
+                        .filter_map(|member| fleet_instance(member, false, &launched)),
                 );
-                into.instances.extend(twin.members.iter().map(|member| {
-                    fleet_instance(member, policy.drain_on_demand_first, &launched, now)
-                }));
+                into.instances
+                    .extend(twin.members.iter().filter_map(|member| {
+                        fleet_instance(member, policy.drain_on_demand_first, &launched)
+                    }));
             }
         }
         Ok(())
@@ -851,12 +853,9 @@ impl Fleets {
         let mut launches = HashMap::new();
         if !members.is_empty() {
             self.visit_group_instances(names.iter(), |instance, owner| {
-                if let (Some(id), Some(launched)) = (instance.instance_id(), instance.launch_time())
+                if let (Some(id), Some(launched)) = (instance.instance_id(), launch_time(instance)?)
                 {
-                    let millis = launched
-                        .to_millis()
-                        .map_err(|_| AwsError::malformed(DESCRIBE_INSTANCES, "launch time"))?;
-                    launches.insert(id.to_owned(), timestamp_of(millis));
+                    launches.insert(id.to_owned(), launched);
                     if let Ok(id) = InstanceId::try_new(id)
                         && let Some(member) = members.get_mut(&id)
                     {
@@ -878,6 +877,50 @@ impl Fleets {
             },
         );
         Ok(launches)
+    }
+
+    /// Adds the launch time of each group member the group-tag census missed: one EC2 no longer
+    /// tags as it leaves the group, or one launched moments ago. EC2 answers a request for the
+    /// instance by id for as long as it remembers it. A member it does not know yet stays out.
+    async fn complete_launches(
+        &self,
+        groups: &FleetGroups<'_>,
+        launched: &mut HashMap<String, Timestamp>,
+    ) -> Result<(), AwsError> {
+        for member in groups.groups().flat_map(|group| &group.members) {
+            if launched.contains_key(member.id.as_str()) {
+                continue;
+            }
+            let response = match self
+                .ec2
+                .describe_instances()
+                .instance_ids(member.id.as_str())
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error)
+                    if error
+                        .as_service_error()
+                        .and_then(ProvideErrorMetadata::code)
+                        == Some("InvalidInstanceID.NotFound") =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(call_error(DESCRIBE_INSTANCES, error).into()),
+            };
+            for instance in response
+                .reservations()
+                .iter()
+                .flat_map(Reservation::instances)
+                .filter(|instance| instance.instance_id() == Some(member.id.as_str()))
+            {
+                if let Some(at) = launch_time(instance)? {
+                    launched.insert(member.id.as_str().to_owned(), at);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn visit_group_instances<'n>(
@@ -993,21 +1036,33 @@ impl<'snapshot> FleetGroups<'snapshot> {
     }
 }
 
-/// Maps one group member to the provisioner's view of the instance; an instance EC2 does not
-/// know about is stamped with `now`.
+/// Maps one group member to the provisioner's view of the instance. An instance whose EC2 launch
+/// time is not known has no incarnation to name, so it is not reported until EC2 knows it.
 fn fleet_instance(
     member: &Member,
     release_first: bool,
     launched: &HashMap<String, Timestamp>,
-    now: Timestamp,
-) -> FleetInstance {
-    FleetInstance {
+) -> Option<FleetInstance> {
+    Some(FleetInstance {
         generation: member.generation,
         id: member.id.clone(),
         lifecycle: member.lifecycle,
-        launched_at: launched.get(member.id.as_str()).copied().unwrap_or(now),
+        launched_at: *launched.get(member.id.as_str())?,
         release_first,
-    }
+    })
+}
+
+/// The launch time EC2 reports for `instance`, if it reports one.
+fn launch_time(instance: &Instance) -> Result<Option<Timestamp>, AwsError> {
+    instance
+        .launch_time()
+        .map(|launched| {
+            launched
+                .to_millis()
+                .map(timestamp_of)
+                .map_err(|_| AwsError::malformed(DESCRIBE_INSTANCES, "launch time"))
+        })
+        .transpose()
 }
 
 /// Converts an EC2 launch time in Unix milliseconds; a time before the epoch is the epoch.
@@ -2040,9 +2095,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn supply_stamps_instances_unknown_to_ec2_with_the_clock() -> TestResult {
+    async fn supply_reports_the_launch_time_of_a_member_ec2_no_longer_tags() -> TestResult {
         let harness = Harness::start().await?;
-        harness.add_group(FLEET, 1, &[("i-unknown", "InService")]);
+        harness.add_group(FLEET, 1, &[("i-detached", "InService")]);
+        harness.add_launch("i-detached", LAUNCHED_RFC3339);
+        harness.untag("i-detached");
 
         let mut into = FleetSupply::default();
         harness
@@ -2054,12 +2111,39 @@ mod tests {
             into.instances,
             vec![FleetInstance {
                 generation: gang_spi::InstanceGeneration::Current,
-                id: InstanceId::try_new("i-unknown")?,
+                id: InstanceId::try_new("i-detached")?,
                 lifecycle: InstanceLifecycle::InService,
-                launched_at: Timestamp::from_unix_millis(NOW_MILLIS),
+                launched_at: Timestamp::from_unix_millis(LAUNCHED_MILLIS),
                 release_first: false,
             }]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supply_leaves_out_a_member_ec2_does_not_know_yet() -> TestResult {
+        let harness = Harness::start().await?;
+        harness.add_group(
+            FLEET,
+            2,
+            &[("i-known", "InService"), ("i-unknown", "Pending")],
+        );
+        harness.add_launch("i-known", LAUNCHED_RFC3339);
+        harness.forget_launch("i-unknown");
+
+        let mut into = FleetSupply::default();
+        harness
+            .fleets
+            .supply(fleet(FLEET)?.view(), &mut into)
+            .await?;
+
+        let ids: Vec<&str> = into.instances.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["i-known"],
+            "an instance without a provider launch time has no incarnation"
+        );
+        assert_eq!(into.desired, 2, "the request still counts it");
         Ok(())
     }
 
