@@ -7,7 +7,7 @@
 //! write already in flight can land after this term read the log. The worst case is one
 //! duplicate `drainStarted` row for an instance, never a missing one.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -51,29 +51,25 @@ impl Scan {
     }
 }
 
-/// The latest replacement drain start per instance, from the log and from this term's writes.
+/// The instances with a replacement drain start, from the log and from this term's writes. An
+/// instance id names one launch: providers never reuse one, so the id alone says whether the
+/// launch was audited. The launch time is not part of the identity, because a provisioner may
+/// restamp an instance its provider no longer describes with every pass.
 #[derive(Debug, Default)]
 pub(crate) struct ReplacementAudit {
-    starts: HashMap<(usize, Arc<InstanceId>), Timestamp>,
+    starts: HashSet<(usize, Arc<InstanceId>)>,
     scan: Scan,
     page: Vec<RecordedScalingEvent>,
 }
 
 impl ReplacementAudit {
-    /// Whether a drain start no older than the launch of `instance` is known.
-    fn audited(&self, fleet: usize, instance: &Arc<InstanceId>, launched_at: Timestamp) -> bool {
-        self.starts
-            .get(&(fleet, Arc::clone(instance)))
-            .is_some_and(|at| *at >= launched_at)
+    fn audited(&self, fleet: usize, instance: &Arc<InstanceId>) -> bool {
+        self.starts.contains(&(fleet, Arc::clone(instance)))
     }
 
-    /// Whether a drain start covering `replacement` is known.
+    /// Whether a drain start for `replacement`'s instance is known.
     pub(crate) fn is_audited(&self, replacement: &Unaudited) -> bool {
-        self.audited(
-            replacement.fleet,
-            &replacement.instance,
-            replacement.launched_at,
-        )
+        self.audited(replacement.fleet, &replacement.instance)
     }
 
     /// Whether the scan has read as far back as the launch of `replacement`'s instance, so that a
@@ -85,7 +81,7 @@ impl ReplacementAudit {
     /// Forgets the drain starts of instances that are neither listed by their fleet's provider
     /// nor cordoned, so the map follows the fleet instead of growing for the whole term.
     pub(crate) fn retain_live(&mut self, hosted: &HostedSnapshot, passes: &[FleetPass]) {
-        self.starts.retain(|(fleet, instance), _| {
+        self.starts.retain(|(fleet, instance)| {
             let listed = passes.get(*fleet).is_some_and(|pass| {
                 pass.supply
                     .instances
@@ -118,7 +114,7 @@ impl ReplacementAudit {
             else {
                 continue;
             };
-            if self.audited(cordon.fleet, &cordon.instance, member.launched_at) {
+            if self.audited(cordon.fleet, &cordon.instance) {
                 continue;
             }
             let Some(worker) = hosted
@@ -144,13 +140,16 @@ impl ReplacementAudit {
         self.starts.len()
     }
 
-    /// Notes that a drain start for `instance` was written at `at`.
-    pub(crate) fn wrote(&mut self, fleet: usize, instance: Arc<InstanceId>, at: Timestamp) {
-        self.starts.insert((fleet, instance), at);
+    /// Notes that a drain start for `instance` was written.
+    pub(crate) fn wrote(&mut self, fleet: usize, instance: Arc<InstanceId>) {
+        self.starts.insert((fleet, instance));
     }
 
     /// Reads the log back far enough to know every replacement drain start of the instances in
-    /// `unaudited`: an instance's drain start cannot predate its launch. The read is one
+    /// `unaudited`: an instance's drain start cannot predate its launch, so the launch time
+    /// bounds the read and never identifies a launch. A provider that stamps an instance with
+    /// the time it first saw it bounds the read late; the worst case is one duplicate row in a
+    /// new term. The read is one
     /// backward scan per term. A cordon whose instance launched after the point the scan reached
     /// needs no page; an older one continues the scan from its cursor. A failed page leaves the
     /// cursor and everything found in place, so the next pass resumes there.
@@ -210,10 +209,7 @@ impl ReplacementAudit {
             else {
                 continue;
             };
-            self.starts
-                .entry((fleet, Arc::new(instance)))
-                .and_modify(|at| *at = (*at).max(recorded.event.at))
-                .or_insert(recorded.event.at);
+            self.starts.insert((fleet, Arc::new(instance)));
         }
     }
 }

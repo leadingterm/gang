@@ -1,0 +1,2 @@
+### Fixed
+- A replacement cordon was audited with a second `drainStarted` row when its instance's launch time moved: the AWS provisioner stamps an instance EC2 no longer describes with the clock of each pass, and the audit took a moved stamp for a new launch. This happened to every instance that finished draining, a second before its `terminated` row (six of six seen on 2026-12-22). The instance id now identifies the launch.
