@@ -3,9 +3,12 @@ name: Queue cancel
 # A merge-queue group that is rebuilt (a PR jumped ahead, one ahead of it was ejected) or dropped (its
 # PR was dequeued) loses its branch, but its CI run keeps going and keeps its runners. The macOS pool
 # holds five jobs, so a few dead groups starve every live one. GitHub has no event for a destroyed
-# group, so this finds them: a CI run that has not finished and whose `gh-readonly-queue/...` branch
-# is gone is cancelled. It runs when a new CI run is requested, which is when a rebuild happens, and
-# every 10 minutes for groups that were only dropped.
+# group, so this finds them: a CI run that has not finished, whose `gh-readonly-queue/...` branch is
+# gone and whose commit never reached the default branch is cancelled. The commit test is what tells a
+# dead group from a merged one: a merge also deletes its branch, so an unfinished run of a merged commit
+# is a re-run (the release needs a green run of exactly the tagged commit) and is left alone. It runs
+# when a new CI run is requested, which is when a rebuild happens, and every 10 minutes for groups that
+# were only dropped.
 #
 # It runs trusted default-branch code and executes nothing from any group.
 on:
@@ -40,16 +43,26 @@ jobs:
         run: |
           # Runs first, branches second: a group created in between has its branch before its run, so
           # a run in this list whose branch is missing from the later listing is really gone.
-          runs=$(gh run list --workflow ci.yml --event merge_group --limit 100 --json databaseId,status,headBranch)
+          runs=$(gh run list --workflow ci.yml --event merge_group --limit 100 --json databaseId,status,headBranch,headSha)
           live=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/heads/gh-readonly-queue" --jq '.[].ref | ltrimstr("refs/heads/")')
-          mapfile -t dead < <(jq -r --arg live "$live" '
+          default=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          mapfile -t gone < <(jq -r --arg live "$live" '
             ($live | split("\n")) as $branches
-            | .[] | select(.status != "completed" and (.headBranch | IN($branches[]) | not)) | "\(.databaseId) \(.headBranch)"
+            | .[] | select(.status != "completed" and (.headBranch | IN($branches[]) | not)) | "\(.databaseId) \(.headSha) \(.headBranch)"
           ' <<<"$runs")
-          echo "Unfinished CI runs whose queue branch is gone: ${#dead[@]}"
-          for entry in "${dead[@]}"; do
-            id=${entry%% *}
-            echo "Superseded CI run $id (${entry#* })"
+          echo "Unfinished CI runs whose queue branch is gone: ${#gone[@]}"
+          for entry in "${gone[@]}"; do
+            read -r id sha branch <<<"$entry"
+            # Behind or identical: the commit is in the default branch's history, so the group merged.
+            if ! relation=$(gh api "repos/$GH_REPO/compare/$default...$sha" --jq .status); then
+              echo "::warning title=Queue run left alone::CI run $id ($branch): could not tell whether $sha reached $default"
+              continue
+            fi
+            if [[ $relation == behind || $relation == identical ]]; then
+              echo "Merged CI run $id ($branch) is a re-run; leaving it"
+              continue
+            fi
+            echo "Superseded CI run $id ($branch)"
             if [[ $DRY_RUN == true ]]; then continue; fi
             if ! gh run cancel "$id"; then
               # It may have finished between the listing and the cancel.
