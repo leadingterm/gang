@@ -55,6 +55,10 @@ resource "terraform_data" "input_checks" {
       error_message = "extra_config_toml cannot define [fleets] tables: fleets come from var.fleets."
     }
     precondition {
+      condition     = length(local.disk_shortfalls) == 0
+      error_message = "A worker refuses to enroll on an instance type that cannot give its fleet's disk_per_instance: ${join("; ", [for name, types in local.disk_shortfalls : "fleet ${name} needs ${var.fleets[index(var.fleets[*].name, name)].disk_per_instance}, but ${join(", ", types)}"])}. Lower disk_per_instance or drop the type; a type with instance storage ignores scratch_volume_gib, which only EBS-only types use."
+    }
+    precondition {
       condition     = length(local.heterogeneous_fleets) == 0
       error_message = "Every instance type of a fleet must have the same vCPU count and memory (ADR-69); ${join("; ", [for name, types in local.heterogeneous_fleets : "fleet ${name} mixes ${join(", ", types)}"])}."
     }
@@ -66,6 +70,52 @@ locals {
   # worker the fleet launches.
   worker_type_sizes = {
     for type, info in data.aws_ec2_instance_type.worker : type => "${info.default_vcpus} vCPU/${info.memory_size} MiB"
+  }
+  # What a worker leaves its actions on a type: the scratch it adopts less the fast CAS's share of
+  # it (`fast_cas_budget`). gang-scratch adopts a type's instance-store NVMe disks (decimal GB)
+  # whenever it has any, whatever scratch_volume_gib says, and the fleet's EBS volume only on a type
+  # without them (the rule worker-fleet checks). The sizes are raw, before the filesystem's
+  # overhead, so a type this rejects can never work and one it accepts may still fall short. The
+  # share is the worker's default (worker-defaults.json, pinned to the Rust constant by a test)
+  # unless extra_config_toml sets worker.fast_cas_percent, read as the config classifier below reads
+  # every key, over the text this plan knows.
+  worker_defaults  = jsondecode(file("${path.module}/worker-defaults.json"))
+  extra_lines      = split("\n", var.extra_config_toml)
+  extra_headers    = [for line in local.extra_lines : try(replace(regex("^\\s*\\[\\[?\\s*([A-Za-z0-9_.\"-]+)\\s*\\]\\]?\\s*(?:#.*)?$", line)[0], "\"", ""), null)]
+  extra_keys       = [for line in local.extra_lines : try(replace(regex("^\\s*([A-Za-z0-9_.\"-]+)\\s*=", line)[0], "\"", ""), null)]
+  extra_tables     = [for i in range(length(local.extra_lines)) : try(local.extra_headers[max([for j, header in local.extra_headers : j if header != null && j <= i]...)], null)]
+  extra_fast_cas   = [for i in range(length(local.extra_lines)) : local.extra_lines[i] if local.extra_keys[i] != null && join(".", compact([local.extra_tables[i], local.extra_keys[i]])) == "worker.fast_cas_percent"]
+  fast_cas_percent = length(local.extra_fast_cas) == 0 ? local.worker_defaults.fast_cas_percent : tonumber(regex("=\\s*([0-9]+)", local.extra_fast_cas[0])[0])
+  disk_units       = { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }
+  fleet_disk_bytes = {
+    for fleet in var.fleets : fleet.name =>
+    tonumber(regex("^([0-9]+)([A-Za-z]+)$", fleet.disk_per_instance)[0]) * local.disk_units[regex("^([0-9]+)([A-Za-z]+)$", fleet.disk_per_instance)[1]]
+  }
+  type_has_instance_store = {
+    for type, info in data.aws_ec2_instance_type.worker : type => (
+      info.instance_storage_supported && info.hypervisor == "nitro" && length(info.instance_disks) > 0 &&
+      alltrue([for disk in info.instance_disks : disk.type == "ssd"])
+    )
+  }
+  scratch_bytes = {
+    for fleet in var.fleets : fleet.name => {
+      for type in fleet.instance_types : type => (
+        local.type_has_instance_store[type] ?
+        sum([for disk in data.aws_ec2_instance_type.worker[type].instance_disks : disk.count * disk.size * 1000000000]) :
+        (fleet.scratch_volume_gib == null ? 0 : fleet.scratch_volume_gib * 1073741824)
+      )
+    }
+  }
+  available_bytes = {
+    for fleet, types in local.scratch_bytes : fleet => { for type, bytes in types : type => floor(bytes * (100 - local.fast_cas_percent) / 100) }
+  }
+  disk_shortfalls = {
+    for fleet in var.fleets : fleet.name => [
+      for type in fleet.instance_types :
+      "${type} leaves at most ${floor(local.available_bytes[fleet.name][type] / 1073741824)}GiB (${local.type_has_instance_store[type] ? "its instance store" : "scratch_volume_gib"} less the fast CAS's ${local.fast_cas_percent}%)"
+      if local.available_bytes[fleet.name][type] < local.fleet_disk_bytes[fleet.name]
+    ]
+    if anytrue([for type in fleet.instance_types : local.available_bytes[fleet.name][type] < local.fleet_disk_bytes[fleet.name]])
   }
   heterogeneous_fleets = {
     for fleet in var.fleets : fleet.name => [for type in fleet.instance_types : "${type} (${local.worker_type_sizes[type]})"]
@@ -515,6 +565,51 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout_generation" {
   threshold           = 1
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
+  dimensions          = { fleet = each.key }
+  tags                = var.tags
+}
+
+# A fleet's instances that end without a worker ever registering on them: a bad image, a bad
+# configuration or a type that cannot hold the fleet's disk. This alarm is for a fleet the startup
+# hold does not hold because a worker of its generation serves; the hold throttles a fleet that
+# never works to about one instance an hour, which worker_startup_hold alarms instead. Threshold:
+# the production loop (r5d among r8id and r6idn) launched 2,196 r5d instances in 289 hours, 89 of
+# those hours with at least one, 18 in the median such hour; counting by clock hour, 85% of the
+# 89 had three or more and 76% five or more, so three catches the loop in more of its hours. A
+# healthy fleet sees under one an hour (a Spot reclaim before boot, a host fault). The alarm fires
+# when the hour closes, so within about an hour of the third failure.
+resource "aws_cloudwatch_metric_alarm" "worker_start_failures" {
+  for_each            = toset([for fleet in var.fleets : fleet.name])
+  alarm_name          = "${var.name}-${each.key}-worker-start-failures"
+  alarm_description   = "Three or more of the fleet's instances ended within an hour without a worker ever registering on them. Read the exitedEarly events and the fleet's startupHold in /v1/state: they name the instance type, and a type that cannot hold disk_per_instance is the usual cause."
+  namespace           = "Gang/${var.name}"
+  metric_name         = "gang.control.fleet.start_failures"
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 3
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  dimensions          = { fleet = each.key }
+  tags                = var.tags
+}
+
+# A fleet held by the startup hold: two or more consecutive failed attempts to start a worker with
+# no worker of its target generation serving. The hold keeps the failure rate near one an hour, so
+# the counter above cannot alarm a held fleet; the strikes gauge is sampled on every pass, so a
+# silent controller is the rollout-generation alarm's to report, and missing data is not breaching.
+resource "aws_cloudwatch_metric_alarm" "worker_startup_hold" {
+  for_each            = toset([for fleet in var.fleets : fleet.name])
+  alarm_name          = "${var.name}-${each.key}-worker-startup-hold"
+  alarm_description   = "The fleet is held: two or more consecutive attempts to start a worker failed and no worker of its launch generation serves, so it buys one probe instance per hold instead of its demand. Read startupHold in /v1/state; the instance type, the image and the worker configuration are the usual causes."
+  namespace           = "Gang/${var.name}"
+  metric_name         = "gang.control.fleet.startup_strikes"
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 2
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
   dimensions          = { fleet = each.key }
   tags                = var.tags
 }
