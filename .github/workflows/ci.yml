@@ -93,9 +93,9 @@ jobs:
           restore-only: 'true'
       - name: Lint
         # Portable lint runs its groups concurrently (96-169 s normally), plus cold Bazel repository
-        # fetches (e.g. zig_config, measured up to 489 s when ziglang.org is throttled) when the
-        # promoted baseline drops repository archives under its byte cap. 15 minutes covers slow
-        # upstream fetches while catching a hang well before the 25-minute job cap.
+        # fetches (e.g. zig_config, measured up to 489 s when ziglang.org is throttled) when no
+        # promoted baseline matches the input fingerprint. 15 minutes covers slow upstream fetches
+        # while catching a hang well before the 25-minute job cap.
         timeout-minutes: 15
         run: tools/lint.sh --portable
       - name: Export the Bazel working set

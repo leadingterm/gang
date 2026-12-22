@@ -338,70 +338,82 @@ case ${1-} in
     done <"$scratch/sources"
     ;;
   limit)
-    (( $# == 3 || $# == 4 )) || fail 'usage: limit DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
-    if [[ ! $3 =~ ^[0-9]+$ ]] || ! (( 10#$3 > 0 )); then
+    # Evicts units in one order until the compressed stage fits: fewest jobs that used the unit
+    # first; among equals a repository archive, which upstream serves again, before an action result,
+    # which only a rebuild regains; then oldest. USES is a NUL-delimited `<count> <manifest path>`
+    # record per unit, the number of jobs that used it; a unit it does not name counts as one.
+    shift
+    uses=
+    if [[ ${1-} == --uses ]]; then
+      (( $# >= 2 )) || fail 'usage: limit [--uses USES] DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
+      uses=$(canonical "$2")
+      [[ -f $uses && ! -L $uses ]] || fail "invalid use counts: $uses"
+      shift 2
+    fi
+    (( $# == 2 || $# == 3 )) || fail 'usage: limit [--uses USES] DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
+    if [[ ! $2 =~ ^[0-9]+$ ]] || ! (( 10#$2 > 0 )); then
       fail 'limit must be a positive integer'
     fi
-    max=$((10#$3)); dest=$(canonical "$2")
+    max=$((10#$2)); dest=$(canonical "$1")
     archive=
-    if (( $# == 4 )); then
-      archive=$(canonical "$4")
+    if (( $# == 3 )); then
+      archive=$(canonical "$3")
       separate "$dest" "$archive"
       [[ ! -e $archive ]] || fail "archive already exists: $archive"
+    fi
+    declare -A jobs=()
+    if [[ -n $uses ]]; then
+      while IFS= read -r -d '' record; do
+        [[ $record =~ ^\ *([0-9]+)\ ([^[:space:]]+)$ ]] || fail "invalid use count record: $record"
+        jobs[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
+      done <"$uses"
     fi
     validate_tree "$dest"
     measure() {
       tar -C "$dest" -cf - . | zstd -q -3 -T0 -o "$scratch/cache.zst" -f
       bytes=$(wc -c <"$scratch/cache.zst")
     }
+    # The bytes a unit adds to the stream, measured alone: the stage's own ratio would misjudge
+    # archives, which are already compressed, against the action results around them.
+    unit_cost() {
+      if [[ -d $1 ]]; then tar -C "$1" -cf - . | zstd -q -3 | wc -c
+      else zstd -q -3 -c -- "$1" | wc -c
+      fi
+    }
+    # Writes the units, a repository checksum being one, in eviction order.
+    order_units() {
+      : >"$scratch/units"
+      { find "$dest/disk" -type f -printf '1\t%T@\t%p\0' 2>/dev/null || :
+        find "$dest/repository/content_addressable" -type f -name file -printf '0\t%T@\t%h\0' 2>/dev/null || :
+      } >"$scratch/found"
+      while IFS=$'\t' read -r -d '' kind mtime unit; do
+        rel=${unit#"$dest"/}
+        [[ -d $unit ]] && key=$rel/file || key=$rel
+        printf '%s\t%s\t%s\t%s\0' "${jobs[$key]:-1}" "$kind" "$mtime" "$unit" >>"$scratch/units"
+      done <"$scratch/found"
+      sort -z -t $'\t' -k1,1n -k2,2n -k3,3n -k4 "$scratch/units" >"$scratch/evictions"
+    }
     measure
     before=$bytes
-    # Estimate the raw bytes to evict from the current compression ratio.
-    # Recompress after each oldest-first batch to account for imperfect estimates.
-    estimate() {
-      raw=$(du -sb -- "$dest")
-      raw=${raw%%$'\t'*}
-      needed=$(awk -v raw="$raw" -v bytes="$bytes" -v max="$max" 'BEGIN {
-        n = raw * (bytes - max) / bytes
-        printf "%.0f", int(n) + (n > int(n))
-      }')
-      (( needed > 0 )) || needed=1
-    }
-    for group in repository disk; do
-      (( bytes > max )) || break
-      if [[ $group == disk ]]; then
-        [[ -d $dest/disk ]] || continue
-        find "$dest/disk" -type f -printf '%T@ %p\0' | sort -zn >"$scratch/oldest"
-      else
-        [[ -d $dest/repository/content_addressable ]] || continue
-        find "$dest/repository/content_addressable" -type f -name file -printf '%T@ %h\0' | sort -zn >"$scratch/oldest"
-      fi
-      exec 3<"$scratch/oldest"
+    if (( bytes > max )); then
+      order_units
+      exec 3<"$scratch/evictions"
       while (( bytes > max )); do
-        estimate
         removed=0
         count=0
-        while (( removed < needed )) && IFS= read -r -d '' entry <&3; do
-          unit=${entry#* }
-          if [[ $group == disk ]]; then
-            size=$(stat -c %s -- "$unit")
-            rm -- "$unit"
-          else
-            size=$(du -sb -- "$unit")
-            size=${size%%$'\t'*}
-            rm -r -- "$unit"
-          fi
-          removed=$((removed + size))
+        while (( removed < bytes - max )) && IFS=$'\t' read -r -d '' _ _ _ unit <&3; do
+          removed=$((removed + $(unit_cost "$unit")))
+          rm -r -- "$unit"
           count=$((count + 1))
         done
         (( count > 0 )) || break
-        if [[ $group == disk ]]; then
+        if [[ -d $dest/disk ]]; then
           find "$dest/disk" -depth -mindepth 1 -type d -empty -delete
         fi
         measure
       done
       exec 3<&-
-    done
+    fi
     printf 'ci-cache: compressed bytes before=%s after=%s limit=%s\n' "$before" "$bytes" "$max" >&2
     (( bytes <= max )) || fail 'cache cannot fit limit'
     if [[ -n $archive ]]; then mv -- "$scratch/cache.zst" "$archive"; fi
