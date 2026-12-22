@@ -715,7 +715,7 @@ impl WorkPlanner {
             for &position in &capacities[index].resumable {
                 self.instances[index][position].view.resume_cap = CapacityVector::ONE;
             }
-            if fleet.supply.launch_failure.is_none() {
+            if !fleet.supply_blocked() {
                 let unborn = fleet.supply.desired.saturating_sub(capacities[index].live);
                 self.booting[index] = self.booting[index].saturating_add(unborn);
                 self.capacities[index] += CapacityVector::ONE.scaled(f64::from(unborn));
@@ -859,7 +859,7 @@ impl WorkPlanner {
                 self.serving_capacities[index],
             );
             let additional = fleet.outlook.needed.saturating_sub(base);
-            let planned = if fleet.supply.launch_failure.is_some() {
+            let planned = if fleet.supply_blocked() {
                 additional.min(capacities[index].draining())
             } else {
                 additional
@@ -874,7 +874,7 @@ impl WorkPlanner {
             }
             let resumed_count = u32::try_from(rescues).unwrap_or(u32::MAX);
             for _ in 0..planned.saturating_sub(resumed_count) {
-                if fleet.supply.launch_failure.is_none() {
+                if !fleet.supply_blocked() {
                     self.dispatch.add_instance(
                         index,
                         self.horizons[index].readiness,

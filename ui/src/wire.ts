@@ -602,6 +602,10 @@ launchFailure?: LaunchFailure,
  */
 launchWarning?: LaunchWarning, 
 /**
+ * Present while the fleet buys at a reduced pace because its new instances never served.
+ */
+startupHold?: StartupHold, 
+/**
  * Instances by lifecycle.
  */
 instances: InstanceCounts, 
@@ -1376,6 +1380,31 @@ outputUpload: Duration,
  * Process exit code.
  */
 exitCode: number, };
+
+export type StartupCause = "ORPHAN" | "NEVER_REGISTERED";
+
+export type StartupHold = { 
+/**
+ * Consecutive failed attempts to start a worker; at least two.
+ */
+strikes: number, 
+/**
+ * How the instance that began the latest strike failed.
+ */
+cause: StartupCause, 
+/**
+ * Reference `instances/{instance}` of the instance that began the latest strike.
+ */
+instance: string, 
+/**
+ * The instance type of that instance, when the provider reports one.
+ */
+instanceType?: string, 
+/**
+ * When the fleet may buy one probe instance; absent once it may, until a worker registers on
+ * an instance of the fleet.
+ */
+resumeTime?: Timestamp, };
 
 export type State = { 
 /**

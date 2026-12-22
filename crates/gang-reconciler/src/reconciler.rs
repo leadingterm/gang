@@ -14,7 +14,9 @@ use gang_spi::{
     FleetInstance, FleetSupply, InstanceGeneration, ObservedCapacity, TerminationMode, WorkerState,
 };
 use gang_types::health::CLIENT_REROUTE_BOUND;
-use gang_types::{InstanceCapacities, InstanceId, InstanceLifecycle, NonZeroBytes, SaturatingInto};
+use gang_types::{
+    InstanceCapacities, InstanceId, InstanceLifecycle, InstanceType, NonZeroBytes, SaturatingInto,
+};
 
 use crate::activity::Activity;
 use crate::demand::place;
@@ -24,6 +26,7 @@ use crate::observations::{Observations, Seen};
 use crate::pass_time::PassTime;
 use crate::plan::{Action, DrainReason, NeedCause, Plan, PlanStep, TerminationCause};
 use crate::profile::SourceProfiles;
+use crate::startup::{self, Startup, StartupCause, StartupHold};
 use crate::vectors::CapacityVector;
 use crate::wait::{Capacity, WorkPlanner};
 
@@ -173,6 +176,8 @@ struct Census {
     replacing: u32,
     unconnected_cordon: bool,
     handover_retained: u32,
+    /// Live instances no worker has registered on.
+    unhosted: u32,
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +198,14 @@ struct FleetView<'a> {
     minimum: u32,
     ceiling: u32,
     need: NeedCause,
+    hold: Option<&'a StartupHold>,
+}
+
+impl FleetView<'_> {
+    /// Whether the instances the fleet requests beyond those that exist will not arrive.
+    fn supply_blocked(&self) -> bool {
+        self.supply.launch_failure.is_some() || self.hold.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,6 +242,8 @@ pub struct Reconciler {
     census: Vec<FleetCensus>,
     readiness: Vec<Option<Duration>>,
     orphan_plan: Plan,
+    startup: Startup,
+    removal_reports_failed_starts: bool,
 }
 
 impl Reconciler {
@@ -275,6 +290,8 @@ impl Reconciler {
             census: (0..fleets.len()).map(|_| FleetCensus::default()).collect(),
             readiness: vec![None; fleets.len()],
             orphan_plan: Plan::new(),
+            startup: Startup::new(fleets.len()),
+            removal_reports_failed_starts: false,
         }
     }
 
@@ -310,11 +327,16 @@ impl Reconciler {
             }
             let chosen = place(action.candidates, action.resources, |index| {
                 fleets.get(index).map(|fleet| {
-                    let limit = if fleet.supply.launch_failure.is_some() {
-                        let capacity = &self.capacities[index];
-                        capacity.reliable.saturating_add(capacity.draining())
-                    } else {
-                        fleet.policy.instances.max().get()
+                    let capacity = &self.capacities[index];
+                    let usable = capacity.reliable.saturating_add(capacity.draining());
+                    // The same ceiling the fleet's purchases obey: what it has, and the probe.
+                    let limit = match (&fleet.supply.launch_failure, &fleet.startup) {
+                        (Some(_), _) => usable,
+                        (None, Some(hold)) => {
+                            startup::ceiling(Some(hold), usable, self.census[index].census.unhosted)
+                                .min(fleet.policy.instances.max().get())
+                        }
+                        (None, None) => fleet.policy.instances.max().get(),
                     };
                     (&fleet.policy, fleet.outlook.demand, limit)
                 })
@@ -429,6 +451,7 @@ impl Reconciler {
                 } else {
                     NeedCause::Demand
                 },
+                hold: fleet.startup.as_ref(),
             };
             let planned = plan.steps.len();
             plan.steps
@@ -493,6 +516,21 @@ impl Reconciler {
         }
     }
 
+    /// Counts an instance of the fleet at `fleet` that ended without a worker ever registering on
+    /// it, as a provider-side removal saw it. The next pass settles it with the others.
+    pub fn failed_start(
+        &mut self,
+        fleet: usize,
+        instance: &InstanceId,
+        launch: (Timestamp, Option<InstanceType>),
+        cause: StartupCause,
+    ) {
+        let (launched_at, instance_type) = launch;
+        let counts = self.launched_this_term(launched_at);
+        self.startup
+            .failed(fleet, instance, instance_type, cause, counts);
+    }
+
     /// Forgets a failed termination so the next good pass may retry it.
     pub fn forget_order(&mut self, fleet: usize, instance: &InstanceId) {
         self.observations.forget_order(fleet, instance);
@@ -515,6 +553,7 @@ impl Reconciler {
                 minimum: 0,
                 ceiling: 0,
                 need: NeedCause::Demand,
+                hold: None,
             };
             let candidates = self.candidates.len();
             let draining = self.draining.len();
@@ -558,14 +597,23 @@ impl Reconciler {
                     Standing::Retained | Standing::Ordered => {}
                 }
             }
+            fleet.startup = self.startup.settle(
+                index,
+                fleet.policy.boot_grace,
+                (pass.now, pass.wall),
+                (
+                    &fleet.supply.target_generation,
+                    fleet.supply.instances.iter().map(|member| &member.id),
+                ),
+            );
             let unborn = fleet.supply.desired.saturating_sub(census.live);
             let capacity = &mut self.capacities[index];
             capacity.live = census.live;
             capacity.standing = census.usable.saturating_add(unborn);
-            capacity.reliable = if fleet.supply.launch_failure.is_none() {
-                capacity.standing
-            } else {
+            capacity.reliable = if fleet.supply_blocked() {
                 census.usable
+            } else {
+                capacity.standing
             };
             let workers = &pass.hosted.snapshot().workers;
             self.draining[draining..].sort_unstable_by(|a, b| {
@@ -646,13 +694,9 @@ impl Reconciler {
             pass.now,
         );
         let launched_for = pass.wall.saturating_duration_since(instance.launched_at);
-        if hosted.worker.is_some() {
-            let sample = self
-                .first_wall
-                .filter(|first| instance.launched_at >= *first)
-                .map(|_| launched_for);
-            self.observations
-                .observe_connection(view.index, &instance.id, sample);
+        self.observe_registration(view.index, instance, hosted.worker.is_some(), launched_for);
+        if hosted.worker.is_none() {
+            census.unhosted = census.unhosted.saturating_add(1);
         }
         let past_grace = unserved
             && launched_for >= view.policy.boot_grace
@@ -704,6 +748,7 @@ impl Reconciler {
                     Standing::Usable
                 };
             }
+            self.note_failed_start(view.index, instance);
             let cause = TerminationCause::Orphan;
             self.terminate(pass, view, &instance.id, cause, false, plan);
             return Standing::Ordered;
@@ -719,6 +764,54 @@ impl Reconciler {
         }
         self.record_serving(pass, view, entry, hosted, worker, census);
         Standing::Usable
+    }
+
+    /// Records the first worker connection of an instance: its readiness sample, and the
+    /// registration that ends a fleet's startup strikes.
+    fn observe_registration(
+        &mut self,
+        fleet: usize,
+        instance: &FleetInstance,
+        connected: bool,
+        launched_for: Duration,
+    ) {
+        if !connected {
+            return;
+        }
+        let sample = self
+            .first_wall
+            .filter(|first| instance.launched_at >= *first)
+            .map(|_| launched_for);
+        self.observations
+            .observe_connection(fleet, &instance.id, sample);
+        if instance.generation != InstanceGeneration::Stale {
+            self.startup.served(fleet);
+        }
+    }
+
+    /// Counts an orphan as a failed start unless a worker ever registered on it, it was launched
+    /// before this term, when nothing here saw its start, or the provisioner's own removal for
+    /// never registering reports its failed starts.
+    fn note_failed_start(&mut self, fleet: usize, instance: &FleetInstance) {
+        if self.removal_reports_failed_starts
+            || !self.observations.weigh_failed_start(fleet, &instance.id)
+        {
+            return;
+        }
+        let counts = self.launched_this_term(instance.launched_at);
+        self.startup
+            .failed(fleet, &instance.id, None, StartupCause::Orphan, counts);
+    }
+
+    /// Declares that the provisioner removes instances that never register and reports each through
+    /// [`Reconciler::failed_start`], so the orphan rule leaves their failed starts to it.
+    pub fn leave_failed_starts_to_removal(&mut self) {
+        self.removal_reports_failed_starts = true;
+    }
+
+    /// Whether an instance launched at `launched_at` started under this term's observation.
+    fn launched_this_term(&self, launched_at: Timestamp) -> bool {
+        self.first_wall.is_some_and(|first| launched_at >= first)
     }
 
     fn record_serving(
@@ -842,6 +935,7 @@ impl Reconciler {
             from.saturating_add(self.pinned_deficit(view))
                 .min(view.policy.instances.max().get()),
         );
+        let to = to.min(Self::purchase_ceiling(view, census, from));
         if view.supply.abandoned > 0 && resumed == 0 {
             plan.steps.push(PlanStep {
                 fleet: index,
@@ -877,7 +971,7 @@ impl Reconciler {
             return;
         }
         let usable = usable.saturating_add(resumed);
-        let withdrawn = if view.supply.launch_failure.is_some() {
+        let withdrawn = if view.supply_blocked() {
             unborn.min(usable.saturating_add(unborn).saturating_sub(view.needed))
         } else {
             0
@@ -910,6 +1004,13 @@ impl Reconciler {
             return;
         }
         self.cordon(pass, view, plan);
+    }
+
+    /// The most the fleet's requested capacity may rise to this pass: its demand, unless a hold
+    /// on the fleet allows only a probe, or nothing.
+    fn purchase_ceiling(view: &FleetView<'_>, census: Census, from: u32) -> u32 {
+        let unborn = view.supply.desired.saturating_sub(census.live);
+        startup::ceiling(view.hold, from, census.unhosted.saturating_add(unborn))
     }
 
     /// How many more instances the queued work pinned to the fleet's rootfs needs because the
@@ -980,7 +1081,7 @@ impl Reconciler {
         let (active_current, active_stale, standby_current, standby_stale, active_bound) =
             Self::rollout_counts(view, &self.serving[range.clone()]);
         let awaiting_replacement = Self::pending_rollout(pass, view)
-            || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
+            || (view.supply.desired > census.live && !view.supply_blocked());
         let retiring: u32 = view
             .supply
             .instances
@@ -1041,13 +1142,14 @@ impl Reconciler {
             instance.lifecycle != InstanceLifecycle::Terminating
                 && instance.generation == InstanceGeneration::Unknown
         });
-        if uncertain || census.transient > 0 || view.supply.launch_failure.is_some() {
+        if uncertain || census.transient > 0 || view.supply_blocked() {
             return false;
         }
         let physical: u32 = view.supply.instances.len().saturating_into();
         let to = physical
             .saturating_add(available.min(active_stale))
-            .min(max.saturating_add(budget));
+            .min(max.saturating_add(budget))
+            .min(Self::purchase_ceiling(view, census, view.supply.desired));
         if to <= view.supply.desired || to <= physical {
             if standby_stale.is_some() && active_bound {
                 Self::rollout_drains(pass, view, &mut self.serving[range], 1, 1, plan);

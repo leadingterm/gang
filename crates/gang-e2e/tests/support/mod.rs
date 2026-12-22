@@ -1219,6 +1219,7 @@ impl Simulation {
             rollout: None,
             launch_failure: None,
             launch_warning: None,
+            startup_hold: None,
             instances: InstanceCounts {
                 pending: 0,
                 in_service: count,

@@ -55,6 +55,7 @@ fn fleet(in_service: u32) -> Fleet {
         rollout: None,
         launch_failure: None,
         launch_warning: None,
+        startup_hold: None,
         instances: InstanceCounts {
             pending: 0,
             in_service,

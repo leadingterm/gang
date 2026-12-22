@@ -644,6 +644,24 @@ fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn E
     Ok(())
 }
 
+/// The deployment module's plan-time check that every instance type can give its fleet's
+/// `disk_per_instance` after the fast CAS's share reads `worker-defaults.json`, so the share has
+/// one owner: the worker's own default.
+#[test]
+fn terraform_worker_defaults_json_renders_the_declared_defaults() -> Result<(), Box<dyn Error>> {
+    let expected = serde_json::json!({
+        "fast_cas_percent": gang_config::WorkerConfig::default().fast_cas_percent.get(),
+    });
+    let rendered: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../infra/terraform/modules/deployment/worker-defaults.json"
+    ))?;
+    assert_eq!(
+        rendered, expected,
+        "worker-defaults.json must render the worker's defaults"
+    );
+    Ok(())
+}
+
 #[test]
 fn deployment_rendered_actions_load_with_their_values() -> Result<(), Box<dyn Error>> {
     let rendered = std::env::var(RENDERED_ACTIONS_VAR)

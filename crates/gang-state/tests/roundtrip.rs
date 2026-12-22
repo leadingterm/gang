@@ -354,6 +354,13 @@ fn random_fleet(rng: &mut Rng, fleet: &str) -> Result<Fleet, Box<dyn Error>> {
             reason: "capacity unavailable".to_owned(),
             at: timestamp(rng),
         }),
+        startup_hold: rng.chance(50).then(|| gang_wire::StartupHold {
+            strikes: 2 + rng.small() % 5,
+            cause: gang_wire::StartupCause::Orphan,
+            instance: "instances/i-1".to_owned(),
+            instance_type: rng.chance(50).then(|| "r5d.4xlarge".to_owned()),
+            resume_time: rng.chance(50).then(|| timestamp(rng)),
+        }),
         instances: InstanceCounts {
             pending: rng.small() % 2,
             in_service: rng.small() % 5,

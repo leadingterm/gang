@@ -847,6 +847,20 @@ pub mod orphan {
     pub const TERMINATED_ONCE: &str = "an orphan is terminated exactly once";
 }
 
+/// Names of the checks of the startup-hold scenario.
+pub mod startup_hold {
+    /// A fleet whose instances never start a worker publishes why it is held: the cause, the
+    /// strikes and an instance that was orphaned.
+    pub const HELD_WITH_REASON: &str = "a fleet whose instances never start a worker is held, and its startupHold names an orphaned instance";
+
+    /// The waits between orphans grow: none after one failed attempt, then a hold that doubles.
+    pub const PACE_FALLS: &str =
+        "a fleet whose instances never start a worker buys at a falling pace";
+
+    /// Once a worker registers the fleet is no longer held.
+    pub const RECOVERS: &str = "a worker registering ends the hold and the fleet serves again";
+}
+
 /// Names of the checks of the scheduled-minimum scenario.
 pub mod scheduled_minimum {
     /// A worker connects without a build.

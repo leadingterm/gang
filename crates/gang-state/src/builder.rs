@@ -1118,6 +1118,22 @@ fn fill_fleet(row: &mut Fleet, pass: &FleetPass, properties: &FleetProperties) {
         backlog: pass.outlook.backlog,
         utilization: pass.outlook.utilization,
     };
+    row.startup_hold = pass.startup.as_ref().map(startup_hold);
+}
+
+fn startup_hold(hold: &gang_reconciler::StartupHold) -> gang_wire::StartupHold {
+    gang_wire::StartupHold {
+        strikes: hold.strikes,
+        cause: match hold.cause {
+            gang_reconciler::StartupCause::Orphan => gang_wire::StartupCause::Orphan,
+            gang_reconciler::StartupCause::NeverRegistered => {
+                gang_wire::StartupCause::NeverRegistered
+            }
+        },
+        instance: name::of::<name::Instances>(&hold.instance),
+        instance_type: hold.instance_type.as_ref().map(ToString::to_string),
+        resume_time: hold.resume_at,
+    }
 }
 
 /// Counts the supply instances of a fleet by lifecycle, and reports its warm pool size.

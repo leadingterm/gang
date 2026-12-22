@@ -170,7 +170,7 @@ impl Harness {
         Ok(())
     }
 
-    fn queue_candidates_sized(
+    pub fn queue_candidates_sized(
         &mut self,
         candidates: FleetSet,
         count: usize,

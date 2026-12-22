@@ -89,6 +89,8 @@ pub struct RecoveryMember {
     pub incarnation: FleetIncarnation,
     /// Provider-owned health of the exact incarnation.
     pub health: RecoveryHealth,
+    /// The instance type the provider launched, when it reports one.
+    pub instance_type: Option<gang_types::InstanceType>,
 }
 
 /// The worker fleets, on the compute backend that runs the instances.

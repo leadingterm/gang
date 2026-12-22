@@ -93,6 +93,7 @@ pub use state::{
     InfrastructurePhase, InfrastructureReason, InfrastructureStatus, Instance, InstanceCounts,
     InstanceSize, LaunchFailure, LaunchTemplateVersion, LaunchWarning, Lifecycle, Named, Pass,
     PassState, PendingReason, Phase, PhaseSpan, Policy, PriorityTier, Queue, QueuedAction, Recent,
-    Reservation, RolloutStall, RolloutStallReason, RunningAction, Sample, SkipReason, State,
-    StoreUsage, Truncated, Worker, WorkerCache, WorkerCounts, WorkerCpuAdmission,
+    Reservation, RolloutStall, RolloutStallReason, RunningAction, Sample, SkipReason, StartupCause,
+    StartupHold, State, StoreUsage, Truncated, Worker, WorkerCache, WorkerCounts,
+    WorkerCpuAdmission,
 };

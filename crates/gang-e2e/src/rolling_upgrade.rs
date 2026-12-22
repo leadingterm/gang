@@ -48,50 +48,9 @@ const PROBES: [Probe; 8] = [
 ];
 
 /// Fast unheld probe executed once on the published N-1 controller before the held upgrade build
-/// starts, and again on a fresh candidate controller afterward, to verify real v5 -> v6 migration.
+/// starts, and again on a fresh candidate controller afterward, to verify that the candidate
+/// carries the history N-1 learned forward.
 const HISTORY_SEED_PROBE: Probe = Probe::Pinned;
-
-/// The last published release whose public gate refuses token issuance while it does not hold
-/// leadership, as every route is (before ADR-72). A predecessor newer than this issues tokens
-/// while it yields. Delete this constant, the refusal branch of [`HeldDrainWitness`] and its
-/// tests once no supported predecessor is this old or older.
-const LAST_RELEASE_REFUSING_ISSUANCE: (u64, u64, u64) = (0, 4, 10);
-
-/// The published release range whose learned resource history persists snapshot format `NLHS\x05`
-/// (the format that v6 migrates in place under the same record key). Releases from `0.4.12`
-/// onward persist `NLHS\x06` directly.
-const FIRST_RELEASE_WRITING_V5_HISTORY: (u64, u64, u64) = (0, 4, 11);
-const FIRST_RELEASE_WRITING_V6_HISTORY: (u64, u64, u64) = (0, 4, 12);
-
-fn parse_release_version(version: &str) -> Result<(u64, u64, u64)> {
-    let number = version
-        .split_whitespace()
-        .last()
-        .and_then(|text| text.split(['-', '+']).next())
-        .ok_or_else(|| E2eError::system("the build reports no version"))?;
-    let mut parts = number.split('.').map(str::parse::<u64>);
-    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(E2eError::system(format!(
-            "the build reports a version that is not major.minor.patch: {version}"
-        )));
-    };
-    Ok((major, minor, patch))
-}
-
-/// Whether the build that `gang --version` describes (`gang 0.4.10`) serves token issuance on a
-/// controller that does not hold leadership. A version that cannot be read is an error, never a
-/// guess.
-fn serves_issuance_without_leadership(version: &str) -> Result<bool> {
-    Ok(parse_release_version(version)? > LAST_RELEASE_REFUSING_ISSUANCE)
-}
-
-/// Whether the build that `gang --version` describes writes `NLHS\x05` resource history records.
-fn writes_v5_resource_history(version: &str) -> Result<bool> {
-    let parsed = parse_release_version(version)?;
-    Ok(parsed >= FIRST_RELEASE_WRITING_V5_HISTORY && parsed < FIRST_RELEASE_WRITING_V6_HISTORY)
-}
 
 pub(crate) fn version(binary: &Path, timeout: Duration) -> Result<String> {
     let mut command = Command::new(binary);
@@ -276,10 +235,8 @@ struct HeldDrainWitness {
     refusal: Option<(u16, bool)>,
     refusal_required: bool,
     /// What token issuance answered: status, not-started marker, and whether a token came back.
+    /// The original issues tokens while it yields (ADR-72): `(200, false, true)`.
     authentication: (u16, bool, bool),
-    /// Whether the original controller runs a build that serves token issuance without
-    /// leadership. A published N-1 build refuses it like every other route.
-    authentication_served: bool,
     controller_pid: u32,
     before: HeldState,
     after: HeldState,
@@ -292,31 +249,22 @@ impl HeldDrainWitness {
             && self.after.valid()
             && self.owner_rechecked
             && (!self.refusal_required || self.refusal == Some((503, true)))
-            && self.authentication == self.expected_authentication()
+            && self.authentication == (200, false, true)
             && self.controller_pid != 0
             && self.started < self.finished
             && self.finished <= self.deadline
             && self.finished < released
     }
 
-    fn expected_authentication(&self) -> (u16, bool, bool) {
-        if self.authentication_served {
-            (200, false, true)
-        } else {
-            (503, true, false)
-        }
-    }
-
     fn receipt(&self) -> String {
         format!(
-            "held witness start/end/deadline={:?}/{:?}/{:?}, direct refusal={:?}, refusal required={}, direct authentication (status, not-started, token)={:?} served by original={}, original controllerPID={}, held before-launch/after-health={:?}/{:?}, successor healthy owner rechecked={}",
+            "held witness start/end/deadline={:?}/{:?}/{:?}, direct refusal={:?}, refusal required={}, direct authentication (status, not-started, token)={:?} original controllerPID={}, held before-launch/after-health={:?}/{:?}, successor healthy owner rechecked={}",
             self.started,
             self.finished,
             self.deadline,
             self.refusal,
             self.refusal_required,
             self.authentication,
-            self.authentication_served,
             self.controller_pid,
             self.before,
             self.after,
@@ -339,9 +287,6 @@ struct Handoff<'a> {
     before_transition: Option<HeldState>,
     applied: Instant,
     continuity_observed: bool,
-    /// Whether the original controller's build serves token issuance without leadership, read
-    /// from its own reported version (ADR-72), not from the kind of upgrade.
-    authentication_served: bool,
 }
 
 impl Handoff<'_> {
@@ -436,7 +381,6 @@ fn held_drain(
         refusal,
         refusal_required: true,
         authentication: (issuance.status, issuance.marker, issuance.issued),
-        authentication_served: handoff.authentication_served,
         controller_pid: cluster.controller_pid(0)?,
         before,
         after,
@@ -1441,7 +1385,6 @@ impl Upgrade<'_> {
             before_transition: None,
             applied: Instant::now(),
             continuity_observed: false,
-            authentication_served: serves_issuance_without_leadership(&self.releases.old_version)?,
         };
         if context.old_identity.is_some() {
             let (_, before) = context.observe_held(&self.cluster)?;
@@ -1611,14 +1554,14 @@ impl Upgrade<'_> {
         candidate_remote: &Remote,
         seeded_history: &[(String, Vec<u8>)],
     ) -> Result<Check> {
-        let expects_v5 = writes_v5_resource_history(&self.releases.old_version)?;
         let timeout = self.cluster.stack().settings().startup_timeout;
         let stop_timeout = self.releases.candidate.controller.ecs_stop_timeout()?;
-        let before_v5 = collect_v5_samples(seeded_history);
-        if expects_v5 && before_v5.is_empty() {
+        let before = collect_seed_samples(seeded_history);
+        if before.is_empty() {
             return Err(E2eError::system(format!(
-                "published N-1 controller ({}) persisted no NLHS v5 resource history records ({})",
+                "published N-1 controller ({}) persisted no decodable resource history record for the seed probe {} ({})",
                 self.releases.old_version,
+                HISTORY_SEED_PROBE.label(),
                 format_history_versions(seeded_history.iter().map(|(_, raw)| raw.as_slice()))
             )));
         }
@@ -1634,47 +1577,44 @@ impl Upgrade<'_> {
             .map(|(id, _)| id.clone())
             .collect();
 
-        let migrated = self
+        let upgraded = self
             .cluster
             .start_controller_release(self.releases.candidate_binary, &self.releases.candidate)?;
         self.cluster
-            .wait_for_controller_leader_within(migrated, timeout)?;
+            .wait_for_controller_leader_within(upgraded, timeout)?;
         self.cluster
-            .wait_for_controller_serve_within(migrated, timeout)?;
-        let migrate_run = Run::fresh()?;
+            .wait_for_controller_serve_within(upgraded, timeout)?;
+        let upgrade_run = Run::fresh()?;
         let (_abort_tx, abort_rx) = tokio::sync::oneshot::channel();
         let outcome = self.cluster.stack().bazel().build_until(
             candidate_remote,
             &[HISTORY_SEED_PROBE],
-            Some(&migrate_run),
+            Some(&upgrade_run),
             abort_rx,
         )?;
         if !outcome.succeeded() {
             return Err(E2eError::system(format!(
-                "candidate history migration build failed: {}",
+                "candidate history upgrade build failed: {}",
                 outcome.exit_summary()
             )));
         }
-        self.retire_cleanly(migrated, stop_timeout)?;
+        self.retire_cleanly(upgraded, stop_timeout)?;
 
         let after_upgrade: BTreeMap<String, Vec<u8>> = self
             .cluster
             .observe_resource_history()?
             .into_iter()
             .collect();
-        let preserved_v6 =
-            collect_upgraded_v6(expects_v5, &before_keys, &before_v5, &after_upgrade)?;
-        self.verify_rollback_preserves_v6(&preserved_v6, timeout, stop_timeout)?;
-        Ok(Check::passed(if expects_v5 {
-            "published N-1 resource history migrates v5 -> v6 under the same key and rollback preserves v6"
-        } else {
-            "candidate persists v6 resource history and rollback to published N-1 preserves v6"
-        }))
+        let carried = collect_carried_history(&before_keys, &before, &after_upgrade)?;
+        self.verify_rollback_preserves(&carried, timeout, stop_timeout)?;
+        Ok(Check::passed(
+            "candidate continues the published N-1 resource history under the same key, adds no keys, and rollback to published N-1 preserves it",
+        ))
     }
 
-    fn verify_rollback_preserves_v6(
+    fn verify_rollback_preserves(
         &self,
-        migrated_v6: &BTreeMap<String, Vec<u8>>,
+        carried: &BTreeMap<String, Vec<u8>>,
         timeout: Duration,
         stop_timeout: Duration,
     ) -> Result<()> {
@@ -1692,10 +1632,10 @@ impl Upgrade<'_> {
             .observe_resource_history()?
             .into_iter()
             .collect();
-        for (id, expected_body) in migrated_v6 {
+        for (id, expected_body) in carried {
             if after_rollback.get(id) != Some(expected_body) {
                 return Err(E2eError::system(format!(
-                    "rollback to published N-1 altered or deleted v6 resource history key {id}"
+                    "rollback to published N-1 altered or deleted resource history key {id}"
                 )));
             }
         }
@@ -1703,15 +1643,25 @@ impl Upgrade<'_> {
     }
 }
 
-fn collect_v5_samples(records: &[(String, Vec<u8>)]) -> BTreeMap<String, u32> {
+/// Whether `snap` is the history of the seed probe's target, whichever way Bazel spells the label
+/// (`//:pinned`, `@//:pinned`, `@@//:pinned`).
+fn is_seed_probe(snap: &gang_scheduler::Snapshot) -> bool {
+    let seed = HISTORY_SEED_PROBE.label();
+    snap.entries.first().is_some_and(|(key, _)| {
+        matches!(key, gang_scheduler::SketchKey::Target { target, .. }
+            if target.trim_start_matches('@') == seed)
+    })
+}
+
+/// The sample count of every record that decodes as the seed probe's resource history snapshot
+/// (`NLHS` v5 or v6), by key.
+fn collect_seed_samples(records: &[(String, Vec<u8>)]) -> BTreeMap<String, u32> {
     records
         .iter()
         .filter_map(|(id, raw)| {
-            let (5, snap) = decode_inline_resource_snapshot(raw)? else {
-                return None;
-            };
-            let samples = snap.entries.first()?.1.samples;
-            Some((id.clone(), samples))
+            let (_, snap) = decode_inline_resource_snapshot(raw)?;
+            let (_, entry) = snap.entries.first().filter(|_| is_seed_probe(&snap))?;
+            Some((id.clone(), entry.samples))
         })
         .collect()
 }
@@ -1729,72 +1679,54 @@ fn format_history_versions<'a>(records: impl IntoIterator<Item = &'a [u8]>) -> S
     format!("v5={v5} v6={v6} other={other} total={total}")
 }
 
-/// Validates upgraded `NLHS\x06` resource-history records after the candidate migration build.
-fn collect_upgraded_v6(
-    expects_v5: bool,
+/// Validates the resource history after the candidate's upgrade build: the candidate adds no key,
+/// and a key `before` holds, the seed probe's history the predecessor persisted, holds a
+/// current-format record with the current generations and more samples than before, so what the
+/// predecessor learned was carried forward and a cold start would not pass. Returns those records.
+///
+/// `before` is only ever the seed probe's key: `HISTORY_SEED_PROBE` is built nowhere else in this
+/// scenario, between the predecessor's snapshot and this one, while the other probes run again in
+/// the held and the final builds, so a cold start reaches a higher count on their keys too.
+fn collect_carried_history(
     before_keys: &BTreeSet<String>,
-    before_v5: &BTreeMap<String, u32>,
+    before: &BTreeMap<String, u32>,
     after_upgrade: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let expected_gens = gang_scheduler::ResourceGenerations::CURRENT;
-    if expects_v5 {
-        let extra: Vec<&String> = after_upgrade
-            .keys()
-            .filter(|id| !before_keys.contains(*id))
-            .collect();
-        if !extra.is_empty() {
-            return Err(E2eError::system(format!(
-                "candidate added duplicate/extra resource history keys on upgrade: {extra:?}"
-            )));
-        }
-        let migrated: BTreeMap<String, Vec<u8>> = after_upgrade
-            .iter()
-            .filter(|(id, raw)| {
-                let Some(&before_samples) = before_v5.get(*id) else {
-                    return false;
-                };
-                let Some((6, snap)) = decode_inline_resource_snapshot(raw) else {
-                    return false;
-                };
-                snap.generations == expected_gens
-                    && snap
-                        .entries
-                        .first()
-                        .is_some_and(|(_, entry)| entry.samples > before_samples)
-            })
-            .map(|(id, raw)| (id.clone(), raw.clone()))
-            .collect();
-        if migrated.is_empty() {
-            return Err(E2eError::system(format!(
-                "no published N-1 v5 key merged in place to v6 with increased samples (before_v5={}, after: {})",
-                before_v5.len(),
-                format_history_versions(after_upgrade.values().map(Vec::as_slice))
-            )));
-        }
-        return Ok(migrated);
+    let extra: Vec<&String> = after_upgrade
+        .keys()
+        .filter(|id| !before_keys.contains(*id))
+        .collect();
+    if !extra.is_empty() {
+        return Err(E2eError::system(format!(
+            "candidate added duplicate/extra resource history keys on upgrade: {extra:?}"
+        )));
     }
-
-    let written_v6: BTreeMap<String, Vec<u8>> = after_upgrade
+    let carried: BTreeMap<String, Vec<u8>> = after_upgrade
         .iter()
-        .filter(|(_, raw)| {
-            decode_inline_resource_snapshot(raw).is_some_and(|(ver, snap)| {
-                ver == 6
-                    && snap.generations == expected_gens
-                    && snap
-                        .entries
-                        .first()
-                        .is_some_and(|(_, entry)| entry.samples >= 1)
-            })
+        .filter(|(id, raw)| {
+            let Some(&before_samples) = before.get(*id) else {
+                return false;
+            };
+            let Some((6, snap)) = decode_inline_resource_snapshot(raw) else {
+                return false;
+            };
+            snap.generations == expected_gens
+                && snap
+                    .entries
+                    .first()
+                    .is_some_and(|(_, entry)| entry.samples > before_samples)
         })
         .map(|(id, raw)| (id.clone(), raw.clone()))
         .collect();
-    if written_v6.is_empty() {
+    if carried.is_empty() {
         return Err(E2eError::system(format!(
-            "candidate persisted no NLHS v6 resource history records ({})",
+            "no published N-1 resource history key was carried forward with increased samples (before={}, after: {})",
+            before.len(),
             format_history_versions(after_upgrade.values().map(Vec::as_slice))
         )));
     }
-    Ok(written_v6)
+    Ok(carried)
 }
 
 /// Strips the 56-byte `GH01` inline `LearnedHistoryStore` head envelope and decodes the inner
@@ -2285,7 +2217,7 @@ mod tests {
                 status: std::process::ExitStatus::from_raw(0),
                 leader: true,
                 gap_limit: Duration::from_secs(4),
-                old_version: "0.4.10",
+                old_version: "0.4.11",
                 candidate_version: "candidate",
                 elapsed: Duration::ZERO,
                 rollout: &self.rollout,
@@ -2416,7 +2348,6 @@ mod tests {
                 refusal: Some((503, true)),
                 refusal_required: true,
                 authentication: (200, false, true),
-                authentication_served: true,
                 controller_pid: 42,
                 before: state,
                 after: state,
@@ -2476,54 +2407,23 @@ mod tests {
         }
     }
 
-    /// An original that serves token issuance without leadership must be seen to issue a token
-    /// while it refuses leader-only routes; a published N-1 original must be seen to refuse it.
+    /// The original controller must be seen to issue a token while it refuses leader-only routes.
     #[test]
-    fn held_drain_requires_the_original_to_serve_or_refuse_issuance_as_its_build_does() {
-        let cases: [(bool, (u16, bool, bool), bool); 8] = [
-            (true, (200, false, true), true),
-            (true, (503, true, false), false),
-            (true, (200, false, false), false),
-            (true, (200, true, true), false),
-            (false, (503, true, false), true),
-            (false, (200, false, true), false),
-            (false, (503, false, false), false),
-            (false, (401, false, false), false),
+    fn held_drain_requires_the_original_to_issue_a_token_while_it_yields() {
+        let cases: [((u16, bool, bool), bool); 5] = [
+            ((200, false, true), true),
+            ((503, true, false), false),
+            ((200, false, false), false),
+            ((200, true, true), false),
+            ((401, false, false), false),
         ];
-        for (served, authentication, accepted) in cases {
+        for (authentication, accepted) in cases {
             let mut drain = credential_drain();
-            let witness = held_evidence(&mut drain);
-            witness.authentication_served = served;
-            witness.authentication = authentication;
+            held_evidence(&mut drain).authentication = authentication;
             assert_eq!(
                 drain_credentials_ok(&drain, Duration::from_secs(4)),
                 accepted,
-                "served={served} authentication={authentication:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn issuance_without_leadership_is_expected_from_builds_after_the_last_refusing_release() {
-        for (version, served) in [
-            ("gang 0.4.10", false),
-            ("gang 0.4.9", false),
-            ("gang 0.3.2", false),
-            ("gang 0.4.11", true),
-            ("gang 0.4.11-rc.1", true),
-            ("gang 0.5.0", true),
-            ("gang 1.0.0", true),
-        ] {
-            assert_eq!(
-                serves_issuance_without_leadership(version).expect("a readable version"),
-                served,
-                "{version}"
-            );
-        }
-        for unreadable in ["", "gang", "gang 0.4", "gang 0.4.x", "gang 0.4.10.1"] {
-            assert!(
-                serves_issuance_without_leadership(unreadable).is_err(),
-                "{unreadable:?}"
+                "authentication={authentication:?}"
             );
         }
     }
@@ -2542,16 +2442,76 @@ mod tests {
     }
 
     #[test]
-    fn inline_history_envelope_distinguishes_v5_and_v6_records() {
-        assert!(!writes_v5_resource_history("gang 0.4.10").expect("0.4.10"));
-        assert!(writes_v5_resource_history("gang 0.4.11").expect("0.4.11"));
-        assert!(!writes_v5_resource_history("gang 0.4.12").expect("0.4.12"));
-        assert!(!writes_v5_resource_history("gang 0.5.0").expect("0.5.0"));
+    fn inline_history_envelope_decodes_the_record_and_counts_its_samples() {
+        let record = learned_record(&HISTORY_SEED_PROBE.label(), 2);
+        let (version, snap) = decode_inline_resource_snapshot(&record).expect("decodes");
+        assert_eq!(version, 6);
+        assert_eq!(
+            snap.generations,
+            gang_scheduler::ResourceGenerations::CURRENT
+        );
+        assert_eq!(snap.entries[0].1.samples, 2);
+        assert_eq!(
+            format_history_versions([record.as_slice(), b"not-a-snapshot".as_slice()]),
+            "v5=0 v6=1 other=1 total=2"
+        );
+        let other = learned_record(&Probe::ControllerLoss0.label(), 7);
+        assert_eq!(
+            collect_seed_samples(&[
+                ("k1".to_owned(), record),
+                ("k2".to_owned(), b"not-a-snapshot".to_vec()),
+                ("k3".to_owned(), other),
+            ]),
+            BTreeMap::from([("k1".to_owned(), 2_u32)]),
+            "only a decodable record of the seed probe counts"
+        );
+    }
 
+    #[test]
+    fn upgrade_must_carry_a_predecessor_key_forward_with_more_samples() {
+        let before_keys = BTreeSet::from(["k1".to_owned(), "k2".to_owned()]);
+        let before = BTreeMap::from([("k1".to_owned(), 2_u32)]);
+        let carry = |after: &[(&str, Vec<u8>)]| {
+            let after: BTreeMap<String, Vec<u8>> = after
+                .iter()
+                .map(|(id, raw)| ((*id).to_owned(), raw.clone()))
+                .collect();
+            collect_carried_history(&before_keys, &before, &after)
+        };
+
+        let carried = carry(&[("k1", learned_record(&HISTORY_SEED_PROBE.label(), 3))])
+            .expect("a key with more samples");
+        assert_eq!(carried.keys().collect::<Vec<_>>(), ["k1"]);
+
+        // A cold start rewrites the same key from nothing: its samples do not exceed the earlier
+        // count of the predecessor's own v6 record.
+        assert!(
+            carry(&[("k1", learned_record(&HISTORY_SEED_PROBE.label(), 1))]).is_err(),
+            "cold start"
+        );
+        assert!(
+            carry(&[("k1", learned_record(&HISTORY_SEED_PROBE.label(), 2))]).is_err(),
+            "no new sample"
+        );
+        // A key the predecessor never persisted carries nothing forward, whatever its samples.
+        assert!(carry(&[("k2", learned_record(&HISTORY_SEED_PROBE.label(), 5))]).is_err());
+        assert!(carry(&[("k1", b"not-a-snapshot".to_vec())]).is_err());
+        assert!(carry(&[]).is_err());
+        // The upgrade adds no key.
+        assert!(
+            carry(&[
+                ("k1", learned_record(&HISTORY_SEED_PROBE.label(), 3)),
+                ("k3", learned_record(&HISTORY_SEED_PROBE.label(), 3))
+            ])
+            .is_err(),
+            "extra key"
+        );
+    }
+
+    /// A `GH01`-enveloped `NLHS` v6 record of the key `target` observed `observations` times.
+    fn learned_record(target: &str, observations: u32) -> Vec<u8> {
         let mut head = vec![0_u8; 56];
         head[..4].copy_from_slice(b"GH01");
-
-        // Build a real v6 record via ResourceSketch and verify decode + collect_upgraded_v6.
         let mut sketch = gang_scheduler::ResourceSketch::with_shards(
             gang_scheduler::Policy {
                 headroom_percent: 20,
@@ -2572,7 +2532,7 @@ mod tests {
             Duration::from_hours(gang_scheduler::DEFAULT_HALF_LIFE_HOURS),
             1,
         );
-        let key = gang_scheduler::SketchKey::for_attempt(Some("//probe:p1"), Some("Run"), "");
+        let key = gang_scheduler::SketchKey::for_attempt(Some(target), Some("Run"), "");
         let obs = gang_scheduler::Observation {
             peak_memory_kb: 20_000,
             cpu_millicores: Some(1_000),
@@ -2580,48 +2540,35 @@ mod tests {
             now_s: 1_000,
             ..gang_scheduler::Observation::default()
         };
-        sketch.observe(
-            key.clone(),
-            &obs,
-            &mut gang_scheduler::OperationPeaks::default(),
-        );
-        sketch.observe(key, &obs, &mut gang_scheduler::OperationPeaks::default());
-        let mut v6 = head;
-        v6.push(1);
-        v6.extend_from_slice(&172_800_u64.to_be_bytes());
-        v6.extend_from_slice(&sketch.encode_snapshot(1_000));
+        for _ in 0..observations {
+            sketch.observe(
+                key.clone(),
+                &obs,
+                &mut gang_scheduler::OperationPeaks::default(),
+            );
+        }
+        head.push(1);
+        head.extend_from_slice(&172_800_u64.to_be_bytes());
+        head.extend_from_slice(&sketch.encode_snapshot(1_000));
+        head
+    }
 
-        let (version, snap) = decode_inline_resource_snapshot(&v6).expect("v6 decode");
-        assert_eq!(version, 6);
-        assert_eq!(
-            snap.generations,
-            gang_scheduler::ResourceGenerations::CURRENT
-        );
-        assert_eq!(snap.entries[0].1.samples, 2);
-        assert_eq!(
-            format_history_versions([v6.as_slice(), b"not-a-snapshot".as_slice()]),
-            "v5=0 v6=1 other=1 total=2"
-        );
-        assert!(collect_v5_samples(&[("k1".to_owned(), v6.clone())]).is_empty());
-
-        let before_keys = BTreeSet::from(["k1".to_owned()]);
-        let before_v5 = BTreeMap::from([("k1".to_owned(), 1_u32)]);
-        let after = BTreeMap::from([("k1".to_owned(), v6.clone())]);
-        let migrated =
-            collect_upgraded_v6(true, &before_keys, &before_v5, &after).expect("merged v6 passes");
-        assert_eq!(migrated.len(), 1);
-        assert_eq!(
-            collect_upgraded_v6(false, &before_keys, &BTreeMap::new(), &after)
-                .expect("non-v5 predecessor accepts v6")
-                .len(),
-            1
-        );
-
-        // Cold-overwritten v6 with samples == before_v5 must be rejected.
-        let same_count = BTreeMap::from([("k1".to_owned(), 2_u32)]);
-        assert!(collect_upgraded_v6(true, &before_keys, &same_count, &after).is_err());
-        // Extra duplicate key must be rejected.
-        let dup = BTreeMap::from([("k1".to_owned(), v6.clone()), ("k2".to_owned(), v6)]);
-        assert!(collect_upgraded_v6(true, &before_keys, &before_v5, &dup).is_err());
+    /// A key the seed probe does not feed must not stand in for it: `ControllerLoss0` runs again
+    /// in the final build, so a cold start reaches 2 samples on it whatever it held before.
+    #[test]
+    fn upgrade_cannot_pass_on_a_key_other_than_the_seed_probes() {
+        let seed = HISTORY_SEED_PROBE.label();
+        let other = Probe::ControllerLoss0.label();
+        let before_records = [
+            ("seed".to_owned(), learned_record(&seed, 1)),
+            ("other".to_owned(), learned_record(&other, 1)),
+        ];
+        let before = collect_seed_samples(&before_records);
+        let before_keys = BTreeSet::from(["seed".to_owned(), "other".to_owned()]);
+        let after = BTreeMap::from([
+            ("seed".to_owned(), learned_record(&seed, 1)),
+            ("other".to_owned(), learned_record(&other, 2)),
+        ]);
+        assert!(collect_carried_history(&before_keys, &before, &after).is_err());
     }
 }

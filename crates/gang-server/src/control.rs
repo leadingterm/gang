@@ -11,6 +11,7 @@ use gang_clock::{Clock, Interval, Timestamp};
 use gang_config::{DashboardConfig, FleetConfig, Fleets, PluginSet, ScalingConfig};
 use gang_reconciler::{
     Action, FleetPass, HostedSnapshot, PassTime, Plan, PlanStep, Reconciler, SourceProfiles,
+    StartupCause,
 };
 use gang_spi::{
     CapacityChange, ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled,
@@ -20,14 +21,16 @@ use gang_spi::{
     SchedulerPort, SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
 };
 use gang_state::PassStatus;
-use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
+use gang_types::{
+    FleetName, InstanceId, InstanceLifecycle, InstanceType, NonZeroDuration, WorkerId,
+};
 use gang_wire::SkipReason;
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::Counter;
+use opentelemetry::metrics::{Counter, Gauge};
 
 use crate::publish::StatePublisher;
 use crate::rollout::Rollouts;
-use crate::worker_lifecycle::{Presence, WorkerLifecycle};
+use crate::worker_lifecycle::{NeverRegistered, Presence, WorkerLifecycle};
 
 /// What one control pass did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +128,12 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     /// Receives the state of each pass and of each recorded event, when set.
     publisher: Option<StatePublisher>,
     step_outcomes: Counter<u64>,
+    /// Consecutive failed attempts to start a worker, by fleet; at least two while held.
+    startup_strikes: Gauge<u64>,
+    /// Instances whose removal for never registering committed, not yet counted.
+    never_registered: Vec<NeverRegistered>,
+    /// Instances removed for never registering, by fleet and instance type.
+    start_failures: Counter<u64>,
     rollouts: Rollouts,
 }
 
@@ -206,6 +215,13 @@ where
             step_outcomes: opentelemetry::global::meter("gang.control")
                 .u64_counter("gang.control.step.outcomes")
                 .build(),
+            startup_strikes: opentelemetry::global::meter("gang.control")
+                .u64_gauge("gang.control.fleet.startup_strikes")
+                .build(),
+            never_registered: Vec::new(),
+            start_failures: opentelemetry::global::meter("gang.control")
+                .u64_counter("gang.control.fleet.start_failures")
+                .build(),
         }
     }
 
@@ -222,6 +238,9 @@ where
         presence: tokio::sync::watch::Sender<Option<Presence>>,
     ) -> Self {
         self.configured_fleets = true;
+        if self.provisioner.registration_grace().is_some() {
+            self.reconciler.leave_failed_starts_to_removal();
+        }
         self.lifecycle = Some((lifecycle, presence));
         self
     }
@@ -307,8 +326,10 @@ where
         self.record_replacements(time.wall).await;
         self.record_exits(time.wall).await;
         self.record_launch_failures(time.wall).await;
+        self.record_never_registered(time.wall).await;
         self.reconciler
             .reconcile(&mut self.passes, &self.hosted, time, &mut self.plan);
+        self.record_startup_strikes();
         if let Err(reason) = self.observe_rollouts(time.wall).await {
             self.forget_unapplied_terminations(0);
             return Err(reason);
@@ -857,6 +878,81 @@ where
                     return;
                 }
             }
+        }
+    }
+
+    /// Records each instance whose removal for never registering committed, then tells the
+    /// reconciler, which counts it towards a strike. The lifecycle task holds them in memory, so a
+    /// leader that dies between the commit and this call loses one record; a failed record stays
+    /// pending for the next pass.
+    async fn record_never_registered(&mut self, at: Timestamp) {
+        let Some((lifecycle, _)) = &self.lifecycle else {
+            return;
+        };
+        lifecycle.take_never_registered(&mut self.never_registered);
+        let mut recorded = 0;
+        for failed in &self.never_registered {
+            let Some(fleet) = self
+                .configs
+                .iter()
+                .position(|config| config.policy.name == failed.incarnation.fleet)
+            else {
+                recorded += 1;
+                continue;
+            };
+            let name = &self.configs[fleet].policy.name;
+            let instance_type = failed
+                .instance_type
+                .as_ref()
+                .map_or("unknown", InstanceType::as_str);
+            let event = ScalingAuditEvent {
+                at,
+                fleet: name.clone(),
+                kind: ScalingEventKind::ExitedEarly {
+                    instance: failed.incarnation.instance.clone(),
+                    failure: format!(
+                        "no worker registered within registration_grace (instance type {instance_type})"
+                    ),
+                },
+                cause: None,
+            };
+            if Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tracing::warn!(
+                fleet = %name,
+                instance = %failed.incarnation.instance,
+                instance_type,
+                "an instance was removed without a worker ever registering on it"
+            );
+            self.start_failures.add(
+                1,
+                &[
+                    KeyValue::new("fleet", name.to_string()),
+                    KeyValue::new("instance_type", instance_type.to_owned()),
+                ],
+            );
+            self.reconciler.failed_start(
+                fleet,
+                &failed.incarnation.instance,
+                (failed.incarnation.launched_at, failed.instance_type.clone()),
+                StartupCause::NeverRegistered,
+            );
+            recorded += 1;
+        }
+        self.never_registered.drain(..recorded);
+    }
+
+    /// Samples each fleet's startup strikes.
+    fn record_startup_strikes(&self) {
+        for (config, pass) in self.configs.iter().zip(&self.passes) {
+            self.startup_strikes.record(
+                u64::from(pass.startup.as_ref().map_or(0, |hold| hold.strikes)),
+                &[KeyValue::new("fleet", config.policy.name.to_string())],
+            );
         }
     }
 

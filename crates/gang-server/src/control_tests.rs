@@ -17,8 +17,8 @@ use gang_spi::{
 };
 use gang_state::BuilderConfig;
 use gang_types::{
-    Fleet, FleetName, FleetSet, InstanceId, InstanceLifecycle, Isa, NonZeroDuration, Resources,
-    ScalingCause,
+    Fleet, FleetName, FleetSet, InstanceId, InstanceLifecycle, InstanceType, Isa, NonZeroDuration,
+    Resources, ScalingCause,
 };
 use gang_wire::{EventChange, Pass, PassState, SkipReason, State, name};
 use parking_lot::Mutex;
@@ -4346,6 +4346,219 @@ async fn observed_publisher<F: ProvisionerPort<FleetOptions = Opaque>>(
     let mut publisher = publisher(hub);
     publish_observation(&mut publisher, fleets, provisioner, scheduler, wall).await?;
     Ok(publisher)
+}
+
+#[tokio::test]
+async fn orphans_hold_the_fleet_until_a_worker_registers() -> TestResult {
+    let clock = clock_at(1_000_000);
+    let fleets = fleets();
+    let fleet = FakeProvisioner::default();
+    let scheduler = FakeScheduler::new()?;
+    scheduler.set_snapshot(queued_snapshot()?);
+    let repository = FakeRepository::default();
+    let hub = hub();
+    let boot_grace = fleets.policies().first().expect("one fleet").boot_grace;
+    let mut control = ControlLoop::new(
+        &fleets,
+        crate::control::ControlSettings::new(
+            POLL_INTERVAL,
+            &gang_config::DashboardConfig::default(),
+        ),
+        Arc::new(gang_config::ScalingConfig::default()),
+        source_profiles(),
+        &crate::control::ControlPorts {
+            provisioner: &fleet,
+            scheduler: &scheduler,
+            repository: &repository,
+            clock: &clock,
+        },
+        gang_testkit::fence::valid_fence(),
+    )
+    .with_publisher(publisher(&hub));
+    let orphaned = |round: u32| format!("orphan-{round}");
+
+    let mut requests = Vec::new();
+    for round in 0..2 {
+        fleet.set_supply(
+            &fleet_name(),
+            supply_with(&orphaned(round), clock.wall(), 1),
+        );
+        control.pass().await;
+        clock.advance(boot_grace);
+        control.pass().await;
+        requests.push(fleet.desired_requests().len());
+        assert_eq!(
+            fleet.terminations().len(),
+            usize::try_from(round + 1)?,
+            "orphan {round} is terminated"
+        );
+    }
+    assert!(
+        requests[1] == requests[0],
+        "the second failed attempt buys nothing: {requests:?}"
+    );
+    let state = served(&hub);
+    let hold = state.fleets[0].startup_hold.as_ref().ok_or("no hold")?;
+    assert_eq!(hold.strikes, 2);
+    assert_eq!(hold.cause, gang_wire::StartupCause::Orphan);
+    assert_eq!(
+        hold.instance,
+        name::of::<name::Instances>(&instance_id(&orphaned(1)))
+    );
+    assert!(hold.resume_time.is_some(), "{hold:?}");
+
+    fleet.set_supply(&fleet_name(), FleetSupply::default());
+    clock.advance(boot_grace);
+    control.pass().await;
+    assert_eq!(fleet.desired_requests().len(), requests[1] + 1, "one probe");
+    let state = served(&hub);
+    let probing = state.fleets[0].startup_hold.as_ref().ok_or("no hold")?;
+    assert_eq!(probing.resume_time, None);
+
+    let probe = instance_id("probe");
+    fleet.set_supply(&fleet_name(), supply_with("probe", clock.wall(), 1));
+    scheduler.set_snapshot(SchedulerSnapshot {
+        workers: vec![idle_worker(&probe, clock.wall())?],
+        ..queued_snapshot()?
+    });
+    control.pass().await;
+    assert!(served(&hub).fleets[0].startup_hold.is_none());
+    Ok(())
+}
+
+type TestControl<'a> = ControlLoop<
+    'a,
+    gang_testkit::TestPlugins,
+    FakeProvisioner,
+    FakeScheduler,
+    FakeRepository,
+    Arc<gang_clock::TestClock>,
+>;
+
+/// A healthy provider member of the fleet that no worker registered on.
+fn unregistered_member(
+    name: &str,
+    launched_at: Timestamp,
+    instance_type: &str,
+) -> TestResult<gang_spi::RecoveryMember> {
+    Ok(gang_spi::RecoveryMember {
+        incarnation: gang_spi::FleetIncarnation {
+            fleet: fleet_name(),
+            instance: instance_id(name),
+            launched_at,
+        },
+        health: gang_spi::RecoveryHealth::Healthy,
+        instance_type: Some(InstanceType::try_new(instance_type)?),
+    })
+}
+
+#[tokio::test]
+async fn instances_that_never_register_hold_a_generation_that_never_served() -> TestResult {
+    let clock = clock_at(1_000_000);
+    let fleets = fleets();
+    let fleet = FakeProvisioner::default();
+    let scheduler = FakeScheduler::new()?;
+    scheduler.set_snapshot(queued_snapshot()?);
+    let repository = FakeRepository::default();
+    let hub = hub();
+    let (lifecycle, _lease, _keeper) =
+        crate::worker_lifecycle::tests::term(&repository, &clock, "leader").await?;
+    let (presence, _) = tokio::sync::watch::channel(None);
+    let grace = NonZeroDuration::from_secs(90);
+    fleet.set_registration_grace(grace);
+    let mut control = ControlLoop::new(
+        &fleets,
+        crate::control::ControlSettings::new(
+            POLL_INTERVAL,
+            &gang_config::DashboardConfig::default(),
+        ),
+        Arc::new(gang_config::ScalingConfig::default()),
+        source_profiles(),
+        &crate::control::ControlPorts {
+            provisioner: &fleet,
+            scheduler: &scheduler,
+            repository: &repository,
+            clock: &clock,
+        },
+        gang_testkit::fence::valid_fence(),
+    )
+    .with_publisher(publisher(&hub))
+    .with_worker_lifecycle(&lifecycle, presence);
+
+    // Each bad instance is removed for never registering, as the lifecycle task does after
+    // `registration_grace`, and its removal leaves the group.
+    let fail = async |control: &mut TestControl<'_>, name: &str| -> TestResult {
+        fleet.set_supply(&fleet_name(), supply_with(name, clock.wall(), 1));
+        control.pass().await;
+        clock.advance(grace.get());
+        let removed = lifecycle
+            .recover(
+                &repository,
+                unregistered_member(name, clock.wall() - grace.get(), "r5d.4xlarge")?,
+                clock.wall(),
+                grace.get(),
+                grace,
+            )
+            .await?;
+        assert_eq!(removed, Some(gang_spi::RemovalCause::NeverRegistered));
+        fleet.set_supply(&fleet_name(), FleetSupply::default());
+        control.pass().await;
+        Ok(())
+    };
+
+    fail(&mut control, "boot-0").await?;
+    let first = fleet.desired_requests().len();
+    assert!(first >= 1, "the first failed attempt is bought again");
+    fail(&mut control, "boot-1").await?;
+    assert_eq!(
+        fleet.desired_requests().len(),
+        first,
+        "two failed attempts hold the fleet: nothing is bought"
+    );
+    let state = served(&hub);
+    let hold = state.fleets[0].startup_hold.as_ref().ok_or("no hold")?;
+    assert_eq!(hold.strikes, 2);
+    assert_eq!(hold.cause, gang_wire::StartupCause::NeverRegistered);
+    assert_eq!(hold.instance_type.as_deref(), Some("r5d.4xlarge"));
+    let events = repository.scaling_events();
+    let named: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            ScalingEventKind::ExitedEarly { instance, failure } => {
+                Some((instance.as_str(), failure.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(
+        named
+            .iter()
+            .all(|(_, failure)| failure.contains("registration_grace")
+                && failure.contains("r5d.4xlarge")),
+        "{named:?}"
+    );
+
+    // A worker serving on an instance of the current generation proves it: the strikes clear and
+    // a later failed start of one bad type holds nothing.
+    let good = instance_id("good-0");
+    fleet.set_supply(&fleet_name(), supply_with("good-0", clock.wall(), 1));
+    scheduler.set_snapshot(SchedulerSnapshot {
+        workers: vec![idle_worker(&good, clock.wall())?],
+        ..queued_snapshot()?
+    });
+    control.pass().await;
+    assert!(served(&hub).fleets[0].startup_hold.is_none());
+    for round in 0..3 {
+        fail(&mut control, &format!("bad-{round}")).await?;
+        fleet.set_supply(&fleet_name(), supply_with("good-0", clock.wall(), 1));
+        control.pass().await;
+        assert!(
+            served(&hub).fleets[0].startup_hold.is_none(),
+            "a proven generation is never held (round {round})"
+        );
+    }
+    Ok(())
 }
 
 async fn assert_launch_warning_survives_observations(replacement: bool) -> TestResult {

@@ -315,6 +315,7 @@ fn world() -> Result<World, Box<dyn Error>> {
             past_boot_grace: Vec::new(),
             handover_protected: Vec::new(),
             rollout: None,
+            startup: None,
         })
         .collect();
     let mut snapshot = scheduler_snapshot()?;
