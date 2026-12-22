@@ -357,9 +357,16 @@ fn is_singleton_fleet(fleet: usize, workers: &WorkerRegistry) -> bool {
     workers.drainable_workers(fleet) == 1
 }
 
-/// Fleets with two or more drainable workers leave one unheld; any other fleet permits one hold.
+/// How many workers of `fleet` may be held at once: two fifths of its drainable workers, at least
+/// one. A held worker only drains, so the limit is the share of the fleet that waiting heads take
+/// out of use. Replaying a morning of production (12 workers, five shifts of the CPU-pressure
+/// estimate), five holds finish the builds with an 8+ core action in 0.91 to 1.04 of today's time
+/// (three holds: 1.08 to 1.28) and the others in 0.70 to 0.89, against holding all but one worker.
+/// Two fifths rather than a third keeps that margin when Spot interruptions take drainable workers
+/// away. The replay's error against production is about 10% in reserved CPU, so the numbers are a
+/// guide, not a bound.
 fn fleet_hold_limit(fleet: usize, workers: &WorkerRegistry) -> usize {
-    workers.drainable_workers(fleet).saturating_sub(1).max(1)
+    (2 * workers.drainable_workers(fleet)).div_ceil(5).max(1)
 }
 
 /// Room `fleet` has for one more hold.
@@ -2008,8 +2015,8 @@ mod tests {
 
     #[test]
     fn every_aged_head_holds_up_to_the_fleet_limit() {
-        let (mut fleet, keys) = PinFleet::new(4);
-        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
+        let (mut fleet, keys) = PinFleet::new(6);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {
             fleet.run(*worker, resources(8_000, 1, 1), runtime);
         }
         let (_, first) = fleet.hold(100, resources(6_000, 1, 1));
@@ -2030,14 +2037,68 @@ mod tests {
         assert_eq!(
             fleet.queue.held_by(0, capped),
             None,
-            "a four-worker fleet keeps one worker unheld"
+            "a six-worker fleet holds at most three workers"
+        );
+    }
+
+    #[test]
+    fn the_hold_limit_is_two_fifths_of_the_drainable_workers_rounded_up() {
+        for (workers, limit) in [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 3),
+            (12, 5),
+            (13, 6),
+            (24, 10),
+            (50, 20),
+        ] {
+            let (fleet, _) = PinFleet::new(workers);
+            assert_eq!(
+                fleet_hold_limit(0, &fleet.workers),
+                limit,
+                "{workers} drainable workers"
+            );
+        }
+    }
+
+    /// Two of six workers start draining while three heads hold: the limit falls from 3 to 2, and
+    /// the youngest hold, the third head's, is the one released; the older two keep their workers.
+    #[test]
+    fn a_fleet_that_shrinks_from_six_to_four_workers_releases_its_youngest_hold() {
+        let (mut fleet, keys) = PinFleet::new(6);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        let (first, _) = fleet.hold(100, resources(6_000, 1, 1));
+        let others = [100, 100].map(|priority| fleet.admit(priority, resources(6_000, 1, 1)));
+        fleet.at = now(31);
+        for entry in others {
+            assert!(fleet.place(entry).is_none());
+        }
+        let heads = [first, others[0], others[1]];
+        assert_eq!(
+            heads.map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1]), Some(keys[2])],
+            "three holds at a limit of three"
+        );
+        assert!(fleet.workers.set_controller_draining(keys[4], true));
+        assert!(fleet.workers.set_controller_draining(keys[5], true));
+        assert_eq!(fleet_hold_limit(0, &fleet.workers), 2);
+        refresh_headroom(&mut fleet.queue, &fleet.ops, &fleet.workers);
+        assert_eq!(
+            heads.map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1]), None],
+            "the youngest hold gives way to the smaller limit"
         );
     }
 
     #[test]
     fn a_tier_first_hold_evicts_another_tier_extra_hold() {
-        let (mut fleet, keys) = PinFleet::new(4);
-        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
+        let (mut fleet, keys) = PinFleet::new(6);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {
             fleet.run(*worker, resources(8_000, 1, 1), runtime);
         }
         let (first, pinned) = fleet.hold(100, resources(6_000, 1, 1));
@@ -2050,7 +2111,7 @@ mod tests {
         assert_eq!(
             extras.map(|entry| fleet.queue.held_by(0, entry)),
             [Some(keys[1]), Some(keys[2])],
-            "Interactive fills the four-worker fleet's three hold slots"
+            "Interactive fills the six-worker fleet's three hold slots"
         );
         let background = fleet.admit(10, resources(6_000, 1, 1));
         assert!(fleet.place(background).is_none());
@@ -2211,8 +2272,8 @@ mod tests {
     /// and that hold moves to a free worker.
     #[test]
     fn gate_preempts_only_holds_beyond_their_tier_share() {
-        let (mut fleet, keys) = PinFleet::new(4);
-        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
+        let (mut fleet, keys) = PinFleet::new(6);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {
             fleet.run(*worker, resources(8_000, 1, 1), runtime);
         }
         let (first, pinned) = fleet.hold(100, resources(6_000, 1, 1));
@@ -2236,8 +2297,8 @@ mod tests {
     /// its share, so Gate does not take its earlier drain.
     #[test]
     fn gate_eviction_keeps_the_tier_first_hold() {
-        let (mut fleet, keys) = PinFleet::new(4);
-        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
+        let (mut fleet, keys) = PinFleet::new(6);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {
             fleet.run(*worker, resources(8_000, 1, 1), runtime);
         }
         let (_, first) = fleet.hold(200, resources(6_000, 1, 1));
@@ -2389,11 +2450,13 @@ mod tests {
     /// 6-core test behind it fits none and takes the tier's guaranteed hold.
     #[test]
     fn the_tier_hold_goes_to_its_first_action_that_fits_nowhere() {
-        let (mut fleet, keys) = PinFleet::new(4);
+        let (mut fleet, keys) = PinFleet::new(6);
         fleet.run(keys[0], resources(8_000, 1, 1), 100);
         fleet.run(keys[1], resources(7_000, 1, 1), 300);
         fleet.run(keys[2], resources(8_000, 1, 1), 200);
         fleet.run(keys[3], resources(8_000, 1, 1), 400);
+        fleet.run(keys[4], resources(8_000, 1, 1), 500);
+        fleet.run(keys[5], resources(8_000, 1, 1), 600);
         let (_, gate_pin) = fleet.hold(200, resources(6_000, 1, 1));
         assert_eq!(gate_pin, keys[0]);
         let compile = fleet.admit(100, resources(1_000, 1, 1));
@@ -2421,11 +2484,13 @@ mod tests {
     /// head needs there: the younger head starts in it.
     #[test]
     fn a_displaced_hold_returns_before_lower_tiers_scan() {
-        let (mut fleet, keys) = PinFleet::new(4);
+        let (mut fleet, keys) = PinFleet::new(6);
         fleet.run(keys[0], resources(8_000, 1, 1), 100);
         let freed = fleet.run(keys[1], resources(8_000, 1, 1), 200);
         fleet.run(keys[2], resources(8_000, 1, 1), 900);
         fleet.run(keys[3], resources(8_000, 1, 1), 950);
+        fleet.run(keys[4], resources(8_000, 1, 1), 960);
+        fleet.run(keys[5], resources(8_000, 1, 1), 970);
         let older = fleet.admit(100, resources(4_000, 1, 1));
         let younger = fleet.admit(100, resources(4_000, 1, 1));
         let background = fleet.admit(10, resources(4_000, 1, 1));
@@ -2475,11 +2540,13 @@ mod tests {
     /// scan, so Background cannot take it.
     #[test]
     fn a_hold_displaced_with_nowhere_to_go_returns_before_lower_tiers_scan() {
-        let (mut fleet, keys) = PinFleet::sized(&[3_000, 8_000, 3_000, 3_000]);
+        let (mut fleet, keys) = PinFleet::sized(&[3_000, 8_000, 3_000, 3_000, 3_000, 3_000]);
         fleet.run(keys[0], resources(3_000, 1, 1), 100);
         let freed = fleet.run(keys[1], resources(8_000, 1, 1), 200);
         fleet.run(keys[2], resources(3_000, 1, 1), 900);
         fleet.run(keys[3], resources(3_000, 1, 1), 950);
+        fleet.run(keys[4], resources(3_000, 1, 1), 960);
+        fleet.run(keys[5], resources(3_000, 1, 1), 970);
         let older = fleet.admit(100, resources(2_000, 1, 1));
         let younger = fleet.admit(100, resources(4_000, 1, 1));
         let background = fleet.admit(10, resources(4_000, 1, 1));
@@ -2573,8 +2640,8 @@ mod tests {
     #[test]
     fn gate_replan_displaces_only_with_credit() {
         for credited in [false, true] {
-            let (mut fleet, keys) = PinFleet::new(4);
-            for (worker, runtime) in keys.iter().zip([60, 200, 250, 400]) {
+            let (mut fleet, keys) = PinFleet::new(6);
+            for (worker, runtime) in keys.iter().zip([60, 200, 250, 400, 500, 600]) {
                 fleet.run(*worker, resources(8_000, 1, 1), runtime);
             }
             let (gate, pinned) = fleet.hold(200, resources(6_000, 1, 1));
