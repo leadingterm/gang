@@ -1794,36 +1794,18 @@ mod tests {
         let tmp = TempDir::new()?;
         let root = tmp.path();
         let (_, props) = test_catalog()?;
-        let spec = WorkerRuntimeSpec {
-            actions: Arc::new(ActionsConfig::default()),
-            worker: WorkerConfig::default(),
-            dedicated_tasks: 0,
-            memory_pool: None,
-            instance: InstanceId::try_new("i-tls")?,
-            instance_type: gang_types::InstanceType::LOCAL,
-            properties: props,
-            lifetime: WorkerLifetime::LongLived,
-            work_directory: root.join("work"),
-            retirement_marker: None,
-            evacuation: None,
-            fast_cas_directory: root.join("cas"),
-            fast_cas_budget: GangBytes::mib(16),
-            input_trees: gang_config::InputTrees::Bind,
-            admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
-            trees_directory: None,
-            entrypoint: std::env::current_exe()?,
-            instance_name: String::new(),
-            gang_version: env!("CARGO_PKG_VERSION").to_owned(),
-            max_message_size: DEFAULT_WORKER_MAX_MESSAGE_SIZE,
-            remote_compression: Compression::Identity,
-        };
+        // Each case opens its own worker on its own directories. The cases are about the TLS
+        // configuration, not about reopening a cache directory, and a lock whose worker has just
+        // been dropped can still be shared for an instant by a child another test forks at the
+        // same moment (`gang_testkit::fork_gate`).
+        let spec_for = |case: &str| build_roundtrip_worker_spec(&root.join(case), props.clone());
         let stores: WorkerStores<MemoryContentStore, MemoryActionStore> =
             WorkerStores::ViaController;
 
         // `grpc://` endpoint rejects TLS.
         let plain_engine = Engine::try_new(worker_config_with_endpoint("grpc://127.0.0.1:9100")?)?;
         let err = plain_engine
-            .open_worker(&spec, None)
+            .open_worker(&spec_for("plain-endpoint")?, None)
             .await?
             .run(
                 stores.clone(),
@@ -1838,7 +1820,7 @@ mod tests {
         // `grpcs://` endpoint rejects Plain.
         let tls_engine = Engine::try_new(worker_config_with_endpoint("grpcs://127.0.0.1:9100")?)?;
         let err = tls_engine
-            .open_worker(&spec, None)
+            .open_worker(&spec_for("tls-endpoint")?, None)
             .await?
             .run(stores.clone(), WorkerTls::Plain, pending())
             .await
@@ -1849,7 +1831,7 @@ mod tests {
         // Missing TLS file returns PortError::Config.
         let missing_ca = root.join("missing-ca.pem");
         let err = tls_engine
-            .open_worker(&spec, None)
+            .open_worker(&spec_for("missing-ca")?, None)
             .await?
             .run(
                 stores.clone(),
@@ -1867,7 +1849,7 @@ mod tests {
         let bad_pem = root.join("bad.pem");
         fs::write(&bad_pem, "not a pem")?;
         let err = tls_engine
-            .open_worker(&spec, None)
+            .open_worker(&spec_for("bad-pem")?, None)
             .await?
             .run(
                 stores,
