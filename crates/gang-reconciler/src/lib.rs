@@ -70,6 +70,7 @@ mod plan;
 mod profile;
 mod rates;
 mod reconciler;
+mod startup;
 mod vectors;
 mod wait;
 
@@ -82,3 +83,4 @@ pub use pass_time::PassTime;
 pub use plan::{Action, DrainReason, NeedCause, Plan, PlanStep, TerminationCause};
 pub use profile::SourceProfiles;
 pub use reconciler::Reconciler;
+pub use startup::{StartupCause, StartupHold};

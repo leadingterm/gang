@@ -15,8 +15,8 @@ use gang_spi::{
     WorkloadCredentialPort,
 };
 use gang_types::{
-    Bytes, Ec2InstanceArn, Fleet, FleetName, InstanceId, InstanceLifecycle, Isa, NameError, Proof,
-    WorkerLifetime,
+    Bytes, Ec2InstanceArn, Fleet, FleetName, InstanceId, InstanceLifecycle, Isa, NameError,
+    NonZeroDuration, Proof, WorkerLifetime,
 };
 use parking_lot::Mutex;
 
@@ -74,6 +74,7 @@ struct State {
     desired: Vec<(FleetName, u32)>,
     terminations: Vec<(InstanceId, TerminationMode)>,
     managed_retirement: bool,
+    registration_grace: Option<NonZeroDuration>,
     detached: BTreeSet<InstanceId>,
     failures: Failures,
     advance_on_supply: Option<(Arc<TestClock>, Duration)>,
@@ -147,6 +148,7 @@ impl FakeProvisioner {
                 desired: Vec::new(),
                 terminations: Vec::new(),
                 managed_retirement: false,
+                registration_grace: None,
                 detached: BTreeSet::new(),
                 failures: Failures::default(),
                 advance_on_supply: None,
@@ -262,6 +264,10 @@ impl FakeProvisioner {
     /// Enables or disables termination failures.
     pub fn fail_terminate(&self, fail: bool) {
         self.state.lock().failures.terminate.forever = fail;
+    }
+    /// Makes the fake a provisioner whose members that never register are removed after `grace`.
+    pub fn set_registration_grace(&self, grace: NonZeroDuration) {
+        self.state.lock().registration_grace = Some(grace);
     }
     /// Sets the identity reported by the node lifecycle port.
     pub fn set_identity(&self, identity: InstanceIdentity) {
@@ -479,6 +485,10 @@ impl ProvisionerPort for FakeProvisioner {
 
     fn requires_retirement_approval(&self) -> bool {
         self.state.lock().managed_retirement
+    }
+
+    fn registration_grace(&self) -> Option<NonZeroDuration> {
+        self.state.lock().registration_grace
     }
 
     async fn prepare_worker(

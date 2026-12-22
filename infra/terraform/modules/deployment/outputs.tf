@@ -85,6 +85,11 @@ output "worker_rollout_alarms" {
   )
 }
 
+output "worker_start_failure_alarms" {
+  description = "Per-fleet alarm names and ARNs for instances that end without a worker ever registering, for caller-owned notification routing."
+  value       = { for fleet, alarm in aws_cloudwatch_metric_alarm.worker_start_failures : fleet => { name = alarm.alarm_name, arn = alarm.arn } }
+}
+
 output "controller_log_group_name" {
   description = "CloudWatch Logs group receiving controller logs and EMF metrics."
   value       = module.controller.log_group_name

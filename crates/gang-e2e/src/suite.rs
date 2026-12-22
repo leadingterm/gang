@@ -56,6 +56,7 @@ use crate::setup::setup;
 use crate::skipped_pass::skipped_pass;
 use crate::stack::Stack;
 use crate::stale_scope::stale_scope;
+use crate::startup_hold::startup_hold;
 use crate::system::{ActionLimits, FleetLayout, Sandbox, SoftMemory, System, Variant};
 use crate::template::Transport;
 use crate::timeout::{action_timeout, exit_signals};
@@ -259,6 +260,9 @@ gang_types::string_enum! {
         PoolOom = "pool-oom",
         /// Sustained pool pressure kills and requeues only the furthest-over-reservation action.
         Pressure = "pressure",
+        /// A fleet whose new instances never start a worker is held at a falling pace, says why,
+        /// and recovers once a worker registers.
+        StartupHold = "startup-hold",
         /// A fleet with `min_instances = 0` keeps one worker with no build while a scheduled
         /// minimum is in force, and the scale-out carries cause `MINIMUM`. Gate two only.
         ScheduledMinimum = "scheduled-minimum",
@@ -296,7 +300,7 @@ impl Scenario {
             Self::Memory | Self::Revocation | Self::Builds => 23,
             Self::UnplaceableDisk | Self::InputRoot => 27,
             Self::Disk => 57,
-            Self::Fleets | Self::LeaderFailover => 75,
+            Self::Fleets | Self::LeaderFailover | Self::StartupHold => 75,
             Self::ActionTimeout => 49,
             Self::ActionTimeoutNoop => 43,
             Self::WorkerRenewal | Self::LaunchFailure => 34,
@@ -406,6 +410,7 @@ impl Scenario {
             | Self::LoginAcross
             | Self::DatabaseOutage
             | Self::Pressure
+            | Self::StartupHold
             | Self::PoolOom => Gate::Two,
         }
     }
@@ -514,6 +519,9 @@ impl Scenario {
             Self::Preemption => execution_checks(ctx, ExecutionScenario::Preemption),
             Self::WorkerRenewal => execution_checks(ctx, ExecutionScenario::WorkerRenewal),
             Self::Orphan => control_checks(self, ctx, ControlKnobs::ORPHAN, orphan),
+            Self::StartupHold => {
+                control_checks(self, ctx, ControlKnobs::STARTUP_HOLD, startup_hold)
+            }
             Self::ScheduledMinimum => scheduled_minimum_checks(ctx),
             Self::BurstFromZero
             | Self::ColdBurstFromZero
@@ -528,55 +536,20 @@ impl Scenario {
             Self::SkippedPass => {
                 control_checks(self, ctx, ControlKnobs::SKIPPED_PASS, skipped_pass)
             }
-            Self::Cli => attempt(self, || {
-                let terminal = LocalTerminal::create(ctx.inputs)?;
-                cli(&terminal)
-            }),
-            Self::CheckedInConfigs => attempt(self, || {
-                checked_in_configs(&ShippedConfigs::new(ctx.inputs))
-            }),
-            Self::Plaintext => plaintext_checks(self, ctx, |stack| plaintext(stack)),
-            Self::Setup => attempt(self, || {
-                let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
-                setup(&secured)
-            }),
-            Self::Revocation => attempt(self, || {
-                let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
-                revocation(&secured)
-            }),
-            Self::Dashboard => dashboard_checks(ctx),
-            Self::LaunchFailure => {
-                control_checks(self, ctx, ControlKnobs::LAUNCH_FAILURE, launch_failure)
-            }
-            Self::Api => attempt(self, || {
-                api(
-                    &server_deployment(ctx, ServerKnobs::NONE, IdentityKnobs::NONE)?,
-                    ctx.inputs.settings.history_timeout,
-                )
-            }),
-            Self::RequestLimits => attempt(self, || {
-                request_limits(&server_deployment(
-                    ctx,
-                    ServerKnobs::TIGHT_LIMITS,
-                    IdentityKnobs::SIGN_IN,
-                )?)
-            }),
-            Self::ViewerCap => attempt(self, || {
-                viewer_cap(
-                    &server_deployment(ctx, ServerKnobs::ONE_VIEWER, IdentityKnobs::NONE)?,
-                    ctx.inputs.settings.history_timeout,
-                )
-            }),
-            Self::CertificateRotation => attempt(self, || {
-                certificate_rotation(&server_deployment(
-                    ctx,
-                    ServerKnobs::SHORT_CERTIFICATE,
-                    IdentityKnobs::NONE,
-                )?)
-            }),
-            Self::Identity => identity_checks(ctx),
-            Self::Sessions => sessions_checks(ctx),
-            Self::Builds => attempt(self, || builds(ctx.inputs, &ctx.baseline, ctx.issuer)),
+            Self::Cli
+            | Self::CheckedInConfigs
+            | Self::Plaintext
+            | Self::Setup
+            | Self::Revocation
+            | Self::Dashboard
+            | Self::LaunchFailure
+            | Self::Api
+            | Self::RequestLimits
+            | Self::ViewerCap
+            | Self::CertificateRotation
+            | Self::Identity
+            | Self::Sessions
+            | Self::Builds => client_and_server_dispatch(self, ctx),
         }
     }
 }
@@ -672,6 +645,67 @@ fn scheduled_minimum_checks(ctx: &RunContext<'_>) -> Vec<Check> {
         ControlKnobs::SCHEDULED_MINIMUM,
         scheduled_minimum,
     )
+}
+
+/// The scenarios that run against the client, a configuration or a started server rather than a
+/// harness stack: each arm names the deployment it needs.
+fn client_and_server_dispatch(scenario: Scenario, ctx: &RunContext<'_>) -> Vec<Check> {
+    match scenario {
+        Scenario::Cli => attempt(scenario, || {
+            let terminal = LocalTerminal::create(ctx.inputs)?;
+            cli(&terminal)
+        }),
+        Scenario::CheckedInConfigs => attempt(scenario, || {
+            checked_in_configs(&ShippedConfigs::new(ctx.inputs))
+        }),
+        Scenario::Plaintext => plaintext_checks(scenario, ctx, |stack| plaintext(stack)),
+        Scenario::Setup => attempt(scenario, || {
+            let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
+            setup(&secured)
+        }),
+        Scenario::Revocation => attempt(scenario, || {
+            let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
+            revocation(&secured)
+        }),
+        Scenario::Dashboard => dashboard_checks(ctx),
+        Scenario::LaunchFailure => {
+            control_checks(scenario, ctx, ControlKnobs::LAUNCH_FAILURE, launch_failure)
+        }
+        Scenario::Api => attempt(scenario, || {
+            api(
+                &server_deployment(ctx, ServerKnobs::NONE, IdentityKnobs::NONE)?,
+                ctx.inputs.settings.history_timeout,
+            )
+        }),
+        Scenario::RequestLimits => attempt(scenario, || {
+            request_limits(&server_deployment(
+                ctx,
+                ServerKnobs::TIGHT_LIMITS,
+                IdentityKnobs::SIGN_IN,
+            )?)
+        }),
+        Scenario::ViewerCap => attempt(scenario, || {
+            viewer_cap(
+                &server_deployment(ctx, ServerKnobs::ONE_VIEWER, IdentityKnobs::NONE)?,
+                ctx.inputs.settings.history_timeout,
+            )
+        }),
+        Scenario::CertificateRotation => attempt(scenario, || {
+            certificate_rotation(&server_deployment(
+                ctx,
+                ServerKnobs::SHORT_CERTIFICATE,
+                IdentityKnobs::NONE,
+            )?)
+        }),
+        Scenario::Identity => identity_checks(ctx),
+        Scenario::Sessions => sessions_checks(ctx),
+        Scenario::Builds => attempt(scenario, || builds(ctx.inputs, &ctx.baseline, ctx.issuer)),
+        _ => attempt(scenario, || {
+            Err(crate::errors::E2eError::system(
+                "not a client or server scenario",
+            ))
+        }),
+    }
 }
 
 fn work_aware_dispatch(scenario: Scenario, ctx: &RunContext<'_>) -> Vec<Check> {
@@ -1895,6 +1929,7 @@ mod tests {
             Scenario::DatabaseOutage,
             Scenario::Builds,
             Scenario::FollowerBuilds,
+            Scenario::StartupHold,
             Scenario::ScheduledMinimum,
             Scenario::BurstFromZero,
             Scenario::QueuedBehindShortWork,

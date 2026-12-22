@@ -14,6 +14,7 @@ exports_files(
     [
         "memory.json",
         "tests/actions.gang.toml",
+        "worker-defaults.json",
     ],
     visibility = ["//crates/gang-main:__pkg__"],
 )

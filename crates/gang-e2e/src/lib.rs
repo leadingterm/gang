@@ -109,6 +109,7 @@ mod skipped_pass;
 mod sse;
 mod stack;
 mod stale_scope;
+mod startup_hold;
 mod state_api;
 mod suite;
 mod system;
@@ -240,6 +241,7 @@ pub use skipped_pass::skipped_pass;
 pub use sse::EventStream;
 pub use stack::Stack;
 pub use stale_scope::stale_scope;
+pub use startup_hold::{BOOT_GRACE, startup_hold};
 pub use state_api::{StateApi, StateStream};
 pub use suite::{Gate, Invocation, Scenario, UnknownGate, run, unknown_scenarios};
 pub use system::{

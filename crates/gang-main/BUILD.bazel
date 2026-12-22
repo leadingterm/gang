@@ -18,6 +18,7 @@ workspace_rust_library(
     ) + [
         "//infra/terraform/modules/deployment:config-readers.json",
         "//infra/terraform/modules/deployment:memory.json",
+        "//infra/terraform/modules/deployment:worker-defaults.json",
     ],  # keep
     test_env = select({
         "@platforms//os:linux": {

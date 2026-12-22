@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_e2e::{
-    BuildOutcome, Check, Control, E2eError, Host, Probe, ProbeReport, Result, Run, Sandbox, System,
-    Variant, drain_cancel, names, orphan, scheduled_minimum, skipped_pass,
+    BOOT_GRACE, BuildOutcome, Check, Control, E2eError, Host, Probe, ProbeReport, Result, Run,
+    Sandbox, System, Variant, drain_cancel, names, orphan, scheduled_minimum, skipped_pass,
+    startup_hold,
 };
 use gang_wire::{
     Actions, Cause, Event, EventChange, Frame, Instance, Lifecycle, Pass, PassState, Phase, Queue,
-    QueuedAction, Recent, SkipReason, State, Worker,
+    QueuedAction, Recent, SkipReason, StartupCause, StartupHold, State, Worker,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -27,7 +28,7 @@ const IDLE_PASSES: u32 = 2;
 const BOOT_GRACE_PASSES: u64 = 3;
 
 /// Passes a wait runs before it times out.
-const MAX_PASSES: usize = 60;
+const MAX_PASSES: usize = 120;
 
 /// The simulated fleet.
 const FLEET: &str = "fleets/local";
@@ -97,6 +98,27 @@ behaviour! {
             Cancels,
             /// It finishes, and the fleet scales out for the action.
             Ignored,
+        },
+        /// Whether a fleet whose instances never start a worker buys again at once.
+        hold: HoldRule {
+            /// It buys nothing for a hold that doubles with each failed attempt.
+            Observed,
+            /// It relaunches as soon as the orphan is gone.
+            Ignored,
+        },
+        /// What a fleet publishes of why it is held.
+        hold_report: HoldReport {
+            /// Its strikes, the cause and the instance that began the latest strike.
+            Typed,
+            /// Nothing.
+            Missing,
+        },
+        /// What a worker registering does to a held fleet.
+        hold_clears: HoldClears {
+            /// It ends the hold.
+            OnRegistration,
+            /// Nothing: the fleet stays held.
+            Never,
         },
         /// What a worker whose drain was cancelled does with the queued action.
         resumed: Resumed {
@@ -218,6 +240,14 @@ struct World {
     served: usize,
     outcome: Served,
     leaked: usize,
+    /// Passes an instance may run without a worker before it is an orphan.
+    boot_grace_passes: u64,
+    /// The passes after which a held launch is an orphan, when it is.
+    held_orphan_after: Option<u64>,
+    /// Consecutive failed attempts to start a worker.
+    strikes: u32,
+    strike_pass: u64,
+    last_orphan: Option<String>,
 }
 
 impl World {
@@ -250,7 +280,46 @@ impl World {
             served: 0,
             outcome: Served::Remote,
             leaked: 0,
+            boot_grace_passes: BOOT_GRACE_PASSES,
+            held_orphan_after: None,
+            strikes: 0,
+            strike_pass: 0,
+            last_orphan: None,
         }
+    }
+
+    /// The pass until which the fleet buys nothing, once two attempts failed.
+    fn held_until(&self) -> Option<u64> {
+        (self.strikes >= 2).then(|| {
+            let doublings = self.strikes - 2;
+            let hold = (self.boot_grace_passes << doublings.min(16)).min(3600);
+            self.strike_pass + hold
+        })
+    }
+
+    fn fail_start(&mut self, index: usize) {
+        let Some(machine) = self.machines.get(index) else {
+            return;
+        };
+        let instance = machine.instance();
+        self.terminate(index, &Cause::Orphan, Terminations::Once);
+        self.strikes += 1;
+        self.strike_pass = self.pass;
+        self.last_orphan = Some(instance);
+    }
+
+    fn startup_hold(&self) -> Option<StartupHold> {
+        if self.behaviour.hold_report == HoldReport::Missing {
+            return None;
+        }
+        let until = self.held_until()?;
+        Some(StartupHold {
+            strikes: self.strikes,
+            cause: StartupCause::Orphan,
+            instance: self.last_orphan.clone()?,
+            instance_type: None,
+            resume_time: (self.pass < until).then(|| Self::at(until)),
+        })
     }
 
     fn at(pass: u64) -> Timestamp {
@@ -345,10 +414,22 @@ impl World {
             return;
         };
         let (worker, link, interrupted) = (machine.worker(), machine.link, machine.interrupted);
+        let launched = machine.launched;
         let next = match link {
-            Link::Booting if self.launches_held => Link::Booting,
+            Link::Booting if self.launches_held => {
+                if self
+                    .held_orphan_after
+                    .is_some_and(|after| self.pass - launched >= after)
+                {
+                    self.fail_start(index);
+                }
+                Link::Booting
+            }
             Link::Booting => {
                 self.record(None, EventChange::WorkerRegistered { worker });
+                if self.behaviour.hold_clears == HoldClears::OnRegistration {
+                    self.strikes = 0;
+                }
                 Link::Idle(0)
             }
             Link::Stopped => {
@@ -357,7 +438,7 @@ impl World {
             }
             Link::Lost(passes) => {
                 let passes = passes + 1;
-                if passes >= BOOT_GRACE_PASSES {
+                if passes >= self.boot_grace_passes {
                     let cause = match self.behaviour.orphan_cause {
                         OrphanCause::Orphan => Cause::Orphan,
                         OrphanCause::DrainFinished => Cause::DrainFinished,
@@ -445,6 +526,10 @@ impl World {
         if live >= needed {
             return;
         }
+        let held = self.held_until().is_some_and(|until| self.pass < until);
+        if held && self.behaviour.hold == HoldRule::Observed {
+            return;
+        }
         self.record(
             Some(
                 if demand < needed && self.minimum_fault != MinimumFault::DemandCause {
@@ -493,6 +578,7 @@ impl World {
                     },
                     ..gang_wire::Policy::default()
                 },
+                startup_hold: self.startup_hold(),
                 ..gang_wire::Fleet::default()
             }],
             workers: self
@@ -528,7 +614,7 @@ impl World {
                     launch_time: Self::at(machine.launched),
                     past_boot_grace: !machine.terminating
                         && self.behaviour.boot_flag == BootFlag::Raised
-                        && self.pass - machine.launched >= BOOT_GRACE_PASSES,
+                        && self.pass - machine.launched >= self.boot_grace_passes,
                     infrastructure: None,
                 })
                 .collect(),
@@ -558,6 +644,17 @@ struct ControlSim {
 }
 
 impl ControlSim {
+    /// A deployment whose one standing instance never starts a worker while launches are held.
+    fn startup(behaviour: Behaviour) -> Self {
+        let system = Self::new(behaviour, 1);
+        {
+            let mut world = system.world.lock();
+            world.boot_grace_passes = BOOT_GRACE.as_secs();
+            world.held_orphan_after = Some(world.boot_grace_passes);
+        }
+        system
+    }
+
     fn new(behaviour: Behaviour, min_instances: u32) -> Self {
         Self {
             inner: Simulation::new(
@@ -845,6 +942,12 @@ fn orphan_checks(behaviour: Behaviour) -> Result<Vec<Check>> {
     orphan(&ControlSim::new(behaviour, 1))
 }
 
+/// The verdicts of the startup-hold scenario against a loop whose one standing instance never
+/// starts a worker, and that behaves as `behaviour` says.
+fn startup_hold_checks(behaviour: Behaviour) -> Result<Vec<Check>> {
+    startup_hold(&ControlSim::startup(behaviour))
+}
+
 /// The verdicts of the drain-cancel scenario against a loop with no standing instance that
 /// behaves as `behaviour` says.
 fn drain_cancel_checks(behaviour: Behaviour) -> Result<Vec<Check>> {
@@ -955,6 +1058,42 @@ fn scale_out_cause_distinguishes_floor_from_demand() {
 #[test]
 fn orphan_is_compliant() {
     assert_compliant(&orphan_checks(Behaviour::COMPLIANT).expect("the orphan scenario runs"));
+}
+
+#[test]
+fn startup_hold_is_compliant() {
+    assert_compliant(
+        &startup_hold_checks(Behaviour::COMPLIANT).expect("the startup-hold scenario runs"),
+    );
+}
+
+flaw! {
+    relaunching_at_once_fails_the_pace_check:
+        startup_hold_checks(hold = HoldRule::Ignored)
+        => only [names::startup_hold::PACE_FALLS]
+}
+
+flaw! {
+    a_hold_without_a_reason_fails_the_reason_check:
+        startup_hold_checks(hold_report = HoldReport::Missing)
+        => only [names::startup_hold::HELD_WITH_REASON]
+}
+
+flaw! {
+    a_hold_a_registration_does_not_end_fails_the_recovery_check:
+        startup_hold_checks(hold_clears = HoldClears::Never)
+        => only [names::startup_hold::RECOVERS]
+}
+
+#[test]
+fn a_lost_worker_that_served_does_not_hold_the_fleet() -> Result<()> {
+    let system = ControlSim::new(Behaviour::COMPLIANT, 1);
+    orphan(&system)?;
+    for _ in 0..10 {
+        let state = system.step()?;
+        assert!(state.fleets[0].startup_hold.is_none());
+    }
+    Ok(())
 }
 
 #[test]

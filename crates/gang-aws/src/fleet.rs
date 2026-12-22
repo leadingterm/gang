@@ -375,6 +375,9 @@ impl Fleets {
                     launched_at,
                 },
                 health: physical_health,
+                instance_type: current
+                    .instance_type()
+                    .and_then(|kind| gang_types::InstanceType::try_new(kind.as_str()).ok()),
             });
             Ok(())
         })

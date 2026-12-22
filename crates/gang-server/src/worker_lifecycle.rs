@@ -13,9 +13,10 @@ use gang_spi::{
     RecoveryHealth, RecoveryMember, Rejection, RemovalCause, RemovalIntent, RemovalProgress,
     RetirementSupport, TerminationMode, WorkerAdmission,
 };
-use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration};
+use gang_types::{Ec2InstanceArn, FleetName, InstanceId, InstanceType, NonZeroDuration};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::Core;
@@ -107,7 +108,15 @@ pub(crate) enum LifecycleError {
     Changed,
 }
 
+/// A worker removal that committed for an instance no worker ever registered on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NeverRegistered {
+    pub(crate) incarnation: FleetIncarnation,
+    pub(crate) instance_type: Option<InstanceType>,
+}
+
 pub(crate) struct WorkerLifecycle {
+    never_registered: Mutex<Vec<NeverRegistered>>,
     order: Arc<RecordOrder>,
     lease: OnceLock<Lease>,
     fence: Fence,
@@ -171,6 +180,7 @@ impl WorkerLifecycle {
     ) -> Self {
         let meter = opentelemetry::global::meter("gang.control");
         Self {
+            never_registered: Mutex::new(Vec::new()),
             order,
             lease: OnceLock::new(),
             fence,
@@ -502,7 +512,7 @@ impl WorkerLifecycle {
         }
     }
 
-    async fn recover<R: ExpiringRecordPort>(
+    pub(crate) async fn recover<R: ExpiringRecordPort>(
         &self,
         repository: &R,
         member: RecoveryMember,
@@ -534,10 +544,17 @@ impl WorkerLifecycle {
             }
             _ => return Ok(None),
         };
-        let intent = RemovalIntent {
-            epoch,
-            mode: TerminationMode::Replace,
-            cause,
+        // An instance no worker registered on never served: the fleet buys its replacement
+        // again only if the work still needs it, so the group's desired capacity falls with it.
+        let mode = if cause == RemovalCause::NeverRegistered {
+            TerminationMode::ScaleIn
+        } else {
+            TerminationMode::Replace
+        };
+        let intent = RemovalIntent { epoch, mode, cause };
+        let failed = NeverRegistered {
+            incarnation: member.incarnation.clone(),
+            instance_type: member.instance_type,
         };
         let committed = self
             .retire(
@@ -547,7 +564,16 @@ impl WorkerLifecycle {
                 intent,
             )
             .await?;
+        if committed && cause == RemovalCause::NeverRegistered {
+            self.never_registered.lock().push(failed);
+        }
         Ok(committed.then_some(cause))
+    }
+
+    /// Moves the instances whose removal for never registering committed since the last call
+    /// into `into`.
+    pub(crate) fn take_never_registered(&self, into: &mut Vec<NeverRegistered>) {
+        into.append(&mut self.never_registered.lock());
     }
 
     async fn reap_missing_workers<F: ProvisionerPort, R: ExpiringRecordPort>(
@@ -1441,6 +1467,7 @@ pub(crate) mod tests {
                 launched_at: Timestamp::from_unix_millis(100_000),
             },
             health,
+            instance_type: None,
         })
     }
 
@@ -2051,7 +2078,7 @@ pub(crate) mod tests {
             current.value.state,
             State::Retiring(RemovalIntent {
                 cause: RemovalCause::NeverRegistered,
-                mode: TerminationMode::Replace,
+                mode: TerminationMode::ScaleIn,
                 ..
             })
         ));

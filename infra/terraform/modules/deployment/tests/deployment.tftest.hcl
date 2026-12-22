@@ -328,12 +328,12 @@ run "homogeneous_multi_type_fleets_render_their_types" {
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
-    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 1, size = 950, type = "ssd" }] }
   }
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c7gd.4xlarge"]
-    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 1, size = 950, type = "ssd" }] }
   }
 
   variables {
@@ -375,12 +375,12 @@ run "rejects_a_fleet_mixing_memory_sizes" {
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
-    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 65536 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 65536, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 1, size = 950, type = "ssd" }] }
   }
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c7gd.4xlarge"]
-    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 1, size = 950, type = "ssd" }] }
   }
 
   variables {
@@ -403,12 +403,12 @@ run "rejects_a_fleet_mixing_vcpu_counts" {
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
-    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 1, size = 950, type = "ssd" }] }
   }
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c7gd.4xlarge"]
-    values = { boot_modes = ["uefi"], default_vcpus = 32, memory_size = 131072 }
+    values = { boot_modes = ["uefi"], default_vcpus = 32, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 1, size = 950, type = "ssd" }] }
   }
 
   variables {
@@ -424,6 +424,207 @@ run "rejects_a_fleet_mixing_vcpu_counts" {
   }
 
   expect_failures = [terraform_data.input_checks]
+}
+
+# An r5d.4xlarge-shaped type: two 300 GB NVMe disks, 600 GB of raw scratch, 300 GB (279GiB) of it
+# left to actions once the fast CAS takes its default half.
+run "rejects_a_type_whose_scratch_cannot_hold_the_fleet_disk" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 2, size = 300, type = "ssd" }] }
+  }
+
+  variables {
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "300GiB"
+    }]
+  }
+
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "accepts_a_fleet_disk_the_scratch_can_hold" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 2, size = 300, type = "ssd" }] }
+  }
+
+  variables {
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "270GiB"
+    }]
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "disk_per_instance = \"270GiB\"")
+    error_message = "A fleet disk the type's scratch can hold must plan."
+  }
+}
+
+# gang-scratch adopts instance-store NVMe whenever a type has it, so an EBS volume on the fleet does
+# not make a type's scratch larger, and does not make it smaller either.
+run "an_ebs_volume_does_not_hide_an_nvme_type_that_is_too_small" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 2, size = 300, type = "ssd" }] }
+  }
+
+  variables {
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "300GiB"
+      scratch_volume_gib = 1000
+    }]
+  }
+
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "an_ebs_volume_too_small_for_the_fleet_does_not_reject_an_nvme_type" {
+  command = plan
+
+  variables {
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "300GiB"
+      scratch_volume_gib = 100
+    }]
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "disk_per_instance = \"300GiB\"")
+    error_message = "A type with 950 GB of NVMe holds 300GiB whatever scratch_volume_gib says."
+  }
+}
+
+run "an_ebs_only_type_uses_the_fleet_volume" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = false, hypervisor = "nitro", instance_disks = [] }
+  }
+
+  variables {
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "300GiB"
+      scratch_volume_gib = 1000
+    }]
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "disk_per_instance = \"300GiB\"")
+    error_message = "A 1000GiB EBS volume less the fast CAS's half holds 300GiB."
+  }
+}
+
+run "a_dotted_fast_cas_key_is_read_like_a_table_key" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 2, size = 300, type = "ssd" }] }
+  }
+
+  variables {
+    extra_config_toml = "[server.limits]\nfast_cas_percent = 90\n\n[worker]\n# fast_cas_percent = 90\n"
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "270GiB"
+    }]
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "disk_per_instance = \"270GiB\"")
+    error_message = "A fast_cas_percent in another table or a comment is not the worker's: 50 percent leaves 279GiB, which holds 270GiB."
+  }
+}
+
+run "a_larger_type_holds_the_same_fleet_disk" {
+  command = plan
+
+  variables {
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "300GiB"
+    }]
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "disk_per_instance = \"300GiB\"")
+    error_message = "One 950 GB disk leaves 442GiB after the fast CAS and must hold 300GiB."
+  }
+}
+
+run "an_extra_config_fast_cas_share_is_the_one_the_check_uses" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072, instance_storage_supported = true, hypervisor = "nitro", instance_disks = [{ count = 2, size = 300, type = "ssd" }] }
+  }
+
+  variables {
+    extra_config_toml = "[worker]\nfast_cas_percent = 10\n"
+    fleets = [{
+      name               = "scratch"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "300GiB"
+    }]
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "fast_cas_percent = 10")
+    error_message = "With a 10 percent fast CAS the same type leaves 503GiB and must hold 300GiB."
+  }
 }
 
 run "direct_endpoint_without_load_balancer" {
@@ -1411,6 +1612,37 @@ run "rejects_nat_mode_none" {
   expect_failures = [
     var.nat_mode,
   ]
+}
+
+run "worker_start_failures_alarm_each_fleet_on_an_hourly_sum" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for fleet, alarm in aws_cloudwatch_metric_alarm.worker_start_failures :
+      alarm.metric_name == "gang.control.fleet.start_failures" &&
+      alarm.statistic == "Sum" && alarm.period == 3600 && alarm.threshold == 3 &&
+      alarm.treat_missing_data == "notBreaching" &&
+      jsonencode(alarm.dimensions) == jsonencode({ fleet = fleet }) &&
+      output.worker_start_failure_alarms[fleet].name == "gang-${fleet}-worker-start-failures"
+    ]) && length(output.worker_start_failure_alarms) == length(var.fleets)
+    error_message = "Every fleet must alarm on three or more start failures in an hour."
+  }
+}
+
+run "worker_startup_hold_alarms_each_fleet_while_it_is_held" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for fleet, alarm in aws_cloudwatch_metric_alarm.worker_startup_hold :
+      alarm.metric_name == "gang.control.fleet.startup_strikes" &&
+      alarm.statistic == "Maximum" && alarm.threshold == 2 &&
+      alarm.treat_missing_data == "notBreaching" &&
+      jsonencode(alarm.dimensions) == jsonencode({ fleet = fleet })
+    ]) && length(aws_cloudwatch_metric_alarm.worker_startup_hold) == length(var.fleets)
+    error_message = "Every fleet must alarm while its strikes are two or more."
+  }
 }
 
 run "iam_inputs_default_to_unprefixed_unbounded_roles" {
