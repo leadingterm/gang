@@ -499,7 +499,7 @@ fn rollout_budget_refills_without_losing_serving_capacity() -> TestResult {
 
     let finished = h.snapshot.cordons[0].instance.to_string();
     h.set_running(&finished, 0)?;
-    assert_termination_mode(&h.run(), &finished, TerminationMode::Replace);
+    assert_termination_mode(&h.run(), &finished, TerminationMode::ScaleIn);
     let refill = h.run();
     assert!(
         refill
@@ -845,7 +845,7 @@ fn stale_warm_pool_surge_is_retired_before_replacing_the_fleet() -> TestResult {
             .count(),
         12
     );
-    assert_termination_mode(&h.run(), "warm-old", TerminationMode::Replace);
+    assert_termination_mode(&h.run(), "warm-old", TerminationMode::ScaleIn);
     for index in 0..12 {
         assert!(
             h.run()
@@ -873,7 +873,7 @@ fn stale_warm_pool_surge_is_retired_before_replacing_the_fleet() -> TestResult {
             12
         );
         h.set_running(&old, 0)?;
-        assert_termination_mode(&h.run(), &old, TerminationMode::Replace);
+        assert_termination_mode(&h.run(), &old, TerminationMode::ScaleIn);
     }
     assert_eq!(h.supply(X86)?.instances.len(), 12);
     assert!(
@@ -947,7 +947,7 @@ fn config_rollout_waits_for_a_healthy_current_generation() -> TestResult {
             .any(|step| matches!(step.action, Action::Terminate { .. }))
     );
     h.set_running("local-old", 0)?;
-    assert_termination_mode(&h.run(), "local-old", TerminationMode::Replace);
+    assert_termination_mode(&h.run(), "local-old", TerminationMode::ScaleIn);
     Ok(())
 }
 
@@ -998,7 +998,7 @@ fn configuration_rollout_replaces_two_instances_one_at_a_time() -> TestResult {
             2
         );
         h.set_running(old, 0)?;
-        assert_termination_mode(&h.run(), old, TerminationMode::Replace);
+        assert_termination_mode(&h.run(), old, TerminationMode::ScaleIn);
     }
     assert!(
         h.supply(X86)?
@@ -1306,7 +1306,7 @@ fn stale_busy_instance_is_replaced_at_max_without_duplicate_purchase() -> TestRe
     )));
     h.set_running("local-old", 0)?;
     let finished_steps = h.run();
-    assert_termination_mode(&finished_steps, "local-old", TerminationMode::Replace);
+    assert_termination_mode(&finished_steps, "local-old", TerminationMode::ScaleIn);
     let finished = changes(&finished_steps);
     assert!(finished.contains(&Change::Terminate(
         X86,
@@ -1364,7 +1364,7 @@ fn busy_stale_work_creates_replacement_demand_without_a_minimum() -> TestResult 
     assert_eq!(h.outlook(X86)?.needed, 1);
     h.set_running("local-old", 0)?;
     let finished_steps = h.run();
-    assert_termination_mode(&finished_steps, "local-old", TerminationMode::Replace);
+    assert_termination_mode(&finished_steps, "local-old", TerminationMode::ScaleIn);
     let finished = changes(&finished_steps);
     assert!(finished.contains(&Change::Terminate(
         X86,
@@ -1410,7 +1410,7 @@ fn replacement_intent_survives_current_reconnect_and_model_restart() -> TestResu
     h.connect(X86, "local-new")?;
     h.set_running("local-old", 0)?;
     let finished = h.run();
-    assert_termination_mode(&finished, "local-old", TerminationMode::Replace);
+    assert_termination_mode(&finished, "local-old", TerminationMode::ScaleIn);
     Ok(())
 }
 
@@ -1436,7 +1436,7 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
     );
     h.advance(grace);
     let retirement = h.run();
-    assert_termination_mode(&retirement, "local-old", TerminationMode::Replace);
+    assert_termination_mode(&retirement, "local-old", TerminationMode::ScaleIn);
     let steps = changes(&retirement);
     assert!(steps.contains(&Change::Terminate(
         X86,
@@ -1449,6 +1449,38 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
             .any(|change| matches!(change, Change::Scale(..)))
     );
     assert_eq!(h.supply(X86)?.desired, 1);
+    Ok(())
+}
+
+/// A replacement the fleet already bought must not be bought twice: when the replaced machine
+/// finishes, the surge that replaced it is serving, so the finish lowers the request instead of
+/// asking the provider for another machine. The cause of the cordon and the machine's launch
+/// generation do not matter.
+#[test]
+fn a_finished_replacement_whose_replacement_serves_lowers_the_request() -> TestResult {
+    for reason in [
+        gang_spi::ReplacementReason::SpotInterruption,
+        gang_spi::ReplacementReason::Retirement,
+        gang_spi::ReplacementReason::Rollout,
+    ] {
+        let mut policy = policy()?;
+        policy.instances = InstanceBounds::try_new(0, NonZeroU32::MIN)?;
+        let mut h = Harness::with_policy(policy);
+        h.settle_term()?;
+        serve(&mut h, "local-old", secs(60))?;
+        let desired = h.supply(X86)?.desired;
+        h.supply_mut(X86)?.requested = Some(desired);
+        h.set_running("local-old", 1)?;
+        h.set_draining("local-old", true)?;
+        h.snapshot.cordons[0].replacing = Some(reason);
+        assert!(changes(&h.run()).contains(&Change::Scale(X86, 1, 2, NeedCause::Demand)));
+        h.launch(X86, "local-new", InstanceLifecycle::InService, secs(0))?;
+        h.connect(X86, "local-new")?;
+        h.set_running("local-old", 0)?;
+        let finished = h.run();
+        assert_termination_mode(&finished, "local-old", TerminationMode::ScaleIn);
+        assert_eq!(h.supply(X86)?.desired, 1, "{reason:?}");
+    }
     Ok(())
 }
 

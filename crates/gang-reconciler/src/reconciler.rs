@@ -1452,20 +1452,16 @@ impl Reconciler {
             })
             .count()
             .saturating_into();
-        let desired_surge = view.supply.requested.is_some()
-            && view.supply.desired > view.policy.instances.max().get();
-        let spent_surge = replacing
-            && desired_surge
-            && surplus > withdrawals
-            && view.supply.instances.iter().any(|member| {
-                member.id == *instance && member.generation == InstanceGeneration::Stale
-            });
+        // A drain that must be replaced is replaced only while the request is no larger than what
+        // the fleet needs; above it the machine that replaced this one is already bought, and the
+        // request is lowered with the machine instead of buying a third.
+        let still_needed = surplus <= withdrawals;
         plan.steps.push(PlanStep {
             fleet: view.index,
             action: Action::Terminate {
                 instance: instance.clone(),
                 cause,
-                mode: if (replacing && !spent_surge) || (irreversible && surplus <= withdrawals) {
+                mode: if (replacing || irreversible) && still_needed {
                     TerminationMode::Replace
                 } else {
                     TerminationMode::ScaleIn
