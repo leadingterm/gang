@@ -59,14 +59,11 @@ case $operation in
   replace)
     fresh=$(jq -er 'select(length == 1) | .[0] | [.id, .size_in_bytes] | @tsv' <<< "$published")
     IFS=$'\t' read -r fresh_id fresh_bytes <<< "$fresh"
-    # `limit` measures a plain tar; GitHub stores tar --posix with pax headers and a long-range zstd window, which makes
-    # a few hundredths of a percent more (run 51013394035: 1000079198 stored against 999890095 measured).
-    framing_slack=$((budget / 100))
+    # `limit` owns the per-snapshot budget, measured on a plain tar; what GitHub stored for it (tar --posix, long-range
+    # zstd) differs by a few hundredths of a percent, so the sizes GitHub really stored are checked against the totals.
     refusal=
     if (( fresh_bytes <= 0 )); then
       refusal='the saved snapshot is empty'
-    elif (( fresh_bytes > budget + framing_slack )); then
-      refusal="the saved snapshot is $fresh_bytes bytes, over its budget of $budget bytes plus 1%"
     elif (( total > replacement_budget )); then
       refusal="the repository holds $total bytes, over its budget of $replacement_budget bytes"
     elif (( owned - old_bytes > steady_budget )); then

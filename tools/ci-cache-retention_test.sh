@@ -60,8 +60,8 @@ retention reject
 [[ $(<"$DELETIONS") == 5 ]]
 jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
 
-# GitHub stores the snapshot as tar --posix with pax headers and a long-range zstd window, a few hundredths of a percent
-# more than the plain tar the limit step measures (run 51013394035: 1000079198 stored against 999890095 measured).
+# `limit` owns the snapshot's budget; GitHub stores a few hundredths of a percent more than it measures (run 51013394035:
+# 1000079198 stored against 999890095 measured), and only the totals decide whether the replacement holds.
 reset_inventory
 publish 1009999999
 retention replace
@@ -75,10 +75,6 @@ refused() { # message fragment: the replacement is refused for it, and only gene
   [[ $(<"$DELETIONS") == 5 ]]
   jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
 }
-reset_inventory
-publish 1010000001
-refused 'the saved snapshot is 1010000001 bytes, over its budget of 1000000000 bytes plus 1%'
-
 reset_inventory
 publish 0
 refused 'the saved snapshot is empty'
