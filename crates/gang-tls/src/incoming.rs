@@ -46,7 +46,12 @@ impl Listener for TcpListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
-        TcpListener::accept(self).await
+        let (stream, peer) = TcpListener::accept(self).await?;
+        // A failure here (the peer already reset the connection) costs only this connection, which
+        // then fails on its first read. Failing `accept` would instead make the accept loop back
+        // off and delay every other client.
+        let _ = stream.set_nodelay(true);
+        Ok((stream, peer))
     }
 
     fn peer_ip(addr: &SocketAddr) -> Option<IpAddr> {
@@ -254,6 +259,26 @@ mod tests {
                 .pop_front()
                 .expect("scripted listener has no result left")
         }
+    }
+
+    /// Nagle's algorithm holds a small write while an earlier one is unacknowledged, and the
+    /// peer's delayed acknowledgement can hold that for 40 ms: a unary gRPC response written in
+    /// pieces then takes 40 ms on loopback however fast the handler. Servers answer in several
+    /// small writes, so accepted sockets must have it off, as the dialer's sockets do.
+    #[tokio::test]
+    async fn an_accepted_tcp_connection_has_nagle_off() -> io::Result<()> {
+        let mut listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let client = tokio::spawn(TcpStream::connect(address));
+
+        let (accepted, _peer) = Listener::accept(&mut listener).await?;
+
+        assert!(
+            accepted.nodelay()?,
+            "the accepted socket batches small writes"
+        );
+        client.await??;
+        Ok(())
     }
 
     #[tokio::test]

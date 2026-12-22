@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 /// A bound listener that sets `TCP_USER_TIMEOUT` on every connection it accepts, where the
-/// platform has one.
+/// platform has one, and `TCP_NODELAY` through the plain TCP listener it wraps.
 pub(crate) struct UserTimeoutListener {
     listener: TcpListener,
     timeout: Duration,
@@ -30,7 +30,7 @@ impl gang_tls::Listener for UserTimeoutListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
-        let (stream, address) = self.listener.accept().await?;
+        let (stream, address) = gang_tls::Listener::accept(&mut self.listener).await?;
         gang_os::set_tcp_user_timeout(&stream, self.timeout)?;
         Ok((stream, address))
     }
@@ -59,6 +59,24 @@ mod tests {
         let _client = TcpStream::connect(address).await?;
         let (server, _) = listener.accept().await?;
         assert_eq!(rustix::net::sockopt::tcp_user_timeout(&server)?, 1500);
+        Ok(())
+    }
+
+    /// The production listener accepts through this adapter, so it is where Nagle's algorithm is
+    /// switched off for the controller's connections: a server answering in several small writes
+    /// waits for the peer's delayed acknowledgement otherwise, about 40 ms per unary gRPC response
+    /// on loopback.
+    #[tokio::test]
+    async fn accepted_connections_have_nagle_off() -> TestResult {
+        let bound = TcpListener::bind("127.0.0.1:0").await?;
+        let address = bound.local_addr()?;
+        let mut listener = UserTimeoutListener::new(bound, Duration::from_millis(1500));
+        let _client = TcpStream::connect(address).await?;
+        let (server, _) = listener.accept().await?;
+        assert!(
+            server.nodelay()?,
+            "the accepted socket batches small writes"
+        );
         Ok(())
     }
 }
