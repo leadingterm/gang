@@ -17,10 +17,14 @@ Usage: ci_cache_order.py [--uses USES] --fetch-rate BYTES_PER_SECOND STAGE
        ci_cache_order.py --check-uses USES
 USES is a NUL-delimited `<count> <path>` record per unit: the number of jobs that used it, absent meaning
 one. The plan is one NUL-terminated `<compressed bytes freed>\\t<path>...` record per eviction, paths
-relative to STAGE. --dangling lists the results that name a blob the stage lacks."""
+relative to STAGE. --dangling lists the results that name a blob the stage lacks.
+
+Standard library only, on the interpreter the promotion step finds: the runner's own python3 (3.12), not the
+devShell's."""
 
 from __future__ import annotations
 
+import argparse
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -275,13 +279,14 @@ def plan(stage: Path, jobs: dict[str, int], fetch_rate: int) -> list[tuple[int, 
         for name in result.names:
             named[name] += 1
     alive = [r for r in results if not r.broken and r.names <= blobs.keys()]
+    alive_paths = {r.path for r in alive}
     sharers: dict[str, int] = defaultdict(int)
     for result in alive:
         for name in result.names:
             sharers[name] += 1
     units: list[Unit] = []
     for result in results:
-        if result in alive:
+        if result.path in alive_paths:
             size = result.size + sum(blobs[n].size / sharers[n] for n in result.names)
             density = jobs.get(result.path, 1) * result.seconds / max(size, 1)
         else:
@@ -306,48 +311,29 @@ def plan(stage: Path, jobs: dict[str, int], fetch_rate: int) -> list[tuple[int, 
 
 
 def main(arguments: list[str]) -> int:
-    uses = None
-    rate = None
-    stage = None
-    check = False
-    check_uses = False
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument == "--uses" and index + 1 < len(arguments):
-            uses, index = Path(arguments[index + 1]), index + 2
-        elif argument == "--fetch-rate" and index + 1 < len(arguments):
-            rate, index = int(arguments[index + 1]), index + 2
-        elif argument == "--dangling":
-            check, index = True, index + 1
-        elif argument == "--check-uses" and index + 1 < len(arguments):
-            uses, check_uses, index = Path(arguments[index + 1]), True, index + 2
-        elif stage is None and not argument.startswith("--"):
-            stage, index = Path(arguments[index]), index + 1
-        else:
-            stage = None
-            break
-    if check_uses:
-        try:
-            read_uses(uses)
-        except UsesError as error:
-            print(f"ci_cache_order: {error}", file=sys.stderr)
-            return 1
-        return 0
-    if stage is None or (not check and not rate):
-        print(__doc__.split("Usage:")[1].split("USES is")[0].strip(), file=sys.stderr)
-        return 2
-    out = sys.stdout.buffer
-    if check:
-        for path in dangling(stage):
-            out.write(path.encode() + b"\0")
-        return 0
+    parser = argparse.ArgumentParser(description=__doc__.split("Usage:")[0], allow_abbrev=False)
+    parser.add_argument("stage", nargs="?", type=Path, help="the staged cache")
+    parser.add_argument("--uses", type=Path, help="NUL-delimited `<count> <path>` records")
+    parser.add_argument("--fetch-rate", type=int, help="bytes per second an archive downloads at")
+    parser.add_argument("--dangling", action="store_true", help="list results naming a blob the stage lacks")
+    parser.add_argument("--check-uses", type=Path, metavar="USES", help="validate a use-count file and exit")
+    arguments_ = parser.parse_args(arguments)
     try:
-        jobs = read_uses(uses)
+        if arguments_.check_uses:
+            read_uses(arguments_.check_uses)
+            return 0
+        if arguments_.stage is None or not (arguments_.dangling or arguments_.fetch_rate):
+            parser.error("a stage and either --dangling or --fetch-rate are required")
+        out = sys.stdout.buffer
+        if arguments_.dangling:
+            for path in dangling(arguments_.stage):
+                out.write(path.encode() + b"\0")
+            return 0
+        jobs = read_uses(arguments_.uses)
     except UsesError as error:
         print(f"ci_cache_order: {error}", file=sys.stderr)
         return 1
-    for freed, files in plan(stage, jobs, rate):
+    for freed, files in plan(arguments_.stage, jobs, arguments_.fetch_rate):
         out.write(("\t".join([str(freed), *files]) + "\0").encode())
     return 0
 
