@@ -1221,7 +1221,8 @@ fn fill_running(
             row.build.clear();
         }
         row.start_time = action.started;
-        refill(&mut row.waiters, action.waiters.iter(), |waiter, build| {
+        let waiters = row.waiters.get_or_insert_with(Vec::new);
+        refill(waiters, action.waiters.iter(), |waiter, build| {
             name::write_of::<name::Builds>(waiter, build);
             true
         });

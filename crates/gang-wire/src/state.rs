@@ -1211,15 +1211,18 @@ impl Actions {
         if now.saturating_duration_since(self.sample_time) > self.stale_after {
             return Executing::Unknown;
         }
-        if self
-            .running
-            .iter()
-            .any(|row| row.waiters.iter().any(|waiter| waiter == build))
-        {
+        if self.running.iter().any(|row| {
+            row.waiters
+                .as_ref()
+                .is_some_and(|waiters| waiters.iter().any(|waiter| waiter == build))
+        }) {
             return Executing::Yes;
         }
-        let incomplete =
-            self.truncated.running > 0 || self.running.iter().any(|row| row.waiters_truncated > 0);
+        let incomplete = self.truncated.running > 0
+            || self
+                .running
+                .iter()
+                .any(|row| row.waiters.is_none() || row.waiters_truncated > 0);
         if incomplete {
             Executing::Unknown
         } else {
@@ -1266,10 +1269,11 @@ pub struct RunningAction {
     pub start_time: Timestamp,
     /// The builds with a client stream attached to the action right now, `builds/{id}` in name
     /// order: the first submitter while it still waits, and every build that joined the
-    /// execution. Absent when no attributed build waits. At most `max_listed_waiters` are listed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(as = "Option<Vec<String>>", optional)]
-    pub waiters: Vec<String>,
+    /// execution. An empty list says that nobody waits; absent means that the server does not
+    /// report waiters (v0.4.12 and older), so a consumer cannot conclude that no build waits.
+    /// At most `max_listed_waiters` are listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiters: Option<Vec<String>>,
     /// How many waiting builds `waiters` leaves out; absent when none.
     #[serde(default, skip_serializing_if = "is_zero")]
     #[ts(as = "Option<u32>", optional)]

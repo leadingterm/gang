@@ -496,13 +496,23 @@ fn launch_failed_and_withdrawn_changes_round_trip_exact_json() -> Result<(), Box
 fn running_action_waiters_round_trip_absent_and_present() -> Result<(), Box<dyn Error>> {
     use gang_wire::RunningAction;
 
+    // A server that does not report waiters (v0.4.12 and older) sends neither field.
     let mut running = RunningAction::default();
-    let absent = serde_json::to_value(&running)?;
-    assert!(absent.get("waiters").is_none());
-    assert!(absent.get("waitersTruncated").is_none());
-    assert_eq!(serde_json::from_value::<RunningAction>(absent)?, running);
+    let unreported = serde_json::to_value(&running)?;
+    assert!(unreported.get("waiters").is_none());
+    assert!(unreported.get("waitersTruncated").is_none());
+    assert_eq!(
+        serde_json::from_value::<RunningAction>(unreported)?.waiters,
+        None
+    );
 
-    running.waiters = vec!["builds/a".to_owned(), "builds/b".to_owned()];
+    // A server that reports them and has no waiter sends an empty array, not nothing.
+    running.waiters = Some(Vec::new());
+    let nobody = serde_json::to_value(&running)?;
+    assert_eq!(nobody["waiters"], serde_json::json!([]));
+    assert_eq!(serde_json::from_value::<RunningAction>(nobody)?, running);
+
+    running.waiters = Some(vec!["builds/a".to_owned(), "builds/b".to_owned()]);
     running.waiters_truncated = 3;
     let json = serde_json::to_value(&running)?;
     assert_eq!(json["waiters"], serde_json::json!(["builds/a", "builds/b"]));
@@ -522,7 +532,7 @@ fn a_build_is_executing_only_when_a_fresh_sample_names_it_and_unknown_when_it_ca
         stale_after: std::time::Duration::from_secs(5),
         running: vec![RunningAction {
             build: "builds/first".to_owned(),
-            waiters: waiters.iter().map(|waiter| (*waiter).to_owned()).collect(),
+            waiters: Some(waiters.iter().map(|waiter| (*waiter).to_owned()).collect()),
             waiters_truncated,
             ..RunningAction::default()
         }],
@@ -571,4 +581,42 @@ fn a_build_is_executing_only_when_a_fresh_sample_names_it_and_unknown_when_it_ca
         list_cut.executing("builds/other", fresh),
         Executing::Unknown
     );
+
+    // An empty list is a report that nobody waits: on a fresh, complete sample no build executes.
+    let nobody = actions(&[], 0, 0);
+    assert_eq!(nobody.executing("builds/first", fresh), Executing::No);
+
+    // A running row without the field comes from a server that does not report waiters (v0.4.12
+    // and older): it cannot show that a build is absent. A build another row lists still executes.
+    let unreported = Actions {
+        running: vec![
+            RunningAction::default(),
+            RunningAction {
+                waiters: Some(vec!["builds/joiner".to_owned()]),
+                ..RunningAction::default()
+            },
+        ],
+        ..actions(&[], 0, 0)
+    };
+    assert_eq!(
+        unreported.executing("builds/other", fresh),
+        Executing::Unknown
+    );
+    assert_eq!(unreported.executing("builds/joiner", fresh), Executing::Yes);
+    let old_server = Actions {
+        running: vec![RunningAction::default()],
+        ..actions(&[], 0, 0)
+    };
+    assert_eq!(
+        old_server.executing("builds/first", fresh),
+        Executing::Unknown,
+        "every build is unknown, not absent, against a server that reports no waiters"
+    );
+
+    // Nothing running is the same answer from every version.
+    let idle = Actions {
+        running: Vec::new(),
+        ..actions(&[], 0, 0)
+    };
+    assert_eq!(idle.executing("builds/first", fresh), Executing::No);
 }
