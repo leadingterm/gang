@@ -1,6 +1,6 @@
 //! End-to-end tests of the embedded controller and worker, in one process over loopback.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
@@ -61,6 +61,9 @@ use tonic::Code;
 use tonic::codec::Streaming;
 use tonic::transport::{Channel, Endpoint};
 
+/// How long a flow that names its wait may run. Bazel ends the whole test binary after 60 s (the
+/// `small` test size), so a flow must give up well before that for its failure to name the wait.
+const FLOW_TIMEOUT: Duration = Duration::from_secs(30);
 /// The timeout the controller applies to client actions.
 const CLIENT_ACTION_TIMEOUT: Duration = Duration::from_mins(1);
 /// The instance the test worker runs on.
@@ -1784,46 +1787,6 @@ async fn await_response(
     Err("the operation stream ended before the action was done".into())
 }
 
-/// Waits until the disk guard pauses the sole worker and holds the second action queued across at
-/// least two keepalive-driven re-dispatch cycles without letting it complete or fail early.
-#[cfg(target_os = "linux")]
-async fn await_disk_guard_refusals(
-    harness: &Harness,
-    operations: &mut Streaming<Operation>,
-    keepalive_cycles: u64,
-) -> Result<(), Box<dyn Error>> {
-    let mut first_paused_seen = None;
-    loop {
-        let snapshot = read_snapshot(harness).await?;
-        let worker = sole_worker(&snapshot)?;
-        if worker.paused && snapshot.queued.len() == 1 {
-            let start = *first_paused_seen.get_or_insert(worker.last_seen);
-            if worker
-                .last_seen
-                .as_unix_millis()
-                .saturating_sub(start.as_unix_millis())
-                >= keepalive_cycles * 1_000 + 500
-            {
-                return Ok(());
-            }
-        }
-        tokio::select! {
-            frame = operations.message() => {
-                match frame? {
-                    Some(operation) if operation.done => {
-                        return Err("second action completed before repeated disk-guard refusals".into());
-                    }
-                    Some(_) => {}
-                    None => {
-                        return Err("second action's stream ended before repeated disk-guard refusals".into());
-                    }
-                }
-            }
-            () = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
-    }
-}
-
 /// Executes the action with the cache lookup skipped, and returns the response once it is done.
 async fn run_action(channel: &Channel, action: &Digest) -> Result<ExecuteResponse, Box<dyn Error>> {
     let request = ExecuteRequest {
@@ -2136,7 +2099,7 @@ async fn assert_symlink_tree(channel: &Channel, tree_digest: Digest) -> TestResu
 
 #[cfg(unix)]
 async fn assert_absolute_internal_output_symlinks_are_rebased(paths: WorkerPaths) -> TestResult {
-    let flow: Result<TestResult, _> = tokio::time::timeout(Duration::from_mins(2), async {
+    let flow: Result<TestResult, _> = tokio::time::timeout(FLOW_TIMEOUT, async {
         let mut harness = Harness::start().await?;
         harness.add_worker(paths, default_fleet()?)?;
         let channel = public_channel(harness.public_port).await?;
@@ -2188,7 +2151,7 @@ async fn absolute_internal_output_symlinks_are_rebased_through_a_symlinked_work_
 /// A worker-marked action still runs the ordinary entrypoint and produces its output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_persistent_worker_marked_action_runs_the_entrypoint() -> TestResult {
-    let flow: Result<TestResult, _> = tokio::time::timeout(Duration::from_mins(2), async {
+    let flow: Result<TestResult, _> = tokio::time::timeout(FLOW_TIMEOUT, async {
         let scratch = tempfile::tempdir()?;
         let mut harness = Harness::start().await?;
         harness.add_worker(WorkerPaths::new(scratch.path(), "worker"), default_fleet()?)?;
@@ -2496,109 +2459,68 @@ async fn an_output_upload_error_is_not_a_successful_action() -> TestResult {
     .await?
 }
 
-/// Disk-guard backpressure requeues an action without exhausting its retry allowance.
-#[cfg(target_os = "linux")]
+/// A worker's disk refusal holds it until its next keepalive and requeues the action, which is
+/// then offered again however often it was refused: a refusal spends none of the retry allowance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_disk_guard_refusal_requeues_without_spending_an_attempt() -> TestResult {
-    let mut waiting_for = "test setup";
-    let flow: Result<TestResult, _> = tokio::time::timeout(Duration::from_mins(2), async {
-        let scratch = tempfile::tempdir()?;
-        let paths = WorkerPaths::new(scratch.path(), "worker");
-        std::fs::create_dir_all(&paths.work)?;
-        std::fs::create_dir_all(&paths.fast)?;
-        let free_kb = gang_os::fs::space(&paths.work)?.available.get() / 1024;
-        let reserve_kb = free_kb / 5 * 3;
-        assert!(
-            reserve_kb > free_kb / 2,
-            "insufficient free disk for the test"
-        );
-        let fleet_disk = free_kb
-            .checked_mul(2)
-            .and_then(|kb| kb.checked_mul(1024))
-            .and_then(|bytes| bytes.checked_add(GIB))
-            .ok_or("fleet disk capacity overflow")?;
-        let fleet = fleet_with_disk(
-            DEFAULT_FLEET,
-            Isa::X86_64,
-            WORKER_VCPUS,
-            WORKER_MEMORY,
-            fleet_disk,
-        )?;
-        let mut harness = Harness::start_configured(
-            vec![fleet.clone()],
-            TestGate::allow(),
-            Vec::new(),
-            gang_config::ActionsConfig {
-                disk: gang_config::DiskTuning {
-                    enforcement: gang_config::DiskEnforcement::Guard,
-                    ..Default::default()
-                },
-                max_job_retries: NonZeroU32::MIN,
-                ..Default::default()
-            },
-            gang_config::WorkerConfig {
-                keepalive_interval: gang_config::WholeSeconds::from_units(1),
-                connect_timeout: gang_config::WholeSeconds::from_units(2),
-                ..Default::default()
-            },
+async fn a_disk_refusal_requeues_without_spending_an_attempt() -> TestResult {
+    let mut waiting_for = "server promotion";
+    let flow: Result<TestResult, _> = tokio::time::timeout(FLOW_TIMEOUT, async {
+        let server = WorkerServer::start().await?;
+        let channel = server.channel().await?;
+        waiting_for = "worker registration";
+        let mut connection = WorkerConnection::connect(&server.worker).await?;
+        let (mut worker, id) = register_worker(
+            &mut connection,
+            worker_registration(&server.properties, "disk-refusal-worker", 1)?,
         )
         .await?;
-        harness.add_worker(paths, fleet)?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?.to_string();
-        let disk = reserve_kb.to_string();
-        let held = build_action_with(&[("disk_kb", &disk)], &[(HOLD_ENV, &address)])?;
-        let second = build_action(&[("disk_kb", &disk)])?;
-        let channel = public_channel(harness.public_port).await?;
-        upload_blobs(&channel, held.blobs).await?;
-        upload_blobs(&channel, second.blobs).await?;
-
-        let first_channel = channel.clone();
-        let first = tokio::spawn(async move {
-            run_action(&first_channel, &held.digest)
-                .await
-                .map_err(|error| error.to_string())
-        });
-        waiting_for = "the first action to connect to the hold listener";
-        let (release_hold, _) = listener.accept().await?;
-
-        waiting_for = "the second action to be requeued twice by the disk guard";
-        let mut operations = ExecutionClient::new(channel)
-            .execute(ExecuteRequest {
-                instance_name: String::new(),
-                skip_cache_lookup: true,
-                action_digest: Some(second.digest),
-                ..Default::default()
-            })
-            .await?
-            .into_inner();
-        await_disk_guard_refusals(&harness, &mut operations, 2).await?;
-        drop(release_hold);
-
-        waiting_for = "the second action to complete after releasing the disk reservation";
-        let response = await_response(operations).await?;
+        let (digest, response) =
+            submit_wire_action(&channel, build_action(&[("ISA", "x86-64")])?).await?;
+        // One refusal more than the retries an action has, so that a refusal counted as a retry
+        // fails the action instead of offering it again.
+        let refusals = gang_config::ActionsConfig::default().max_job_retries.get() + 1;
+        let mut offered = HashSet::new();
+        for _ in 0..refusals {
+            waiting_for = "the action to be offered";
+            let assign = wire_dispatch(&mut worker, &digest).await?;
+            assert!(
+                offered.insert(assign.attempt.clone()),
+                "attempt {} was offered twice",
+                assign.attempt
+            );
+            worker.send(worker_wire::worker_message::Kind::Decline(
+                worker_wire::Decline {
+                    attempt: assign.attempt,
+                    reason: worker_wire::DeclineReason::DiskShortage as i32,
+                    free_bytes: 0,
+                },
+            ))?;
+            waiting_for = "the scheduler to hold the worker and requeue the refused action";
+            await_disk_hold(&server, &id).await?;
+            wire_keepalive(&mut worker, None)?;
+        }
+        waiting_for = "the action to be offered after its last refusal";
+        let assign = wire_dispatch(&mut worker, &digest).await?;
+        wire_accept(&mut worker, &assign.attempt)?;
+        wire_complete(&mut worker, &id, &assign)?;
+        waiting_for = "the action's result";
+        let response = await_response(response).await?;
+        assert_eq!(response.status.as_ref().map(|status| status.code), Some(0));
         assert_eq!(
             response
                 .result
-                .ok_or("second action has no result after refusals")?
+                .ok_or("the action has no result after its refusals")?
                 .exit_code,
-            0,
-            "second action must succeed after repeated disk-guard refusals"
-        );
-        waiting_for = "the first action to complete after its hold was released";
-        let response = first.await??;
-        assert_eq!(
-            response
-                .result
-                .ok_or("held first action has no result")?
-                .exit_code,
-            0,
-            "held first action must succeed after release"
+            0
         );
         Ok(())
     })
     .await;
-    flow.map_err(|_| format!("timed out waiting for {waiting_for}"))?
+    match flow {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("while waiting for {waiting_for}: {error}").into()),
+        Err(_) => Err(format!("timed out waiting for {waiting_for}").into()),
+    }
 }
 
 /// An action exceeding every fleet's disk declaration is rejected without waiting for a worker.
@@ -3676,6 +3598,36 @@ fn wire_complete(
     ))
 }
 
+/// Sends a keepalive that reports `memory_capacity` and nothing else.
+fn wire_keepalive(stream: &mut WorkerStream, memory_capacity: Option<u64>) -> TestResult {
+    stream.send(worker_wire::worker_message::Kind::KeepAlive(
+        worker_wire::KeepAlive {
+            cache: None,
+            memory_capacity,
+            load: None,
+            inflight: Vec::new(),
+            evacuation: worker_wire::EvacuationReason::Unspecified as i32,
+            admission: None,
+        },
+    ))
+}
+
+/// Waits until the scheduler holds `worker_id` after a disk refusal, with the action queued again.
+async fn await_disk_hold(server: &WorkerServer, worker_id: &str) -> TestResult {
+    loop {
+        let mut snapshot = SchedulerSnapshot::default();
+        server.plugin.snapshot(&mut snapshot).await?;
+        let held = snapshot
+            .workers
+            .iter()
+            .any(|worker| worker.id.to_string() == worker_id && worker.paused);
+        if held && snapshot.queued.len() == 1 {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn wire_snapshot(
     server: &WorkerServer,
     worker_id: &str,
@@ -3930,17 +3882,7 @@ async fn observe_worker_keepalives(server: &WorkerServer, worker: &mut HeldWorke
         server.clock.advance(Duration::from_secs(1));
         tokio::time::advance(Duration::from_secs(1)).await;
         let expected_seen = server.clock.wall();
-        let stream = worker.stream()?;
-        stream.send(worker_wire::worker_message::Kind::KeepAlive(
-            worker_wire::KeepAlive {
-                cache: None,
-                memory_capacity,
-                load: None,
-                inflight: Vec::new(),
-                evacuation: worker_wire::EvacuationReason::Unspecified as i32,
-                admission: None,
-            },
-        ))?;
+        wire_keepalive(worker.stream()?, memory_capacity)?;
         loop {
             let mut snapshot = SchedulerSnapshot::default();
             server.plugin.snapshot(&mut snapshot).await?;
