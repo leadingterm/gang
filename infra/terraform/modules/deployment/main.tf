@@ -81,7 +81,9 @@ locals {
   # classification as `key_paths` below, repeated over extra_config_toml alone: `key_paths` classifies
   # the rendered gang.toml, which holds values known only after an apply (the worker role, the issuer)
   # on a first plan, so a precondition on it would wait for the apply, and this one must fail the plan.
-  worker_defaults  = jsondecode(file("${path.module}/worker-defaults.json"))
+  worker_defaults = jsondecode(file("${path.module}/worker-defaults.json"))
+  # The names of the metrics the controller exports; a test pins them to the Rust constants.
+  metrics          = jsondecode(file("${path.module}/metrics.json"))
   extra_lines      = split("\n", var.extra_config_toml)
   extra_headers    = [for line in local.extra_lines : try(replace(regex("^\\s*\\[\\[?\\s*([A-Za-z0-9_.\"-]+)\\s*\\]\\]?\\s*(?:#.*)?$", line)[0], "\"", ""), null)]
   extra_keys       = [for line in local.extra_lines : try(replace(regex("^\\s*([A-Za-z0-9_.\"-]+)\\s*=", line)[0], "\"", ""), null)]
@@ -544,7 +546,7 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
   alarm_name          = "${var.name}-${each.value.fleet}-worker-rollout-${each.value.reason}"
   alarm_description   = local.worker_rollout_alarm_reasons[each.value.reason]
   namespace           = "Gang/${var.name}"
-  metric_name         = "gang.control.worker.rollout_stalled"
+  metric_name         = local.metrics.rollout_stalled
   statistic           = "Maximum"
   period              = 60
   evaluation_periods  = 1
@@ -560,7 +562,7 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout_generation" {
   alarm_name          = "${var.name}-${each.key}-worker-rollout-generation_unknown"
   alarm_description   = "The controller could not determine the fleet's target launch generation for a whole minute, so rollout_deadline and surge_disabled are not evaluated. Check the fleet's launch template versions in /v1/state."
   namespace           = "Gang/${var.name}"
-  metric_name         = "gang.control.worker.rollout_generation_known"
+  metric_name         = local.metrics.rollout_generation_known
   statistic           = "Maximum"
   period              = 60
   evaluation_periods  = 1
@@ -585,7 +587,7 @@ resource "aws_cloudwatch_metric_alarm" "worker_start_failures" {
   alarm_name          = "${var.name}-${each.key}-worker-start-failures"
   alarm_description   = "Three or more of the fleet's instances ended within an hour without a worker ever registering on them. Read the exitedEarly events and the fleet's startupHold in /v1/state: they name the instance type, and a type that cannot hold disk_per_instance is the usual cause."
   namespace           = "Gang/${var.name}"
-  metric_name         = "gang.control.fleet.start_failures"
+  metric_name         = local.metrics.start_failures
   statistic           = "Sum"
   period              = 3600
   evaluation_periods  = 1
@@ -605,7 +607,7 @@ resource "aws_cloudwatch_metric_alarm" "worker_startup_hold" {
   alarm_name          = "${var.name}-${each.key}-worker-startup-hold"
   alarm_description   = "The fleet is held: two or more consecutive attempts to start a worker failed and no worker of its launch generation serves, so it buys one probe instance per hold instead of its demand. Read startupHold in /v1/state; the instance type, the image and the worker configuration are the usual causes."
   namespace           = "Gang/${var.name}"
-  metric_name         = "gang.control.fleet.startup_strikes"
+  metric_name         = local.metrics.startup_strikes
   statistic           = "Maximum"
   period              = 300
   evaluation_periods  = 1

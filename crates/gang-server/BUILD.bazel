@@ -13,7 +13,10 @@ workspace_rust_library(
             "tests/fixtures/**",
         ],
         allow_empty = True,
-    ) + ["//docs:API.md"],
+    ) + [
+        "//docs:API.md",
+        "//infra/terraform/modules/deployment:metrics.json",
+    ],  # keep
     deps = [
         "//crates/gang-clock:gang_clock",
         "//crates/gang-config:gang_config",

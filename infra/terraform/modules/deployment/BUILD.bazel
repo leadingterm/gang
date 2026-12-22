@@ -19,6 +19,11 @@ exports_files(
     visibility = ["//crates/gang-main:__pkg__"],
 )
 
+exports_files(
+    ["metrics.json"],
+    visibility = ["//crates/gang-server:__pkg__"],
+)
+
 opentofu_module_tests(
     expectations = {"tests/config_generations.tftest.hcl": "tests/config_generations.expectations.json"},
     deps = [

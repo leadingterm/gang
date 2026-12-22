@@ -12,6 +12,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Gauge;
 use serde::{Deserialize, Serialize};
 
+use crate::alarms;
 use crate::records;
 use crate::worker_lifecycle::WorkerLifecycle;
 
@@ -80,12 +81,8 @@ impl Rollouts {
         Self {
             checkpoints: (0..fleets).map(|_| None).collect(),
             surge: u32::from(surge),
-            overdue: meter
-                .u64_gauge("gang.control.worker.rollout_stalled")
-                .build(),
-            generation_known: meter
-                .u64_gauge("gang.control.worker.rollout_generation_known")
-                .build(),
+            overdue: meter.u64_gauge(alarms::ROLLOUT_STALLED).build(),
+            generation_known: meter.u64_gauge(alarms::ROLLOUT_GENERATION_KNOWN).build(),
             observed: false,
             logged_stalls: (0..fleets).map(|_| InstanceStalls::default()).collect(),
             retirements: Vec::new(),

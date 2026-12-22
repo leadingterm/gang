@@ -28,6 +28,7 @@ use gang_wire::SkipReason;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge};
 
+use crate::alarms;
 use crate::publish::StatePublisher;
 use crate::rollout::Rollouts;
 use crate::worker_lifecycle::{NeverRegistered, Presence, WorkerLifecycle};
@@ -216,11 +217,11 @@ where
                 .u64_counter("gang.control.step.outcomes")
                 .build(),
             startup_strikes: opentelemetry::global::meter("gang.control")
-                .u64_gauge("gang.control.fleet.startup_strikes")
+                .u64_gauge(alarms::STARTUP_STRIKES)
                 .build(),
             never_registered: Vec::new(),
             start_failures: opentelemetry::global::meter("gang.control")
-                .u64_counter("gang.control.fleet.start_failures")
+                .u64_counter(alarms::START_FAILURES)
                 .build(),
         }
     }
