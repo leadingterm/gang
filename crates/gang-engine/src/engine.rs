@@ -24,8 +24,8 @@ use gang_spi::{
     ActionStore, ActionsView, ApiRequestBody, ApiService, BoxedError, ContentStore,
     ControllerConnections, ControllerDrain, ControllerEndpoints, ControllerReady, ControllerSpec,
     ControllerStores, EngineStore, FleetSupply, LearnedHistory, ListingLimits, ObservationSink,
-    PortError, RequestGate, SchedulerPort, SchedulerSnapshot, SchedulerWorker, WorkerSpec,
-    WorkerStores, WorkerTls,
+    PortError, ReplacementReason, RequestGate, SchedulerPort, SchedulerSnapshot, SchedulerWorker,
+    WorkerSpec, WorkerStores, WorkerTls,
 };
 use gang_tls::{Alpn, ClientIdentity, ConnectorSettings, Dialer, ServerTrust, TlsConnector};
 use gang_types::{
@@ -766,10 +766,11 @@ impl SchedulerPort for Engine {
         &self,
         fleet: &FleetName,
         instance: &InstanceId,
+        reason: ReplacementReason,
     ) -> Result<(), PortError> {
         self.live_controller()?
             .handle
-            .replace_instance(fleet, instance, None)
+            .replace_instance(fleet, instance, None, reason)
             .await
     }
 
@@ -781,7 +782,7 @@ impl SchedulerPort for Engine {
     ) -> Result<(), PortError> {
         self.live_controller()?
             .handle
-            .replace_instance(fleet, instance, Some(standby))
+            .replace_instance(fleet, instance, Some(standby), ReplacementReason::Rollout)
             .await
     }
 

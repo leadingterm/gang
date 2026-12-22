@@ -13,9 +13,21 @@ use gang_scheduler::{
     AttemptUsage, CancelCause, Census, CompletionStatus, Learned, LiveUsage, OperationUpdate,
     SketchKey, Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
 };
-use gang_spi::{LearnedHistory, SchedulerSnapshot};
+use gang_spi::{LearnedHistory, ReplacementReason, SchedulerSnapshot};
 use gang_types::{Bytes, FleetActionPolicy, InstanceId, Isa, Mnemonic, NonZeroBytes, TargetLabel};
 use support::{Sim, multi_fleet_catalog, sim_policy, simple_request};
+
+fn replace_for_rollout(sim: &mut Sim, fleet: &gang_types::FleetName, instance: &InstanceId) {
+    sim.scheduler
+        .replace_instance(
+            sim.now(),
+            fleet,
+            instance,
+            ReplacementReason::Rollout,
+            &mut sim.effects,
+        )
+        .expect("replace");
+}
 
 #[test]
 fn configuration_rollout_uses_real_scheduler_replacement_cordon() {
@@ -105,9 +117,7 @@ fn configuration_rollout_uses_real_scheduler_replacement_cordon() {
             .iter()
             .any(|step| matches!(&step.action, Action::ReplaceInstance(id) if id == old.as_ref()))
     );
-    sim.scheduler
-        .replace_instance(sim.now(), &name, &old, &mut sim.effects)
-        .expect("replace");
+    replace_for_rollout(&mut sim, &name, &old);
     assert!(sim.scheduler.cordons().is_replacing(0, &old));
     reconcile_snapshot(
         &mut sim,
@@ -154,9 +164,7 @@ fn adversarial_cordons_overlapping_generations_and_backward_wall_clock() {
     let gen2 = sim
         .register_new_worker(0, Arc::clone(&inst), false, false, None)
         .expect("gen2");
-    sim.scheduler
-        .replace_instance(sim.now(), &fleet0, &inst, &mut sim.effects)
-        .expect("replace");
+    replace_for_rollout(&mut sim, &fleet0, &inst);
     // A generation registering while the replacement cordon holds must join it.
     let gen3 = sim
         .register_new_worker(0, Arc::clone(&inst), false, false, None)

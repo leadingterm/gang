@@ -141,9 +141,9 @@ pub use scheduler_port::{
     ControllerEndpoints, ControllerReady, ControllerSpec, ControllerStores, CpuAdmissionSignal,
     DrainingWorker, EngineStore, ExecutingDemand, GateDecision, HeadroomHold, HeadroomTier,
     InstanceCordon, LeaderUnavailable, LearnedHistory, Listening, ListingLimits, ObservedCapacity,
-    PendingReason, QueuedActionView, QueuedDemand, RequestGate, RequestScope, RetirementSupport,
-    RunningActionView, SchedulerPort, SchedulerSnapshot, SchedulerWorker, StoreAccess, StoreKind,
-    WorkerAdmission, WorkerCacheStats, WorkerCpuAdmission, WorkerPlacement,
+    PendingReason, QueuedActionView, QueuedDemand, ReplacementReason, RequestGate, RequestScope,
+    RetirementSupport, RunningActionView, SchedulerPort, SchedulerSnapshot, SchedulerWorker,
+    StoreAccess, StoreKind, WorkerAdmission, WorkerCacheStats, WorkerCpuAdmission, WorkerPlacement,
     WorkerRetirementApproval, WorkerSpec, WorkerState, WorkerStores, WorkerTls, full_body,
 };
 pub use schema::SchemaMismatch;

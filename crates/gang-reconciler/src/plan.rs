@@ -226,14 +226,12 @@ pub enum Action {
     },
     /// Silently applies or repairs physical drain intent for a hosted connection.
     ReinforceDrain(WorkerId),
-    /// Permanently cordons an instance whose launch generation is obsolete.
+    /// Permanently cordons an instance whose launch generation is obsolete (a rollout).
     ReplaceInstance(InstanceId),
     /// Trades one dispatch slot for a connected worker of the current generation.
     SwapInstance {
         /// Physical instance to cordon.
         instance: InstanceId,
-        /// Representative worker on that instance, for audit.
-        worker: WorkerId,
         /// Exact standby session to activate.
         standby: WorkerId,
     },
@@ -251,7 +249,8 @@ pub enum Action {
 }
 
 impl Action {
-    /// The event kind without formatted detail; cordon repairs have no event.
+    /// The event kind without formatted detail; cordon repairs have no event, and a replacement
+    /// is audited from the cordon it installs, whoever decided it (`ReplacementReason`).
     #[must_use]
     pub fn kind(&self) -> Option<ScalingEventKind> {
         Some(match self {
@@ -264,13 +263,11 @@ impl Action {
                 from: *from,
                 to: *to,
             },
-            Self::StartDrain { worker, .. } | Self::SwapInstance { worker, .. } => {
-                ScalingEventKind::DrainStarted {
-                    worker: worker.clone(),
-                    detail: None,
-                }
-            }
-            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => {
+            Self::StartDrain { worker, .. } => ScalingEventKind::DrainStarted {
+                worker: worker.clone(),
+                detail: None,
+            },
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) | Self::SwapInstance { .. } => {
                 return None;
             }
             Self::CancelDrain(worker, _) => ScalingEventKind::DrainCancelled {
@@ -289,8 +286,7 @@ impl Action {
             Self::ScaleOut { need, .. } | Self::CancelDrain(_, need) => (*need).into(),
             Self::Withdraw { .. } => ScalingCause::Demand,
             Self::StartDrain { reason, .. } => (*reason).into(),
-            Self::SwapInstance { .. } => ScalingCause::VersionSkew,
-            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => {
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) | Self::SwapInstance { .. } => {
                 return None;
             }
             Self::Terminate { cause, .. } => (*cause).into(),

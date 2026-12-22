@@ -16,7 +16,7 @@ use gang_scheduler::{
 };
 use gang_spi::{
     ActionsView, ControllerDrain, FleetSupply, LearnedHistory, ListingLimits, Origin, PortError,
-    RetirementSupport, SchedulerSnapshot, WorkerAdmission,
+    ReplacementReason, RetirementSupport, SchedulerSnapshot, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
 use parking_lot::Mutex;
@@ -655,6 +655,7 @@ impl ControllerHandle {
         fleet: &FleetName,
         instance: &InstanceId,
         standby: Option<&WorkerId>,
+        reason: ReplacementReason,
     ) -> Result<(), PortError> {
         let permit = self.reserve_control().await?;
         let (reply, result) = oneshot::channel();
@@ -662,6 +663,7 @@ impl ControllerHandle {
             fleet: fleet.clone(),
             instance: instance.clone(),
             standby: standby.cloned(),
+            reason,
             reply,
         });
         result

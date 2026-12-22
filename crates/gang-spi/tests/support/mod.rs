@@ -658,6 +658,7 @@ impl SchedulerPort for Stub {
         &self,
         _fleet: &FleetName,
         _instance: &InstanceId,
+        _reason: gang_spi::ReplacementReason,
     ) -> Result<(), PortError> {
         Err(PortError::unavailable("scheduler stub is not serving"))
     }

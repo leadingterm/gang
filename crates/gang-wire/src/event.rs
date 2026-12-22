@@ -39,6 +39,14 @@ wire_enum! {
         Minimum = "MINIMUM",
         /// Capacity is changing to replace an obsolete launch generation.
         VersionSkew = "VERSION_SKEW",
+        /// The provider announced a Spot interruption of the worker's instance.
+        SpotInterruption = "SPOT_INTERRUPTION",
+        /// The provider recommended rebalancing the worker's instance before an interruption.
+        RebalanceRecommendation = "REBALANCE_RECOMMENDATION",
+        /// The worker reported that its retirement had started.
+        Retirement = "RETIREMENT",
+        /// A speculative fill missed its cleanup deadline, so its instance was cordoned.
+        BackfillFence = "BACKFILL_FENCE",
         /// A worker stayed idle past its timeout.
         IdleTimeout = "IDLE_TIMEOUT",
         /// A worker was cordoned because measured fleet load stayed below the waterline for the dwell.

@@ -1166,7 +1166,12 @@ async fn every_scaling_cause_round_trips_through_the_store() {
 
     let mut events = Vec::new();
     store
-        .scaling_events(ScalingEventSeq::default(), None, limit(10), &mut events)
+        .scaling_events(
+            ScalingEventSeq::default(),
+            None,
+            limit(recorded_events.len()),
+            &mut events,
+        )
         .await
         .expect("events are read");
     let expected: Vec<RecordedScalingEvent> = recorded_events

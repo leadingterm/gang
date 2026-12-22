@@ -52,7 +52,7 @@ impl HostedSnapshot {
             .binary_search_by(|cordon| {
                 (cordon.fleet, cordon.instance.as_str()).cmp(&(fleet, instance))
             })
-            .is_ok_and(|index| self.snapshot.cordons[index].replacing)
+            .is_ok_and(|index| self.snapshot.cordons[index].replacing.is_some())
     }
 
     /// The indices into `snapshot().workers` of the workers of `fleet` that run on the instance
@@ -241,7 +241,7 @@ mod tests {
             cordons: vec![gang_spi::InstanceCordon {
                 fleet: 0,
                 instance: std::sync::Arc::new(InstanceId::try_new("local-1")?),
-                replacing: false,
+                replacing: None,
             }],
             ..SchedulerSnapshot::default()
         };

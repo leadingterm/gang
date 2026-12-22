@@ -434,8 +434,9 @@ impl Harness {
             .snapshot
             .cordons
             .iter()
-            .any(|cordon| cordon.fleet == fleet && *cordon.instance == id && cordon.replacing);
-        if replacing && !draining {
+            .find(|cordon| cordon.fleet == fleet && *cordon.instance == id)
+            .and_then(|cordon| cordon.replacing);
+        if replacing.is_some() && !draining {
             return Ok(());
         }
         self.snapshot
@@ -546,7 +547,7 @@ impl Harness {
                     if let Some(cordon) = self.snapshot.cordons.iter_mut().find(|cordon| {
                         cordon.fleet == step.fleet && cordon.instance.as_ref() == instance
                     }) {
-                        cordon.replacing = true;
+                        cordon.replacing = Some(gang_spi::ReplacementReason::Rollout);
                     }
                     if let Action::SwapInstance { standby, .. } = step.action {
                         self.snapshot

@@ -4,7 +4,7 @@
 //! overlapping worker renewal generations and persist across worker disconnects until explicitly
 //! cleared or swept by [`CordonRegistry::retain_drains`] after `grace` absence from a complete
 //! provider [`Census`]. A replacement permanently upgrades the physical instance to
-//! `replacing = true`, cordoning all generations of that instance so clearing an ordinary drain
+//! a `replacing` reason, cordoning all generations of that instance so clearing an ordinary drain
 //! cannot un-cordon an outdated host.
 
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gang_clock::Tick;
-use gang_spi::{FleetSupply, InstanceCordon};
+use gang_spi::{FleetSupply, InstanceCordon, ReplacementReason};
 use gang_types::{FleetCatalog, FleetCountError, FleetName, InstanceId, MAX_FLEETS};
 use thiserror::Error;
 
@@ -125,7 +125,7 @@ struct CordonEntry {
     id: Arc<InstanceId>,
     present: bool,
     absent_since: Option<Tick>,
-    replacing: bool,
+    replacing: Option<ReplacementReason>,
 }
 
 /// Controller-owned registry of physical instance drains and replacement cordons.
@@ -189,7 +189,7 @@ impl CordonRegistry {
     #[must_use]
     pub fn is_replacing(&self, fleet: usize, instance: &InstanceId) -> bool {
         self.find_entry(fleet, instance)
-            .is_some_and(|entry| entry.replacing)
+            .is_some_and(|entry| entry.replacing.is_some())
     }
 
     /// Returns the tick when `(fleet, instance)` was first observed absent from a census, if any.
@@ -254,14 +254,14 @@ impl CordonRegistry {
                             id: Arc::new(instance.clone()),
                             present: false,
                             absent_since: None,
-                            replacing: false,
+                            replacing: None,
                         },
                     );
                     insert_at
                 }
             };
             let entry = &entries[idx];
-            (Arc::clone(&entry.id), true, entry.replacing)
+            (Arc::clone(&entry.id), true, entry.replacing.is_some())
         } else {
             let Ok(idx) = position else {
                 return Ok(Vec::new());
@@ -273,7 +273,7 @@ impl CordonRegistry {
             };
             let entry = &entries[idx];
             let instance_arc = Arc::clone(&entry.id);
-            let replacing = entry.replacing;
+            let replacing = entry.replacing.is_some();
             if !replacing {
                 entries.remove(idx);
             }
@@ -310,7 +310,7 @@ impl CordonRegistry {
         let Some(entry) = self.find_entry(fleet, &instance) else {
             return Vec::new();
         };
-        let replacing = entry.replacing;
+        let replacing = entry.replacing.is_some();
         let instance_arc = Arc::clone(&entry.id);
         if replacing {
             workers.set_instance_cordon(fleet, &instance_arc, true);
@@ -399,6 +399,7 @@ impl CordonRegistry {
         &mut self,
         fleet: usize,
         instance: &Arc<InstanceId>,
+        reason: ReplacementReason,
         workers: &mut WorkerRegistry,
     ) -> Vec<WorkerKey> {
         let position = self.search(fleet, instance);
@@ -407,7 +408,7 @@ impl CordonRegistry {
         };
         let idx = match position {
             Ok(idx) => {
-                entries[idx].replacing = true;
+                entries[idx].replacing.get_or_insert(reason);
                 idx
             }
             Err(insert_at) => {
@@ -417,7 +418,7 @@ impl CordonRegistry {
                         id: Arc::clone(instance),
                         present: false,
                         absent_since: None,
-                        replacing: true,
+                        replacing: Some(reason),
                     },
                 );
                 insert_at
@@ -428,7 +429,8 @@ impl CordonRegistry {
         workers.set_instance_draining(fleet, &instance_arc, true)
     }
 
-    /// Permanently cordons a physical instance for replacement.
+    /// Permanently cordons a physical instance for replacement. An instance keeps the first
+    /// reason it was cordoned for.
     ///
     /// # Errors
     /// Returns [`CordonError::UnknownFleet`] when the fleet is not configured.
@@ -436,6 +438,7 @@ impl CordonRegistry {
         &mut self,
         fleet: &FleetName,
         instance: &InstanceId,
+        reason: ReplacementReason,
         workers: &mut WorkerRegistry,
     ) -> Result<Vec<WorkerKey>, CordonError> {
         let Some(&index) = self.fleet_lookup.get(fleet.as_str()) else {
@@ -443,7 +446,7 @@ impl CordonRegistry {
                 fleet: fleet.clone(),
             });
         };
-        Ok(self.mark_replacing(index, &Arc::new(instance.clone()), workers))
+        Ok(self.mark_replacing(index, &Arc::new(instance.clone()), reason, workers))
     }
 
     fn search(&self, fleet: usize, instance: &InstanceId) -> Result<usize, usize> {
@@ -597,7 +600,7 @@ mod tests {
                 .blocks_assignment()
         );
         assert_eq!(snapshot(&cordons).len(), 1);
-        assert!(!snapshot(&cordons)[0].replacing);
+        assert_eq!(snapshot(&cordons)[0].replacing, None);
 
         // Disconnect all generations; intent persists and applies to future reconnect.
         workers.disconnect(gen1);
@@ -668,7 +671,7 @@ mod tests {
         let host = InstanceId::try_new("i-host").expect("host");
         let worker = register_worker(&mut workers, "alpha", "i-host", 1);
         cordons
-            .replace(&fleet, &host, &mut workers)
+            .replace(&fleet, &host, ReplacementReason::Rollout, &mut workers)
             .expect("replace");
         assert!(workers.get(worker).expect("worker").drain().is_cordoned());
         cordons
@@ -689,6 +692,29 @@ mod tests {
     }
 
     #[test]
+    fn an_instance_keeps_the_first_reason_it_was_replaced_for() {
+        let cat = catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
+        let alpha = FleetName::try_new("alpha").expect("alpha");
+        let host = InstanceId::try_new("i-host").expect("host");
+        register_worker(&mut workers, "alpha", "i-host", 1);
+        for reason in [
+            ReplacementReason::SpotInterruption,
+            ReplacementReason::Rollout,
+            ReplacementReason::Retirement,
+        ] {
+            cordons
+                .replace(&alpha, &host, reason, &mut workers)
+                .expect("replace");
+        }
+        assert_eq!(
+            snapshot(&cordons)[0].replacing,
+            Some(ReplacementReason::SpotInterruption)
+        );
+    }
+
+    #[test]
     fn replacement_cordon_survives_ordinary_uncordon_and_reconnect() {
         let cat = catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
@@ -702,7 +728,7 @@ mod tests {
         let other = register_worker(&mut workers, "alpha", "i-other", 3);
 
         let affected = cordons
-            .replace(&alpha, &host, &mut workers)
+            .replace(&alpha, &host, ReplacementReason::Rollout, &mut workers)
             .expect("replace");
         assert_eq!(affected, vec![cur1, cur2]);
 
@@ -720,7 +746,10 @@ mod tests {
                 .blocks_assignment()
         );
         assert!(cordons.is_replacing(0, &host));
-        assert!(snapshot(&cordons)[0].replacing);
+        assert_eq!(
+            snapshot(&cordons)[0].replacing,
+            Some(ReplacementReason::Rollout)
+        );
 
         // Uncordoning via set_draining(..., false) must not clear a replacement cordon.
         let still_drained = cordons
@@ -768,7 +797,7 @@ mod tests {
             .set_draining(&alpha, &host, true, &mut workers)
             .expect("set draining");
         cordons
-            .replace(&alpha, &host, &mut workers)
+            .replace(&alpha, &host, ReplacementReason::Rollout, &mut workers)
             .expect("replace");
         cordons
             .set_draining(&alpha, &host, false, &mut workers)

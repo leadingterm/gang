@@ -13,7 +13,7 @@ use gang_clock::{Clock, Timestamp};
 use gang_spi::{
     ExecutingDemand, Fence, FleetInstance, FleetSupply, Held, InstanceExit, PortError,
     ProvisionerPort, ScalingAuditEvent, ScalingEventKind, ScalingEventSeq, SchedulerPort,
-    SchedulerSnapshot, TerminationMode, WorkerState,
+    SchedulerSnapshot, StateRepositoryPort, TerminationMode, WorkerState,
 };
 use gang_state::BuilderConfig;
 use gang_types::{
@@ -494,7 +494,7 @@ fn owned_cordon(instance: &InstanceId) -> gang_spi::InstanceCordon {
     gang_spi::InstanceCordon {
         fleet: 0,
         instance: Arc::new(instance.clone()),
-        replacing: false,
+        replacing: None,
     }
 }
 
@@ -1737,7 +1737,7 @@ async fn replacement_cordon_forwards_destroy_mode_for_current_worker() -> TestRe
     clock.advance(gang_types::health::CLIENT_REROUTE_BOUND);
     scheduler.set_snapshot(SchedulerSnapshot {
         cordons: vec![gang_spi::InstanceCordon {
-            replacing: true,
+            replacing: Some(gang_spi::ReplacementReason::Rollout),
             ..owned_cordon(&name)
         }],
         workers: vec![WorkerState {
@@ -1757,6 +1757,276 @@ async fn replacement_cordon_forwards_destroy_mode_for_current_worker() -> TestRe
         fleet.termination_calls(),
         vec![(name, TerminationMode::Replace)]
     );
+    Ok(())
+}
+
+/// The wire form of the drain starts recorded so far, in order.
+fn recorded_drain_starts(repository: &FakeRepository) -> Vec<gang_wire::Event> {
+    repository
+        .recorded_scaling_events()
+        .into_iter()
+        .map(crate::events::wire_event)
+        .filter(|event| matches!(event.change, EventChange::DrainStarted { .. }))
+        .collect()
+}
+
+type FixtureControl<'a> = ControlLoop<
+    'a,
+    gang_testkit::TestPlugins,
+    FakeProvisioner,
+    FakeScheduler,
+    FakeRepository,
+    Arc<gang_clock::TestClock>,
+>;
+
+/// One fleet with a worker on `local-1`, the way a control loop observes it.
+struct ReplacementFixture {
+    clock: Arc<gang_clock::TestClock>,
+    fleets: gang_config::Fleets<gang_testkit::TestPlugins>,
+    provisioner: FakeProvisioner,
+    scheduler: FakeScheduler,
+    repository: FakeRepository,
+    instance: InstanceId,
+}
+
+impl ReplacementFixture {
+    fn new() -> TestResult<Self> {
+        let clock = clock_at(1_000_000);
+        let instance = instance_id("local-1");
+        let provisioner = FakeProvisioner::default();
+        provisioner.set_supply(
+            &fleet_name(),
+            supply_with("local-1", Timestamp::from_unix_millis(0), 1),
+        );
+        let scheduler = FakeScheduler::new()?;
+        scheduler.set_fleets(vec![fleet_name()]);
+        Ok(Self {
+            fleets: fleets(),
+            provisioner,
+            scheduler,
+            repository: FakeRepository::default(),
+            clock,
+            instance,
+        })
+    }
+
+    /// Publishes the worker, optionally cordoned for `reason` by the scheduler itself.
+    fn observe(&self, cordon: Option<gang_spi::ReplacementReason>) -> TestResult {
+        self.scheduler.set_snapshot(SchedulerSnapshot {
+            cordons: cordon
+                .map(|reason| gang_spi::InstanceCordon {
+                    replacing: Some(reason),
+                    ..owned_cordon(&self.instance)
+                })
+                .into_iter()
+                .collect(),
+            workers: vec![WorkerState {
+                draining: cordon.is_some(),
+                ..idle_worker(&self.instance, self.clock.wall())?
+            }],
+            ..SchedulerSnapshot::default()
+        });
+        Ok(())
+    }
+
+    fn control(&self) -> FixtureControl<'_> {
+        ControlLoop::new(
+            &self.fleets,
+            crate::control::ControlSettings::new(
+                POLL_INTERVAL,
+                &gang_config::DashboardConfig::default(),
+            ),
+            Arc::new(gang_config::ScalingConfig::default()),
+            source_profiles(),
+            &crate::control::ControlPorts {
+                provisioner: &self.provisioner,
+                scheduler: &self.scheduler,
+                repository: &self.repository,
+                clock: &self.clock,
+            },
+            gang_testkit::fence::valid_fence(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_the_scheduler_reports_is_audited_with_its_cause() -> TestResult {
+    for (reason, cause) in [
+        (
+            gang_spi::ReplacementReason::SpotInterruption,
+            gang_wire::Cause::SpotInterruption,
+        ),
+        (
+            gang_spi::ReplacementReason::RebalanceRecommendation,
+            gang_wire::Cause::RebalanceRecommendation,
+        ),
+        (
+            gang_spi::ReplacementReason::Retirement,
+            gang_wire::Cause::Retirement,
+        ),
+        (
+            gang_spi::ReplacementReason::BackfillFence,
+            gang_wire::Cause::BackfillFence,
+        ),
+    ] {
+        let fixture = ReplacementFixture::new()?;
+        let mut control = fixture.control();
+        fixture.observe(None)?;
+        control.pass().await;
+        assert_eq!(recorded_drain_starts(&fixture.repository), []);
+        fixture.observe(Some(reason))?;
+        control.pass().await;
+        let starts = recorded_drain_starts(&fixture.repository);
+        assert_eq!(starts.len(), 1, "{reason:?}: {starts:?}");
+        assert_eq!(starts[0].cause, Some(cause), "{reason:?}");
+        assert_eq!(
+            starts[0].change,
+            EventChange::DrainStarted {
+                worker: name::of::<name::Workers>(&worker_on(&fixture.instance)?),
+                detail: None,
+            },
+            "{reason:?}",
+        );
+        control.pass().await;
+        assert_eq!(
+            recorded_drain_starts(&fixture.repository).len(),
+            1,
+            "{reason:?} is audited once while its cordon stands"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_is_audited_in_a_form_an_older_controller_decodes() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    let mut control = fixture.control();
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    control.pass().await;
+    let stored = fixture.repository.scaling_events();
+    let drain = stored
+        .iter()
+        .find(|event| matches!(event.kind, ScalingEventKind::DrainStarted { .. }))
+        .ok_or("no drain start recorded")?;
+    assert_eq!(
+        drain.cause, None,
+        "a new cause never reaches the cause column"
+    );
+    assert!(
+        matches!(&drain.kind, ScalingEventKind::DrainStarted { detail: Some(detail), .. }
+            if detail == "reason=spot_interruption"),
+        "{drain:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_leadership_term_does_not_audit_a_replacement_again() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    // The next term starts with no memory of the last: its cordon is the same replacement.
+    let mut next_term = fixture.control();
+    next_term.pass().await;
+    next_term.pass().await;
+    assert_eq!(
+        recorded_drain_starts(&fixture.repository).len(),
+        1,
+        "the log, not the term, says whether the replacement was audited"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_before_the_instance_launched_is_not_the_audited_one() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    let worker = worker_on(&fixture.instance)?;
+    // An earlier incarnation of the instance name was replaced before this one launched.
+    fixture
+        .repository
+        .record_scaling_event(&ScalingAuditEvent {
+            at: Timestamp::from_unix_millis(0),
+            fleet: fleet_name(),
+            kind: ScalingEventKind::DrainStarted {
+                worker,
+                detail: Some("reason=spot_interruption".to_owned()),
+            },
+            cause: None,
+        })
+        .await?;
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        supply_with("local-1", Timestamp::from_unix_millis(500_000), 1),
+    );
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_audited_replacement_is_found_beyond_the_first_page_of_the_log() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    fixture.control().pass().await;
+    let other = worker_on(&instance_id("other-1"))?;
+    for _ in 0..=crate::control::AUDIT_PAGE.get() * 2 {
+        fixture
+            .repository
+            .record_scaling_event(&ScalingAuditEvent {
+                at: fixture.clock.wall(),
+                fleet: fleet_name(),
+                kind: ScalingEventKind::WorkerRegistered {
+                    worker: other.clone(),
+                },
+                cause: None,
+            })
+            .await?;
+    }
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_waits_for_the_provider_to_list_its_instance() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    // The census is behind: the worker registered and was evacuated before the provider listed it.
+    fixture
+        .provisioner
+        .set_supply(&fleet_name(), FleetSupply::default());
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    let mut control = fixture.control();
+    control.pass().await;
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository), []);
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        supply_with("local-1", Timestamp::from_unix_millis(0), 1),
+    );
+    control.pass().await;
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_waits_for_a_worker_to_name() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    let mut control = fixture.control();
+    fixture.scheduler.set_snapshot(SchedulerSnapshot {
+        cordons: vec![gang_spi::InstanceCordon {
+            replacing: Some(gang_spi::ReplacementReason::SpotInterruption),
+            ..owned_cordon(&fixture.instance)
+        }],
+        ..SchedulerSnapshot::default()
+    });
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository), []);
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
     Ok(())
 }
 
