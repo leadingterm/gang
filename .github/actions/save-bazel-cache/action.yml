@@ -56,7 +56,7 @@ runs:
     - name: Prepare snapshot
       id: prepare
       if: inputs.mode == 'merge' && inputs.prune == 'true' && env.BAZEL_DISK_CACHE_SAVE == 'true'
-      shell: bash
+      shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
       env:
         MERGE_PATH: ${{ inputs.merge-path }}
         SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}

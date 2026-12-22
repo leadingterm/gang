@@ -307,11 +307,21 @@ check 'retained repository checksum keeps payload and every marker' diff -r \
   "$repo_stage/repository/content_addressable/sha256/$key2"
 check 'repository stage fits compressed budget' test "$(compressed_size "$repo_stage")" -le 65536
 
+# An action result as Bazel stores it: one output, and the seconds its execution took (1..126).
+action_result() {
+  printf '\x12\x49\x0a\x01x\x12\x44\x0a\x40%s\x10\x01\x4a\x08\x3a\x02\x08\x01\x42\x02\x08' "$2"
+  printf '%b' "\\x$(printf '%02x' "$(($1 + 1))")"
+}
+cached_result() { # seconds, output key, result key, stage: a result and its blob, the blob holding payload $5
+  mkdir -p "$4/disk/ac/00" "$4/disk/cas/00"
+  action_result "$1" "$2" >"$4/disk/ac/00/$3"
+  cp "$5" "$4/disk/cas/00/$2"
+}
+
 cold_stage="$scratch/limit-cold-pr"
 cp -pR "$scratch/repository-before" "$cold_stage"
-mkdir -p "$cold_stage/disk/ac/00" "$cold_stage/disk/cas/00"
-printf 'compiled action result\n' >"$cold_stage/disk/ac/00/$key1"
-printf 'compiled action output\n' >"$cold_stage/disk/cas/00/$key2"
+printf 'compiled action output\n' >"$scratch/cold-output"
+cached_result 30 "$key2" "$key1" "$cold_stage" "$scratch/cold-output"
 cold_archive="$scratch/cold-pr.tar.zst"
 check 'cold PR stage fits by evicting cheap downloads first' "$cache" limit "$cold_stage" 65536 "$cold_archive"
 check 'cold PR keeps action result' test -f "$cold_stage/disk/ac/00/$key1"
@@ -325,15 +335,15 @@ check 'cold PR archive contains exactly the pruned stage' diff -r "$cold_stage" 
 # Only as many units go as the budget needs: archives compress far worse than the action results
 # around them, so the stage's mean ratio would misjudge how many bytes an archive eviction frees.
 exact="$scratch/limit-exact"
-mkdir -p "$exact/disk/cas/00"
 archive_path() { printf '%s/repository/content_addressable/sha256/%064x' "$exact" "$((0x100 + $1))"; }
+head -c 400000 /dev/zero >"$scratch/zeros"
+for n in 0 1 2; do
+  cached_result 30 "$(printf '%064x' $((0x200 + n)))" "$(printf '%064x' $((0x300 + n)))" "$exact" "$scratch/zeros"
+done
 for n in 0 1 2 3 4 5; do
   mkdir -p "$(archive_path "$n")"
   head -c 65536 /dev/urandom >"$(archive_path "$n")/file"
   touch -t "202401010000.0$n" "$(archive_path "$n")/file"
-done
-for n in 0 1 2; do
-  head -c 400000 /dev/zero >"$exact/disk/cas/00/$(printf '00%062x' $((0x100 + n)))"
 done
 exact_budget=$(( $(compressed_size "$exact") - 3 * 65536 + 1000 ))
 check 'limit fits a budget that needs three archives gone' "$cache" limit "$exact" "$exact_budget"
@@ -343,21 +353,20 @@ done
 for n in 3 4 5; do
   check "limit keeps archive $n, which the budget leaves room for" test -f "$(archive_path "$n")/file"
 done
-check 'limit keeps every action result while archives remain to evict' test "$(find "$exact/disk" -type f | wc -l)" -eq 3
+check 'limit keeps every action result while archives remain to evict' test "$(find "$exact/disk" -type f | wc -l)" -eq 6
 check 'exact limit fits compressed budget' test "$(compressed_size "$exact")" -le "$exact_budget"
 
-# Eviction is one order over every unit, whatever its kind: fewest using jobs first, then oldest.
-payload_two="$scratch/large-payload-two"
-for ((i = 0; i < 2300; i++)); do
-  printf '%s\n' "$((i + 10000))" | sha256sum
-done >"$payload_two"
+# Eviction is one order over every unit, whatever its kind: the jobs that used a unit, times the
+# seconds its loss costs, per compressed byte. A result of one second holding 2 MB is worth about
+# 0.5 s/MB; an archive refetches at 13 MB/s, so about 0.08 s/MB for each job that used it.
+head -c 2000000 /dev/urandom >"$scratch/blob-two-mb"
+head -c 2000000 /dev/urandom >"$scratch/archive-two-mb"
 archive_dir="repository/content_addressable/sha256/$key1"
-action_path="disk/cas/00/$key2"
 contested="$scratch/limit-contested"
-mkdir -p "$contested/$archive_dir" "$contested/disk/cas/00"
-cp "$payload" "$contested/$archive_dir/file"
-cp "$payload_two" "$contested/$action_path"
-check 'contested fixture exceeds compressed budget' test "$(compressed_size "$contested")" -gt 100000
+cached_result 1 "$key2" "$key3" "$contested" "$scratch/blob-two-mb"
+mkdir -p "$contested/$archive_dir"
+cp "$scratch/archive-two-mb" "$contested/$archive_dir/file"
+contested_budget=$(( $(compressed_size "$contested") - 1500000 ))
 uses() {
   while (( $# > 0 )); do
     printf '%7d %s\0' "$1" "$2"
@@ -365,28 +374,56 @@ uses() {
   done
 }
 
-# An archive that three jobs used outlives an action result that one job used, though it is older.
+kind="$scratch/limit-kind"
+cp -pR "$contested" "$kind"
+touch -t 202401010000.00 "$kind/disk/cas/00/$key2"
+touch -t 202401010000.01 "$kind/$archive_dir/file"
+check 'a costly result outlives a newer archive' "$cache" limit "$kind" "$contested_budget"
+check 'the archive is evicted' test ! -e "$kind/$archive_dir"
+check 'the result and its blob are kept' test -f "$kind/disk/ac/00/$key3" -a -f "$kind/disk/cas/00/$key2"
+
 shared="$scratch/limit-shared"
 cp -pR "$contested" "$shared"
-touch -t 202401010000.00 "$shared/$archive_dir/file"
-touch -t 202401010000.01 "$shared/$action_path"
-uses 3 "$archive_dir/file" 1 "$action_path" >"$scratch/shared-uses"
-check 'limit with use counts fits the budget' "$cache" limit --uses "$scratch/shared-uses" "$shared" 100000
-check 'widely used archive is kept although it is older' test -f "$shared/$archive_dir/file"
-check 'narrowly used action result is evicted' test ! -e "$shared/$action_path"
+uses 7 "$archive_dir/file" 1 "disk/ac/00/$key3" >"$scratch/shared-uses"
+check 'limit with use counts fits the budget' "$cache" limit --uses "$scratch/shared-uses" "$shared" "$contested_budget"
+check 'an archive seven jobs used is kept' test -f "$shared/$archive_dir/file"
+check 'the result one job used is evicted with its blob' test ! -e "$shared/disk/ac/00/$key3" -a ! -e "$shared/disk/cas/00/$key2"
 
-# Units no job counted tie, and an archive upstream serves again goes before an action result, even an older one.
-tied="$scratch/limit-tied"
-cp -pR "$contested" "$tied"
-touch -t 202401010000.00 "$tied/$action_path"
-touch -t 202401010000.01 "$tied/$archive_dir/file"
-check 'limit without use counts fits the budget' "$cache" limit "$tied" 100000
-check 'archive is evicted before an older action result' test ! -e "$tied/$archive_dir"
-check 'older action result is kept' test -f "$tied/$action_path"
+free="$scratch/limit-free"
+cp -pR "$contested" "$free"
+rm "$free/disk/ac/00/$key3"
+check 'a blob no result needs fits the budget' "$cache" limit "$free" "$contested_budget"
+check 'the blob no result needs is evicted' test ! -e "$free/disk/cas/00/$key2"
+check 'the archive is kept' test -f "$free/$archive_dir/file"
 
-reject 'limit rejects a missing use counts file' "$cache" limit --uses "$scratch/absent-uses" "$shared" 100000
+# A result whose blob is gone is a miss to Bazel, however long it took: it goes first, and no
+# result is left naming a blob that is not there.
+head -c 2000000 /dev/urandom >"$scratch/blob-second"
+dead="$scratch/limit-dead"
+cp -pR "$contested" "$dead"
+cached_result 120 "$key4" "$key5" "$dead" "$scratch/blob-second"
+rm "$dead/disk/cas/00/$key4"
+dead_budget=$(( $(compressed_size "$dead") - 20 ))
+check 'a stage with a dead result fits' "$cache" limit "$dead" "$dead_budget"
+check 'the dead result is evicted' test ! -e "$dead/disk/ac/00/$key5"
+check 'the live result and its blob are kept' test -f "$dead/disk/ac/00/$key3" -a -f "$dead/disk/cas/00/$key2"
+check 'the archive is kept' test -f "$dead/$archive_dir/file"
+
+whole="$scratch/limit-whole"
+for n in 1 2 3 4 5 6; do
+  head -c 300000 /dev/urandom >"$scratch/blob-$n"
+  cached_result "$n" "$(printf '%064x' $((0x500 + n)))" "$(printf '%064x' $((0x600 + n)))" "$whole" "$scratch/blob-$n"
+done
+cached_result 3 "$(printf '%064x' 0x503)" "$(printf '%064x' 0x700)" "$whole" "$scratch/blob-3"
+whole_budget=$(( $(compressed_size "$whole") * 6 / 10 ))
+check 'a stage of results sharing a blob fits' "$cache" limit "$whole" "$whole_budget"
+check 'no result names a blob that is gone' test -z "$(python3 -I "$script_dir/ci_cache_order.py" --dangling "$whole" | tr '\0' '\n')"
+check 'some results survive the limit' test "$(find "$whole/disk/ac" -type f | wc -l)" -gt 0
+check 'some results were evicted by the limit' test "$(find "$whole/disk/ac" -type f | wc -l)" -lt 7
+
+reject 'limit rejects a missing use counts file' "$cache" limit --uses "$scratch/absent-uses" "$shared" "$contested_budget"
 printf '%s\0' "$archive_dir/file" >"$scratch/uncounted-uses"
-reject 'limit rejects a use count record without a count' "$cache" limit --uses "$scratch/uncounted-uses" "$shared" 100000
+reject 'limit rejects a use count record without a count' "$cache" limit --uses "$scratch/uncounted-uses" "$shared" "$contested_budget"
 reject 'limit rejects --uses without a file' "$cache" limit --uses
 
 reject 'limit requires a budget' "$cache" limit "$scratch/limit-under-budget"

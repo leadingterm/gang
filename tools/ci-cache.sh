@@ -338,16 +338,23 @@ case ${1-} in
     done <"$scratch/sources"
     ;;
   limit)
-    # Evicts units in one order until the compressed stage fits: fewest jobs that used the unit
-    # first; among equals a repository archive, which upstream serves again, before an action result,
-    # which only a rebuild regains; then oldest. USES is a NUL-delimited `<count> <manifest path>`
-    # record per unit, the number of jobs that used it; a unit it does not name counts as one.
+    # Evicts whole units until the compressed stage fits, lowest value density first. A unit is an
+    # action result with the blobs only it names, or a repository archive with its markers; Bazel
+    # misses a result whose blob is gone, so a blob is never evicted alone (ci_cache_order.py plans
+    # it). Density is the jobs that used the unit, times the seconds its loss costs them, per
+    # compressed byte: a result costs the execution time it records, an archive the time to download
+    # its bytes again at fetch_bytes_per_second, the rate of the Zig tarball from ziglang.org on a
+    # healthy day (53.7 MB in 4.05 s). USES is a NUL-delimited `<count> <manifest path>` record per
+    # unit, the number of jobs that used it; a unit it does not name counts as one.
+    fetch_bytes_per_second=13000000
     shift
-    uses=
+    plan_args=()
     if [[ ${1-} == --uses ]]; then
       (( $# >= 2 )) || fail 'usage: limit [--uses USES] DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
       uses=$(canonical "$2")
       [[ -f $uses && ! -L $uses ]] || fail "invalid use counts: $uses"
+      python3 -I "${BASH_SOURCE[0]%/*}/ci_cache_order.py" --check-uses "$uses" || fail "invalid use counts: $uses"
+      plan_args=(--uses "$uses")
       shift 2
     fi
     (( $# == 2 || $# == 3 )) || fail 'usage: limit [--uses USES] DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
@@ -361,49 +368,24 @@ case ${1-} in
       separate "$dest" "$archive"
       [[ ! -e $archive ]] || fail "archive already exists: $archive"
     fi
-    declare -A jobs=()
-    if [[ -n $uses ]]; then
-      while IFS= read -r -d '' record; do
-        [[ $record =~ ^\ *([0-9]+)\ ([^[:space:]]+)$ ]] || fail "invalid use count record: $record"
-        jobs[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
-      done <"$uses"
-    fi
     validate_tree "$dest"
     measure() {
       tar -C "$dest" -cf - . | zstd -q -3 -T0 -o "$scratch/cache.zst" -f
       bytes=$(wc -c <"$scratch/cache.zst")
     }
-    # The bytes a unit adds to the stream, measured alone: the stage's own ratio would misjudge
-    # archives, which are already compressed, against the action results around them.
-    unit_cost() {
-      if [[ -d $1 ]]; then tar -C "$1" -cf - . | zstd -q -3 | wc -c
-      else zstd -q -3 -c -- "$1" | wc -c
-      fi
-    }
-    # Writes the units, a repository checksum being one, in eviction order.
-    order_units() {
-      : >"$scratch/units"
-      { find "$dest/disk" -type f -printf '1\t%T@\t%p\0' 2>/dev/null || :
-        find "$dest/repository/content_addressable" -type f -name file -printf '0\t%T@\t%h\0' 2>/dev/null || :
-      } >"$scratch/found"
-      while IFS=$'\t' read -r -d '' kind mtime unit; do
-        rel=${unit#"$dest"/}
-        [[ -d $unit ]] && key=$rel/file || key=$rel
-        printf '%s\t%s\t%s\t%s\0' "${jobs[$key]:-1}" "$kind" "$mtime" "$unit" >>"$scratch/units"
-      done <"$scratch/found"
-      sort -z -t $'\t' -k1,1n -k2,2n -k3,3n -k4 "$scratch/units" >"$scratch/evictions"
-    }
     measure
     before=$bytes
     if (( bytes > max )); then
-      order_units
-      exec 3<"$scratch/evictions"
+      python3 -I "${BASH_SOURCE[0]%/*}/ci_cache_order.py" "${plan_args[@]}" \
+        --fetch-rate "$fetch_bytes_per_second" "$dest" >"$scratch/plan" || fail 'cannot plan the eviction'
+      exec 3<"$scratch/plan"
       while (( bytes > max )); do
-        removed=0
+        freed=0
         count=0
-        while (( removed < bytes - max )) && IFS=$'\t' read -r -d '' _ _ _ unit <&3; do
-          removed=$((removed + $(unit_cost "$unit")))
-          rm -r -- "$unit"
+        while (( freed < bytes - max )) && IFS= read -r -d '' step <&3; do
+          IFS=$'\t' read -r -a record <<<"$step"
+          freed=$((freed + record[0]))
+          for entry in "${record[@]:1}"; do rm -r -- "${dest:?}/$entry"; done
           count=$((count + 1))
         done
         (( count > 0 )) || break
