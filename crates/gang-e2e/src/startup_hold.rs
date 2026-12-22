@@ -55,7 +55,7 @@ pub fn startup_hold<S: Control>(system: &S) -> Result<Vec<Check>> {
     let state = system.live_state()?;
     let mut checks = vec![
         reason_check(&state, &history),
-        pace_check(&orphans(&history)),
+        pace_check(&purchases(&history)),
     ];
     system.release_launches()?;
     checks.push(recovery_check(system));
@@ -70,6 +70,14 @@ fn orphans(history: &[Event]) -> Vec<&Event> {
             event.cause == Some(Cause::Orphan)
                 && matches!(event.change, EventChange::Terminated { .. })
         })
+        .collect()
+}
+
+/// The purchases of `history`, oldest first.
+fn purchases(history: &[Event]) -> Vec<&Event> {
+    history
+        .iter()
+        .filter(|event| matches!(event.change, EventChange::ScaledOut { .. }))
         .collect()
 }
 
@@ -102,14 +110,18 @@ fn reason_check(state: &State, history: &[Event]) -> Check {
     )
 }
 
-/// The waits between orphans grow with the strikes. The first replacement follows at once, so the
-/// second orphan comes about one `boot_grace` after the first; the second strike holds the fleet
-/// for `boot_grace` before its probe, which then needs a `boot_grace` to be orphaned (the third
-/// orphan about two after the second), and the third strike holds it for twice that (the fourth
-/// about three after the third). A wait is measured between two passes, so it may fall one `PASS`
-/// short of the rule.
-fn pace_check(orphans: &[&Event]) -> Check {
-    let gaps: Vec<Duration> = orphans
+/// The waits between purchases grow with the strikes. A purchase follows a failed attempt at once
+/// while one strike holds nothing, so the second comes about one `boot_grace` after the first, the
+/// time its instance needs to be orphaned. The second strike holds the fleet for `boot_grace`
+/// before its probe, which then needs a `boot_grace` to be orphaned, so the third purchase comes
+/// about two after the second; the third strike holds it for twice that, and the fourth purchase
+/// comes about three after the third. The hold gates purchases and counts from the pass that found
+/// the orphan, so purchases are what the rule times. The orphan's terminated event is recorded by
+/// the pass that applies the termination, which is a later pass when the termination is retried, so
+/// the waits between those events are not the rule's. A wait is measured between two passes, so it
+/// may fall one `PASS` short of the rule.
+fn pace_check(purchases: &[&Event]) -> Check {
+    let gaps: Vec<Duration> = purchases
         .windows(2)
         .map(|pair| {
             pair[1]
@@ -120,7 +132,7 @@ fn pace_check(orphans: &[&Event]) -> Check {
     let [first, second, third, ..] = gaps.as_slice() else {
         return Check::failed(
             names::PACE_FALLS,
-            format!("only {} orphan terminations were recorded", orphans.len()),
+            format!("only {} purchases were recorded", purchases.len()),
         );
     };
     let floor = |times: u32| (BOOT_GRACE * times).saturating_sub(PASS);
@@ -129,7 +141,7 @@ fn pace_check(orphans: &[&Event]) -> Check {
         *first < floor(2) && *second >= floor(2) && *third >= floor(3),
         || {
             format!(
-                "the waits between orphans were {gaps:?}; expected under {:?}, then at least {:?} and {:?}",
+                "the waits between purchases were {gaps:?}; expected under {:?}, then at least {:?} and {:?}",
                 floor(2),
                 floor(2),
                 floor(3)

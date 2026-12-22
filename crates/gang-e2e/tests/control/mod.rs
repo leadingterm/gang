@@ -248,6 +248,12 @@ struct World {
     strikes: u32,
     strike_pass: u64,
     last_orphan: Option<String>,
+    /// Passes after its strike that each orphan's terminated event is recorded, by the orphan's
+    /// order; none for an orphan past the list. A termination that is retried is recorded when it
+    /// succeeds, not when the strike counted.
+    record_lag: Vec<u64>,
+    /// Events not yet recorded, with the pass that records each.
+    deferred: Vec<(u64, Option<Cause>, EventChange)>,
 }
 
 impl World {
@@ -285,6 +291,8 @@ impl World {
             strikes: 0,
             strike_pass: 0,
             last_orphan: None,
+            record_lag: Vec::new(),
+            deferred: Vec::new(),
         }
     }
 
@@ -302,7 +310,12 @@ impl World {
             return;
         };
         let instance = machine.instance();
-        self.terminate(index, &Cause::Orphan, Terminations::Once);
+        let lag = usize::try_from(self.strikes)
+            .ok()
+            .and_then(|orphan| self.record_lag.get(orphan))
+            .copied()
+            .unwrap_or(0);
+        self.terminate(index, &Cause::Orphan, Terminations::Once, lag);
         self.strikes += 1;
         self.strike_pass = self.pass;
         self.last_orphan = Some(instance);
@@ -403,6 +416,14 @@ impl World {
             skipped,
         };
         self.machines.retain(|machine| !machine.terminating);
+        let now = self.pass;
+        let due: Vec<_> = self
+            .deferred
+            .extract_if(.., |(pass, ..)| *pass <= now)
+            .collect();
+        for (_, cause, change) in due {
+            self.record(cause, change);
+        }
         for index in 0..self.machines.len() {
             self.step_machine(index);
         }
@@ -443,7 +464,7 @@ impl World {
                         OrphanCause::Orphan => Cause::Orphan,
                         OrphanCause::DrainFinished => Cause::DrainFinished,
                     };
-                    self.terminate(index, &cause, self.behaviour.orphan_terminations);
+                    self.terminate(index, &cause, self.behaviour.orphan_terminations, 0);
                 }
                 Link::Lost(passes)
             }
@@ -485,7 +506,7 @@ impl World {
                     } else {
                         Terminations::Once
                     };
-                    self.terminate(index, &Cause::DrainFinished, terminations);
+                    self.terminate(index, &Cause::DrainFinished, terminations, 0);
                     Link::Draining
                 }
             }
@@ -495,7 +516,7 @@ impl World {
         }
     }
 
-    fn terminate(&mut self, index: usize, cause: &Cause, terminations: Terminations) {
+    fn terminate(&mut self, index: usize, cause: &Cause, terminations: Terminations, lag: u64) {
         let Some(machine) = self.machines.get_mut(index) else {
             return;
         };
@@ -507,12 +528,15 @@ impl World {
             Terminations::Twice => 2,
         };
         for _ in 0..times {
-            self.record(
-                Some(cause.clone()),
-                EventChange::Terminated {
-                    instance: instance.clone(),
-                },
-            );
+            let change = EventChange::Terminated {
+                instance: instance.clone(),
+            };
+            if lag == 0 {
+                self.record(Some(cause.clone()), change);
+            } else {
+                self.deferred
+                    .push((self.pass + lag, Some(cause.clone()), change));
+            }
         }
         if interrupted && self.behaviour.leak == Leak::Lingers {
             self.leaked += 1;
@@ -1065,6 +1089,15 @@ fn startup_hold_is_compliant() {
     assert_compliant(
         &startup_hold_checks(Behaviour::COMPLIANT).expect("the startup-hold scenario runs"),
     );
+}
+
+#[test]
+fn a_late_terminated_event_does_not_change_the_pace() {
+    // The third orphan's termination is retried, so its event is recorded six passes after its
+    // strike: the hold is as long as the rule says, and only the events are far apart.
+    let system = ControlSim::startup(Behaviour::COMPLIANT);
+    system.world.lock().record_lag = vec![0, 0, 6];
+    assert_compliant(&startup_hold(&system).expect("the startup-hold scenario runs"));
 }
 
 flaw! {

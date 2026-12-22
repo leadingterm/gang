@@ -4699,6 +4699,84 @@ async fn orphans_hold_the_fleet_until_a_worker_registers() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_retried_orphan_termination_does_not_move_the_hold() -> TestResult {
+    let clock = clock_at(1_000_000);
+    let fleets = fleets();
+    let fleet = FakeProvisioner::default();
+    let scheduler = FakeScheduler::new()?;
+    scheduler.set_snapshot(queued_snapshot()?);
+    let repository = FakeRepository::default();
+    let hub = hub();
+    let boot_grace = fleets.policies().first().expect("one fleet").boot_grace;
+    let mut control = ControlLoop::new(
+        &fleets,
+        crate::control::ControlSettings::new(
+            POLL_INTERVAL,
+            &gang_config::DashboardConfig::default(),
+        ),
+        Arc::new(gang_config::ScalingConfig::default()),
+        source_profiles(),
+        &crate::control::ControlPorts {
+            provisioner: &fleet,
+            scheduler: &scheduler,
+            repository: &repository,
+            clock: &clock,
+        },
+        gang_testkit::fence::valid_fence(),
+    )
+    .with_publisher(publisher(&hub));
+    for round in 0..2 {
+        clock.advance(Duration::from_secs(1));
+        fleet.set_supply(
+            &fleet_name(),
+            supply_with(&format!("orphan-{round}"), clock.wall(), 1),
+        );
+        control.pass().await;
+        clock.advance(boot_grace);
+        if round == 1 {
+            // The second orphan is found, and counted, by a pass whose termination fails.
+            fleet.fail_terminate(true);
+        }
+        control.pass().await;
+    }
+    let struck_at = clock.wall();
+    let state = served(&hub);
+    let hold = state.fleets[0].startup_hold.as_ref().ok_or("no hold")?;
+    assert_eq!(hold.strikes, 2);
+    let resume = hold.resume_time.ok_or("no resume time")?;
+    assert_eq!(resume, struck_at + boot_grace);
+    let terminated = |repository: &FakeRepository| {
+        repository
+            .scaling_events()
+            .iter()
+            .filter(|event| matches!(event.kind, ScalingEventKind::Terminated { .. }))
+            .map(|event| event.at)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(terminated(&repository).len(), 1, "the retry has not run");
+
+    fleet.fail_terminate(false);
+    clock.advance(Duration::from_secs(2));
+    control.pass().await;
+
+    let retried = terminated(&repository);
+    assert_eq!(retried.len(), 2, "the retry terminated the orphan");
+    assert_eq!(
+        retried[1],
+        struck_at + Duration::from_secs(2),
+        "the event is recorded by the pass that terminated"
+    );
+    let state = served(&hub);
+    let hold = state.fleets[0].startup_hold.as_ref().ok_or("no hold")?;
+    assert_eq!(
+        (hold.strikes, hold.resume_time),
+        (2, Some(resume)),
+        "the retry is not a third strike and does not restart the hold"
+    );
+    Ok(())
+}
+
 type TestControl<'a> = ControlLoop<
     'a,
     gang_testkit::TestPlugins,
