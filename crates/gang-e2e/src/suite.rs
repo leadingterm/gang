@@ -56,6 +56,7 @@ use crate::setup::setup;
 use crate::skipped_pass::skipped_pass;
 use crate::stack::Stack;
 use crate::stale_scope::stale_scope;
+use crate::startup_hold::startup_hold;
 use crate::system::{ActionLimits, FleetLayout, Sandbox, SoftMemory, System, Variant};
 use crate::template::Transport;
 use crate::timeout::{action_timeout, exit_signals};
@@ -259,6 +260,9 @@ gang_types::string_enum! {
         PoolOom = "pool-oom",
         /// Sustained pool pressure kills and requeues only the furthest-over-reservation action.
         Pressure = "pressure",
+        /// A fleet whose new instances never start a worker is held at a falling pace, says why,
+        /// and recovers once a worker registers.
+        StartupHold = "startup-hold",
         /// A fleet with `min_instances = 0` keeps one worker with no build while a scheduled
         /// minimum is in force, and the scale-out carries cause `MINIMUM`. Gate two only.
         ScheduledMinimum = "scheduled-minimum",
@@ -296,7 +300,7 @@ impl Scenario {
             Self::Memory | Self::Revocation | Self::Builds => 23,
             Self::UnplaceableDisk | Self::InputRoot => 27,
             Self::Disk => 57,
-            Self::Fleets | Self::LeaderFailover => 75,
+            Self::Fleets | Self::LeaderFailover | Self::StartupHold => 75,
             Self::ActionTimeout => 49,
             Self::ActionTimeoutNoop => 43,
             Self::WorkerRenewal | Self::LaunchFailure => 34,
@@ -406,6 +410,7 @@ impl Scenario {
             | Self::LoginAcross
             | Self::DatabaseOutage
             | Self::Pressure
+            | Self::StartupHold
             | Self::PoolOom => Gate::Two,
         }
     }
@@ -478,6 +483,7 @@ struct RunContext<'a> {
 impl Scenario {
     /// The verdicts of this scenario on fresh deployments. This match is the only mapping from a
     /// scenario to its behaviour.
+    #[allow(clippy::too_many_lines)] // One flat arm per scenario.
     fn run(self, ctx: &RunContext<'_>) -> Vec<Check> {
         match self {
             Self::Lifecycle => lifecycle_checks(ctx),
@@ -514,6 +520,9 @@ impl Scenario {
             Self::Preemption => execution_checks(ctx, ExecutionScenario::Preemption),
             Self::WorkerRenewal => execution_checks(ctx, ExecutionScenario::WorkerRenewal),
             Self::Orphan => control_checks(self, ctx, ControlKnobs::ORPHAN, orphan),
+            Self::StartupHold => {
+                control_checks(self, ctx, ControlKnobs::STARTUP_HOLD, startup_hold)
+            }
             Self::ScheduledMinimum => scheduled_minimum_checks(ctx),
             Self::BurstFromZero
             | Self::ColdBurstFromZero
@@ -1895,6 +1904,7 @@ mod tests {
             Scenario::DatabaseOutage,
             Scenario::Builds,
             Scenario::FollowerBuilds,
+            Scenario::StartupHold,
             Scenario::ScheduledMinimum,
             Scenario::BurstFromZero,
             Scenario::QueuedBehindShortWork,

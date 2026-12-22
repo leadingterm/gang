@@ -125,6 +125,19 @@ impl ControlKnobs {
         ..Self::NONE
     };
 
+    /// The startup-hold scenario: one standing instance and no more, a pass every second, a boot
+    /// grace of [`BOOT_GRACE`](crate::startup_hold::BOOT_GRACE), a terminated worker killed one
+    /// second after `SIGTERM`, and launches that can be held so no worker registers.
+    pub const STARTUP_HOLD: Self = Self {
+        poll_interval: Some(Duration::from_secs(1)),
+        boot_grace: Some(crate::startup_hold::BOOT_GRACE),
+        min_instances: Some(1),
+        max_instances: Some(1),
+        terminate_grace: Some(Duration::from_secs(1)),
+        holdable_launches: true,
+        ..Self::NONE
+    };
+
     /// The drain-cancel scenario: at most one instance and none standing, a pass every two
     /// seconds, a worker idle for five seconds drains, and the action sample is refreshed every
     /// second, so an action queued while passes are skipped shows in the state. The scenario
@@ -266,9 +279,10 @@ impl ControlKnobs {
 
     /// Every preset a fleet or control scenario runs under; configuration parse tests draw from
     /// this list.
-    pub const PRESETS: [Self; 15] = [
+    pub const PRESETS: [Self; 16] = [
         Self::FLEETS,
         Self::ORPHAN,
+        Self::STARTUP_HOLD,
         Self::DRAIN_CANCEL,
         Self::SKIPPED_PASS,
         Self::LAUNCH_FAILURE,
