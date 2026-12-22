@@ -27,4 +27,8 @@ reset_root
 yq -i ".runs.steps += [$raw]" "$scratch/root/.github/actions/run-e2e/action.yml"
 if "$guard" --root "$scratch/root" >"$scratch/output" 2>&1; then fail "a raw download in an action was accepted"; fi
 grep -q 'run-e2e/action.yml: action:' "$scratch/output" || fail "the action was not named: $(cat "$scratch/output")"
+reset_root
+yq -i ".jobs.publish.steps += [$raw]" "$scratch/root/.github/workflows/release.yml"
+if "$guard" --root "$scratch/root" >"$scratch/output" 2>&1; then fail "a raw download in the release publish job was accepted"; fi
+grep -q 'release.yml: job publish:' "$scratch/output" || fail "the publish job was not named: $(cat "$scratch/output")"
 echo "check-artifact-downloads: every download goes through the local action"

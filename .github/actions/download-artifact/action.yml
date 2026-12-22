@@ -40,4 +40,4 @@ runs:
         ARTIFACT_NAME: ${{ inputs.name }}
         ARTIFACT_IDS: ${{ inputs.artifact-ids }}
         ARTIFACT_PATTERN: ${{ inputs.pattern }}
-      run: $GITHUB_WORKSPACE/tools/ci-download.sh 300
+      run: ${{ github.action_path }}/../../../tools/ci-download.sh 300
