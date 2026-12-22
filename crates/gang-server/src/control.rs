@@ -825,26 +825,47 @@ where
         }
     }
 
-    /// Records each instance whose removal for never registering committed, then tells the
-    /// reconciler, which counts it towards a strike. The lifecycle task holds them in memory, so a
-    /// leader that dies between the commit and this call loses one record; a failed record stays
-    /// pending for the next pass.
+    /// Tells the reconciler of each instance whose removal for never registering committed, once,
+    /// when it arrives from the lifecycle task: a strike is evidence about the fleet, not an audit
+    /// row, so an audit outage must not switch the hold off. Then records each one's event and
+    /// counts it; the lifecycle task holds them in memory, so a leader that dies between the commit
+    /// and this call loses one record, and a failed record stays pending for the next pass.
     async fn record_never_registered(&mut self, at: Timestamp) {
         let Some((lifecycle, _)) = &self.lifecycle else {
             return;
         };
+        let arrived = self.never_registered.len();
         lifecycle.take_never_registered(&mut self.never_registered);
-        let mut recorded = 0;
-        for failed in &self.never_registered {
+        for failed in &self.never_registered[arrived..] {
             let Some(fleet) = self
                 .configs
                 .iter()
                 .position(|config| config.policy.name == failed.incarnation.fleet)
             else {
+                continue;
+            };
+            self.reconciler.failed_start(
+                fleet,
+                FailedStart {
+                    instance: failed.incarnation.instance.clone(),
+                    instance_type: failed.instance_type.clone(),
+                    launched_at: failed.incarnation.launched_at,
+                    generation: failed.generation,
+                    cause: StartupCause::NeverRegistered,
+                },
+            );
+        }
+        let mut recorded = 0;
+        for failed in &self.never_registered {
+            let Some(config) = self
+                .configs
+                .iter()
+                .find(|config| config.policy.name == failed.incarnation.fleet)
+            else {
                 recorded += 1;
                 continue;
             };
-            let name = &self.configs[fleet].policy.name;
+            let name = &config.policy.name;
             let instance_type = failed
                 .instance_type
                 .as_ref()
@@ -878,16 +899,6 @@ where
                     KeyValue::new("fleet", name.to_string()),
                     KeyValue::new("instance_type", instance_type.to_owned()),
                 ],
-            );
-            self.reconciler.failed_start(
-                fleet,
-                FailedStart {
-                    instance: failed.incarnation.instance.clone(),
-                    instance_type: failed.instance_type.clone(),
-                    launched_at: failed.incarnation.launched_at,
-                    generation: failed.generation,
-                    cause: StartupCause::NeverRegistered,
-                },
             );
             recorded += 1;
         }
@@ -1785,106 +1796,241 @@ mod tests {
         }
     }
 
+    /// A fleet whose provisioner removes instances that never register, and the means to make one
+    /// instance fail that way.
+    struct Rig {
+        fleets: Fleets<gang_testkit::TestPlugins>,
+        clock: Arc<gang_clock::TestClock>,
+        provisioner: gang_testkit::FakeProvisioner,
+        scheduler: gang_testkit::FakeScheduler,
+        repository: gang_testkit::FakeRepository,
+        lifecycle: crate::worker_lifecycle::WorkerLifecycle,
+        _lease: gang_spi::Lease,
+        _keeper: gang_spi::Keeper,
+    }
+
+    const GRACE: NonZeroDuration = NonZeroDuration::from_secs(90);
+
+    impl Rig {
+        async fn new() -> gang_testkit::TestResult<Self> {
+            let clock = crate::test_support::clock_at(1_000_000);
+            let provisioner = gang_testkit::FakeProvisioner::default();
+            provisioner.set_registration_grace(GRACE);
+            let repository = gang_testkit::FakeRepository::default();
+            let (lifecycle, lease, keeper) =
+                crate::worker_lifecycle::tests::term(&repository, &clock, "leader").await?;
+            Ok(Self {
+                fleets: crate::test_support::fleets(),
+                clock,
+                provisioner,
+                scheduler: gang_testkit::FakeScheduler::new()?,
+                repository,
+                lifecycle,
+                _lease: lease,
+                _keeper: keeper,
+            })
+        }
+
+        fn control(&self) -> TestControl<'_> {
+            let (presence, _) = tokio::sync::watch::channel(None);
+            control(
+                &self.fleets,
+                &self.provisioner,
+                &self.scheduler,
+                &self.repository,
+                &self.clock,
+            )
+            .with_worker_lifecycle(&self.lifecycle, presence)
+        }
+
+        fn fleet() -> FleetName {
+            FleetName::try_new("example-fleet").expect("the test fleet name is valid")
+        }
+
+        /// The provider launches `instance` of `generation` under `target`; no worker registers;
+        /// after `registration_grace` the lifecycle commits its removal.
+        async fn never_registers(
+            &self,
+            control: &mut TestControl<'_>,
+            instance: &str,
+            (target, generation): (u64, gang_spi::InstanceGeneration),
+        ) -> gang_testkit::TestResult {
+            let id = InstanceId::try_new(instance)?;
+            // A launch follows the pass that bought it.
+            self.clock.advance(Duration::from_secs(1));
+            let supply = |instances: Vec<FleetInstance>| FleetSupply {
+                desired: u32::try_from(instances.len()).unwrap_or_default(),
+                target_generation: Some(
+                    [(
+                        Self::fleet().to_string(),
+                        gang_spi::LaunchTemplateVersion {
+                            id: "lt".to_owned(),
+                            version: target,
+                        },
+                    )]
+                    .into(),
+                ),
+                instances,
+                ..FleetSupply::default()
+            };
+            self.provisioner.set_supply(
+                &Self::fleet(),
+                supply(vec![FleetInstance {
+                    generation,
+                    id: id.clone(),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: self.clock.wall(),
+                    release_first: false,
+                }]),
+            );
+            control.pass().await;
+            self.clock.advance(GRACE.get());
+            let removed = self
+                .lifecycle
+                .recover(
+                    &self.repository,
+                    gang_spi::RecoveryMember {
+                        incarnation: gang_spi::FleetIncarnation {
+                            fleet: Self::fleet(),
+                            instance: id,
+                            launched_at: self.clock.wall() - GRACE.get(),
+                        },
+                        health: gang_spi::RecoveryHealth::Healthy,
+                        instance_type: Some(gang_types::InstanceType::try_new("r5d.4xlarge")?),
+                        generation,
+                    },
+                    self.clock.wall(),
+                    GRACE.get(),
+                    GRACE,
+                )
+                .await?;
+            assert_eq!(removed, Some(gang_spi::RemovalCause::NeverRegistered));
+            // The provider took the member out of its group, so the reconciler's own orphan rule
+            // never sees it: the removal is the only evidence.
+            self.provisioner
+                .set_supply(&Self::fleet(), supply(Vec::new()));
+            Ok(())
+        }
+    }
+
+    fn strikes_of(control: &TestControl<'_>) -> u32 {
+        control.passes[0]
+            .startup
+            .as_ref()
+            .map_or(0, |hold| hold.strikes)
+    }
+
     #[tokio::test]
     async fn a_failed_start_is_counted_once_with_the_labels_the_alarms_read()
     -> gang_testkit::TestResult {
-        let fleets = crate::test_support::fleets();
-        let clock = crate::test_support::clock_at(1_000_000);
-        let provisioner = gang_testkit::FakeProvisioner::default();
-        let scheduler = gang_testkit::FakeScheduler::new()?;
-        let repository = gang_testkit::FakeRepository::default();
-        let grace = NonZeroDuration::from_secs(90);
-        provisioner.set_registration_grace(grace);
-        let (lifecycle, _lease, _keeper) =
-            crate::worker_lifecycle::tests::term(&repository, &clock, "leader").await?;
-        let (presence, _) = tokio::sync::watch::channel(None);
-        let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock)
-            .with_worker_lifecycle(&lifecycle, presence);
+        let rig = Rig::new().await?;
+        let mut control = rig.control();
         let failures = Arc::new(Samples::default());
         let strikes = Arc::new(Samples::default());
         control.start_failures = Counter::new(failures.clone());
         control.startup_strikes = Gauge::new(strikes.clone());
-        let name = fleets.iter().next().ok_or("one fleet")?.policy.name.clone();
-        let fleet_label = KeyValue::new("fleet", name.to_string());
+        let fleet_label = KeyValue::new("fleet", Rig::fleet().to_string());
+        let current = (1, gang_spi::InstanceGeneration::Current);
 
-        let never_registered = async |control: &mut TestControl<'_>, instance: &str| {
-            let id = InstanceId::try_new(instance)?;
-            provisioner.set_supply(
-                &name,
-                FleetSupply {
-                    desired: 1,
-                    instances: vec![FleetInstance {
-                        generation: gang_spi::InstanceGeneration::Unknown,
-                        id: id.clone(),
-                        lifecycle: InstanceLifecycle::InService,
-                        launched_at: clock.wall(),
-                        release_first: false,
-                    }],
-                    ..FleetSupply::default()
-                },
-            );
-            control.pass().await;
-            clock.advance(grace.get());
-            let removed = lifecycle
-                .recover(
-                    &repository,
-                    gang_spi::RecoveryMember {
-                        incarnation: gang_spi::FleetIncarnation {
-                            fleet: name.clone(),
-                            instance: id,
-                            launched_at: clock.wall() - grace.get(),
-                        },
-                        health: gang_spi::RecoveryHealth::Healthy,
-                        instance_type: Some(gang_types::InstanceType::try_new("r5d.4xlarge")?),
-                        generation: gang_spi::InstanceGeneration::Unknown,
-                    },
-                    clock.wall(),
-                    grace.get(),
-                    grace,
-                )
-                .await?;
-            assert_eq!(removed, Some(gang_spi::RemovalCause::NeverRegistered));
-            gang_testkit::TestResult::Ok(())
-        };
-
-        // The audit write fails: the removal stays pending, nothing is counted, and the next pass
+        // The audit write fails: nothing is counted, the removal stays pending, and the next pass
         // that can write records and counts it once.
-        never_registered(&mut control, "boot-0").await?;
-        repository.fail_scaling_events(true);
+        rig.never_registers(&mut control, "boot-0", current).await?;
+        rig.repository.fail_scaling_events(true);
         control.pass().await;
         assert!(failures.0.lock().is_empty(), "{:?}", failures.0.lock());
-        repository.fail_scaling_events(false);
+        rig.repository.fail_scaling_events(false);
         control.pass().await;
         control.pass().await;
-        let instance_label = KeyValue::new("instance_type", "r5d.4xlarge");
         assert_eq!(
             *failures.0.lock(),
-            [(1, vec![fleet_label.clone(), instance_label])],
+            [(
+                1,
+                vec![
+                    fleet_label.clone(),
+                    KeyValue::new("instance_type", "r5d.4xlarge")
+                ]
+            )],
             "one failed start, counted once"
         );
-        let exited = repository
+        let exited: Vec<_> = rig
+            .repository
             .scaling_events()
-            .iter()
-            .filter(|event| matches!(event.kind, ScalingEventKind::ExitedEarly { .. }))
-            .count();
-        assert_eq!(exited, 1);
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                ScalingEventKind::ExitedEarly { failure, .. } => Some(failure),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exited.len(), 1, "{exited:?}");
         assert!(
-            repository.scaling_events().iter().any(|event| matches!(
-                &event.kind,
-                ScalingEventKind::ExitedEarly { failure, .. }
-                    if failure.contains("registration_grace") && failure.contains("r5d.4xlarge")
-            )),
-            "the event names the instance type and the grace"
+            exited[0].contains("registration_grace") && exited[0].contains("r5d.4xlarge"),
+            "the event names the instance type and the grace: {exited:?}"
         );
 
-        clock.advance(Duration::from_secs(1));
-        never_registered(&mut control, "boot-1").await?;
+        rig.never_registers(&mut control, "boot-1", current).await?;
         control.pass().await;
-        let last = strikes.0.lock().last().cloned();
         assert_eq!(
-            last,
+            strikes.0.lock().last().cloned(),
             Some((2, vec![fleet_label])),
             "the gauge reports the strikes of the fleet"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_audit_outage_does_not_switch_the_hold_off() -> gang_testkit::TestResult {
+        let rig = Rig::new().await?;
+        let mut control = rig.control();
+        let failures = Arc::new(Samples::default());
+        control.start_failures = Counter::new(failures.clone());
+        rig.repository.fail_scaling_events(true);
+        let current = (1, gang_spi::InstanceGeneration::Current);
+        for (round, instance) in ["boot-0", "boot-1"].into_iter().enumerate() {
+            rig.never_registers(&mut control, instance, current).await?;
+            control.pass().await;
+            assert_eq!(
+                strikes_of(&control),
+                if round == 0 { 0 } else { 2 },
+                "the second failed attempt holds the fleet while no audit row can be written"
+            );
+        }
+        assert!(failures.0.lock().is_empty(), "no write, no count");
+        rig.repository.fail_scaling_events(false);
+        control.pass().await;
+        control.pass().await;
+        assert_eq!(
+            failures.0.lock().len(),
+            2,
+            "both counted once when writes return"
+        );
+        assert_eq!(strikes_of(&control), 2, "the retried reports add no strike");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_instance_known_to_run_the_target_strikes() -> gang_testkit::TestResult {
+        use gang_spi::InstanceGeneration::{Current, Stale, Unknown};
+        let rig = Rig::new().await?;
+        let mut control = rig.control();
+        for (round, generation) in [Stale, Unknown, Stale, Unknown].into_iter().enumerate() {
+            rig.never_registers(&mut control, &format!("odd-{round}"), (2, generation))
+                .await?;
+            control.pass().await;
+        }
+        assert_eq!(
+            strikes_of(&control),
+            0,
+            "a Stale or Unknown instance strikes nothing"
+        );
+        for (round, generation) in [Current, Current].into_iter().enumerate() {
+            rig.never_registers(&mut control, &format!("even-{round}"), (2, generation))
+                .await?;
+            control.pass().await;
+        }
+        assert_eq!(
+            strikes_of(&control),
+            2,
+            "a Current instance strikes the target"
         );
         Ok(())
     }
