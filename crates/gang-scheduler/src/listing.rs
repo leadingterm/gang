@@ -54,10 +54,14 @@ pub fn fill_actions(
     into.truncated_running =
         u64::try_from(total_running.saturating_sub(limits.running)).unwrap_or(u64::MAX);
     for (op, reservation, worker, started) in running_rows.into_iter().take(limits.running) {
+        let waiting = op.watchers.builds();
+        let truncated_waiters = waiting.len().saturating_sub(limits.waiters);
         into.running.push(RunningActionView {
             info: action_info(op, reservation),
             worker,
             started,
+            waiters: waiting.take(limits.waiters).collect(),
+            truncated_waiters: u32::try_from(truncated_waiters).unwrap_or(u32::MAX),
         });
     }
     fill_queued_actions(limits.queued, operations, queue, into);
@@ -314,6 +318,7 @@ mod tests {
             ListingLimits {
                 running: 1,
                 queued: 2,
+                waiters: 4,
             },
             &ops,
             &queue,
@@ -330,6 +335,12 @@ mod tests {
         assert_eq!(view.running[0].info.target, "//pkg:target");
         assert_eq!(view.running[0].info.mnemonic, "Link");
         assert!(view.running[0].info.learned_reservation.is_some());
+        assert_eq!(
+            view.running[0].waiters,
+            ["12rsfjsg79g6h7f3".parse::<BuildId>().expect("build")],
+            "the submitter's stream waits on its running action"
+        );
+        assert_eq!(view.running[0].truncated_waiters, 0);
         assert_eq!(
             view.running[0].info.reservation, placed_reservation,
             "a running action shows its attempt's reservation"

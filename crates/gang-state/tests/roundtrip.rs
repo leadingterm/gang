@@ -218,6 +218,8 @@ fn running(slot: usize, priority: i32) -> Result<RunningAction, Box<dyn Error>> 
         target: "//pkg:target".to_owned(),
         mnemonic: "GoCompile".to_owned(),
         start_time: timestamped(1),
+        waiters: Vec::new(),
+        waiters_truncated: 0,
         priority,
         build: String::new(),
         reservation: None,
@@ -467,6 +469,10 @@ fn random_running(rng: &mut Rng, slot: usize) -> Result<RunningAction, Box<dyn E
 fn tweak_running(rng: &mut Rng, value: &mut RunningAction) {
     value.priority = i32::try_from(rng.small()).unwrap_or(0);
     value.digest = format!("{:02}/{}", rng.small() % 100, rng.small());
+    value.waiters = (0..rng.small() % 3)
+        .map(|index| format!("builds/b{index}"))
+        .collect();
+    value.waiters_truncated = rng.small() % 2;
 }
 
 /// Changes the contents of the fleets in place. The fleet set and its declaration order are fixed

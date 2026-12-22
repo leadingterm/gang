@@ -71,7 +71,7 @@ pub use actor::{
     ActorConfig, ClientMsg, CompletionPayload, ControlMsg, ControllerRuntime,
     DEFAULT_ASSIGN_INLINE_MAX, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_QUEUE_DEPTH,
     DEFAULT_WORKER_OUTBOUND_DEPTH, ExecuteSpec, InlineActionPayload, OperationWatch,
-    OperationWatchState, RegisteredWorker, WorkerMsg, WorkerOutbound, map_kill_reason,
+    OperationWatchState, RegisteredWorker, Waiter, WorkerMsg, WorkerOutbound, map_kill_reason,
     select_inline_payload,
 };
 pub use config::{EngineConfig, EngineConfigError};

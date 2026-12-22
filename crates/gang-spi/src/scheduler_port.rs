@@ -615,6 +615,8 @@ pub struct ListingLimits {
     pub running: usize,
     /// The most pending actions to return.
     pub queued: usize,
+    /// The most waiting builds to name on each running action.
+    pub waiters: usize,
 }
 
 /// The actions the scheduler holds, as [`SchedulerPort::actions`] reports them.
@@ -660,6 +662,12 @@ pub struct RunningActionView {
     pub worker: WorkerId,
     /// When the worker started the action.
     pub started: Timestamp,
+    /// The builds with a client stream attached to the action right now, in build order: the
+    /// first submitter while it still watches, and every build that joined the execution. At
+    /// most [`ListingLimits::waiters`] of them.
+    pub waiters: Vec<BuildId>,
+    /// The waiting builds left out of `waiters` by [`ListingLimits::waiters`].
+    pub truncated_waiters: u32,
 }
 
 /// Why an action remains pending.

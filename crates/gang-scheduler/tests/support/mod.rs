@@ -1139,10 +1139,10 @@ impl Sim {
         self.effects.clear();
         match self.rng.range(3) {
             0 => {
-                let _ = self.scheduler.watch(now, &name);
+                let _ = self.scheduler.watch(now, &name, None);
             }
             1 => {
-                self.scheduler.unwatch(now, key, &mut self.effects);
+                self.scheduler.unwatch(now, key, None, &mut self.effects);
             }
             _ => {
                 self.metrics.cancels += 1;
@@ -2225,6 +2225,7 @@ impl Sim {
             ListingLimits {
                 running: 2,
                 queued: 3,
+                waiters: 4,
             },
             &mut self.view,
         );
@@ -2287,6 +2288,7 @@ impl Sim {
             ListingLimits {
                 running: usize::MAX,
                 queued: usize::MAX,
+                waiters: usize::MAX,
             },
             &mut self.view,
         );

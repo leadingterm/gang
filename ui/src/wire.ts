@@ -1133,6 +1133,16 @@ mnemonic: string,
  */
 startTime: Timestamp, 
 /**
+ * The builds with a client stream attached to the action right now, `builds/{id}` in name
+ * order: the first submitter while it still waits, and every build that joined the
+ * execution. Absent when no attributed build waits. At most `max_listed_waiters` are listed.
+ */
+waiters?: Array<string>, 
+/**
+ * How many waiting builds `waiters` leaves out; absent when none.
+ */
+waitersTruncated?: number, 
+/**
  * The action's priority.
  */
 priority: number, 

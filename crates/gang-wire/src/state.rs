@@ -1192,6 +1192,51 @@ pub struct Truncated {
     pub queued: u32,
 }
 
+/// What a sample of the actions says about whether a build has an action executing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Executing {
+    /// A running action lists the build among its waiters.
+    Yes,
+    /// The sample is fresh and complete, and no running action lists the build.
+    No,
+    /// The sample is stale or incomplete, so it cannot show that the build is absent.
+    Unknown,
+}
+
+impl Actions {
+    /// Whether `build` (`builds/{id}`) has an action executing at `now` on the server's clock,
+    /// by the rule documented under "Running actions and the builds that wait on them".
+    #[must_use]
+    pub fn executing(&self, build: &str, now: Timestamp) -> Executing {
+        if now.saturating_duration_since(self.sample_time) > self.stale_after {
+            return Executing::Unknown;
+        }
+        if self
+            .running
+            .iter()
+            .any(|row| row.waiters.iter().any(|waiter| waiter == build))
+        {
+            return Executing::Yes;
+        }
+        let incomplete =
+            self.truncated.running > 0 || self.running.iter().any(|row| row.waiters_truncated > 0);
+        if incomplete {
+            Executing::Unknown
+        } else {
+            Executing::No
+        }
+    }
+}
+
+/// Whether `count` is zero, for fields that are absent when nothing was left out.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+const fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
 /// An action that is running on a worker, named `actions/{op}`.
 #[derive(
     gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS,
@@ -1219,6 +1264,16 @@ pub struct RunningAction {
     #[serde(with = "crate::time")]
     #[ts(type = "Timestamp")]
     pub start_time: Timestamp,
+    /// The builds with a client stream attached to the action right now, `builds/{id}` in name
+    /// order: the first submitter while it still waits, and every build that joined the
+    /// execution. Absent when no attributed build waits. At most `max_listed_waiters` are listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub waiters: Vec<String>,
+    /// How many waiting builds `waiters` leaves out; absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[ts(as = "Option<u32>", optional)]
+    pub waiters_truncated: u32,
     /// The action's priority.
     pub priority: i32,
     /// Resources reserved for this action, when reported by the scheduler.

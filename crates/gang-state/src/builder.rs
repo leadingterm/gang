@@ -1221,6 +1221,11 @@ fn fill_running(
             row.build.clear();
         }
         row.start_time = action.started;
+        refill(&mut row.waiters, action.waiters.iter(), |waiter, build| {
+            name::write_of::<name::Builds>(waiter, build);
+            true
+        });
+        row.waiters_truncated = action.truncated_waiters;
         row.priority = action.info.priority;
         row.reservation = Some(reservation(action.info.reservation));
         row.learned_reservation = action.info.learned_reservation.map(reservation);

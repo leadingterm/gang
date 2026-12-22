@@ -491,3 +491,84 @@ fn launch_failed_and_withdrawn_changes_round_trip_exact_json() -> Result<(), Box
     }
     Ok(())
 }
+
+#[test]
+fn running_action_waiters_round_trip_absent_and_present() -> Result<(), Box<dyn Error>> {
+    use gang_wire::RunningAction;
+
+    let mut running = RunningAction::default();
+    let absent = serde_json::to_value(&running)?;
+    assert!(absent.get("waiters").is_none());
+    assert!(absent.get("waitersTruncated").is_none());
+    assert_eq!(serde_json::from_value::<RunningAction>(absent)?, running);
+
+    running.waiters = vec!["builds/a".to_owned(), "builds/b".to_owned()];
+    running.waiters_truncated = 3;
+    let json = serde_json::to_value(&running)?;
+    assert_eq!(json["waiters"], serde_json::json!(["builds/a", "builds/b"]));
+    assert_eq!(json["waitersTruncated"], 3);
+    assert_eq!(serde_json::from_value::<RunningAction>(json)?, running);
+    Ok(())
+}
+
+/// The rule of `docs/API.md`, "Running actions and the builds that wait on them".
+#[test]
+fn a_build_is_executing_only_when_a_fresh_sample_names_it_and_unknown_when_it_cannot_say() {
+    use gang_wire::{Actions, Executing, QueuedAction, RunningAction, Truncated};
+
+    let at = |millis| gang_clock::Timestamp::from_unix_millis(millis);
+    let actions = |waiters: &[&str], waiters_truncated, truncated_running| Actions {
+        sample_time: at(10_000),
+        stale_after: std::time::Duration::from_secs(5),
+        running: vec![RunningAction {
+            build: "builds/first".to_owned(),
+            waiters: waiters.iter().map(|waiter| (*waiter).to_owned()).collect(),
+            waiters_truncated,
+            ..RunningAction::default()
+        }],
+        queued: vec![QueuedAction {
+            build: "builds/queued".to_owned(),
+            ..QueuedAction::default()
+        }],
+        truncated: Truncated {
+            running: truncated_running,
+            queued: 0,
+        },
+    };
+    let fresh = at(12_000);
+    let stale = at(15_001);
+
+    let complete = actions(&["builds/joiner"], 0, 0);
+    assert_eq!(complete.executing("builds/joiner", fresh), Executing::Yes);
+    assert_eq!(
+        complete.executing("builds/first", fresh),
+        Executing::No,
+        "the first submitter that left is only an attribution, not a waiter"
+    );
+    assert_eq!(complete.executing("builds/other", fresh), Executing::No);
+    assert_eq!(
+        complete.executing("builds/queued", fresh),
+        Executing::No,
+        "a queued action is not executing"
+    );
+    assert_eq!(
+        complete.executing("builds/joiner", at(15_000)),
+        Executing::Yes,
+        "a sample exactly staleAfter old is fresh"
+    );
+    assert_eq!(
+        complete.executing("builds/joiner", stale),
+        Executing::Unknown
+    );
+
+    let row_cut = actions(&["builds/joiner"], 2, 0);
+    assert_eq!(row_cut.executing("builds/joiner", fresh), Executing::Yes);
+    assert_eq!(row_cut.executing("builds/other", fresh), Executing::Unknown);
+
+    let list_cut = actions(&["builds/joiner"], 0, 1);
+    assert_eq!(list_cut.executing("builds/joiner", fresh), Executing::Yes);
+    assert_eq!(
+        list_cut.executing("builds/other", fresh),
+        Executing::Unknown
+    );
+}

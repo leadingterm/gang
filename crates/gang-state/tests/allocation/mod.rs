@@ -231,6 +231,8 @@ fn actions_sample() -> Result<ActionsSample, Box<dyn Error>> {
             },
             worker: worker_on(&instance_id(index)?)?,
             started: ts(5_000 + index),
+            waiters: vec!["12rsfjsg79g6h7f3".parse()?, "zzzzzzzzzzzzzzzz".parse()?],
+            truncated_waiters: 0,
         });
     }
     let mut queued = Vec::new();

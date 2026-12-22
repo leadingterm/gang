@@ -761,7 +761,7 @@ mod tests {
             )
             .expect("d3");
         timers.arm_attempt(k3, now(73).tick, now(363).tick);
-        ops.unwatch(op_cl, now(64).tick);
+        ops.unwatch(op_cl, None, now(64).tick);
         timers.arm(
             TimerSubject::ClientLess(op_cl),
             now(64).tick + client_timeout,

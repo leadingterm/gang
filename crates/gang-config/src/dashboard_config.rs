@@ -41,6 +41,9 @@ const DEFAULT_MAX_LISTED_RUNNING: usize = 2000;
 /// The default most queued entries listed in a snapshot: 200.
 const DEFAULT_MAX_LISTED_QUEUED: usize = 200;
 
+/// The default most waiting builds named on one running entry: 16.
+const DEFAULT_MAX_LISTED_WAITERS: usize = 16;
+
 /// The default interval between detail refreshes: ten seconds.
 const DEFAULT_DETAIL_INTERVAL: NonZeroDuration = NonZeroDuration::from_secs(10);
 
@@ -230,6 +233,8 @@ pub struct DashboardConfig {
     pub max_listed_running: usize,
     /// The most queued entries listed in a snapshot. Defaults to 200.
     pub max_listed_queued: usize,
+    /// The most waiting builds named on one running entry. Defaults to 16.
+    pub max_listed_waiters: usize,
     /// The interval between detail refreshes. Must be non-zero. Defaults to ten seconds.
     pub detail_interval: NonZeroDuration,
     /// The age after which an action is shown as stale. Must exceed `detail_interval`. Defaults
@@ -269,6 +274,7 @@ impl Default for DashboardConfig {
             history_step: DEFAULT_HISTORY_STEP,
             max_listed_running: DEFAULT_MAX_LISTED_RUNNING,
             max_listed_queued: DEFAULT_MAX_LISTED_QUEUED,
+            max_listed_waiters: DEFAULT_MAX_LISTED_WAITERS,
             detail_interval: DEFAULT_DETAIL_INTERVAL,
             actions_stale_after: None,
             login_ttl: DEFAULT_LOGIN_TTL,

@@ -306,6 +306,83 @@ pub struct NewOperation {
     pub initial_watchers: u32,
 }
 
+/// The client streams attached to one operation, each of them a watcher.
+///
+/// A stream that carries a build identity is counted under its build; a stream without one
+/// (`GetOperation`, an unattributed caller) is counted as anonymous. The total is derived from
+/// the two, so the count and the set of builds cannot disagree. The builds are bounded by the
+/// live streams, which `server.http2.max_connections` and `server.http2.max_concurrent_streams`
+/// bound; an operation nobody attributes holds no allocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watchers {
+    anonymous: u32,
+    /// The attached builds with their stream counts, sorted by build, none zero.
+    builds: Vec<(BuildId, u32)>,
+}
+
+impl Watchers {
+    /// `count` streams of `build`, or anonymous ones when `build` is `None`.
+    fn new(count: u32, build: Option<BuildId>) -> Self {
+        let mut watchers = Self::default();
+        watchers.attach(build, count);
+        watchers
+    }
+
+    /// The number of attached streams.
+    #[must_use]
+    pub fn count(&self) -> u32 {
+        self.builds
+            .iter()
+            .fold(self.anonymous, |total, (_, streams)| {
+                total.saturating_add(*streams)
+            })
+    }
+
+    /// The distinct builds with an attached stream, in build order.
+    pub fn builds(&self) -> impl ExactSizeIterator<Item = BuildId> + '_ {
+        self.builds.iter().map(|(build, _)| *build)
+    }
+
+    fn attach(&mut self, build: Option<BuildId>, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let Some(build) = build else {
+            self.anonymous = self.anonymous.saturating_add(count);
+            return;
+        };
+        match self.builds.binary_search_by_key(&build, |(held, _)| *held) {
+            Ok(index) => {
+                let streams = &mut self.builds[index].1;
+                *streams = streams.saturating_add(count);
+            }
+            Err(index) => self.builds.insert(index, (build, count)),
+        }
+    }
+
+    /// Whether no stream is attached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.anonymous == 0 && self.builds.is_empty()
+    }
+
+    /// Detaches one stream of `build`, or an anonymous one when `build` is `None`. A build with no
+    /// stream attached detaches nothing.
+    fn detach(&mut self, build: Option<BuildId>) {
+        let Some(build) = build else {
+            self.anonymous = self.anonymous.saturating_sub(1);
+            return;
+        };
+        let Ok(index) = self.builds.binary_search_by_key(&build, |(held, _)| *held) else {
+            return;
+        };
+        self.builds[index].1 -= 1;
+        if self.builds[index].1 == 0 {
+            self.builds.remove(index);
+        }
+    }
+}
+
 /// An admitted operation tracked by the scheduler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operation {
@@ -348,8 +425,8 @@ pub struct Operation {
     pub(crate) unserved_since: Option<Tick>,
     /// Current lifecycle stage.
     pub stage: OperationStage,
-    /// Number of active client streams watching this operation.
-    pub watchers: u32,
+    /// The active client streams watching this operation.
+    pub watchers: Watchers,
     /// Monotonic tick when `watchers` dropped to zero while non-terminal.
     pub client_less_since: Option<Tick>,
     /// Instant the operation was first admitted; ages priority and the backfill head wait.
@@ -595,6 +672,7 @@ impl Operations {
                 existing_key,
                 spec.name,
                 spec.priority,
+                spec.build,
                 spec.initial_watchers,
                 queue,
             );
@@ -631,7 +709,7 @@ impl Operations {
             learned_reservation: spec.learned_reservation,
             unserved_since: None,
             stage: OperationStage::Queued,
-            watchers: spec.initial_watchers,
+            watchers: Watchers::new(spec.initial_watchers, spec.build),
             client_less_since,
             queued_since: now,
             queued_at: now,
@@ -668,6 +746,7 @@ impl Operations {
         key: OperationKey,
         joiner: OperationName,
         incoming_priority: i32,
+        incoming_build: Option<BuildId>,
         incoming_watchers: u32,
         queue: &mut OperationQueue,
     ) -> AdmitOutcome {
@@ -676,7 +755,7 @@ impl Operations {
         };
 
         if incoming_watchers > 0 {
-            op.watchers = op.watchers.saturating_add(incoming_watchers);
+            op.watchers.attach(incoming_build, incoming_watchers);
             op.client_less_since = None;
         }
 
@@ -702,39 +781,51 @@ impl Operations {
         }
     }
 
-    /// Attaches a watcher to `key`, clearing any pending client-less deadline.
+    /// Attaches a watcher of `build` to `key`, clearing any pending client-less deadline.
     ///
     /// Returns the updated watcher count, or `None` when `key` is invalid.
-    pub fn watch(&mut self, key: OperationKey) -> Option<u32> {
+    pub fn watch(&mut self, key: OperationKey, build: Option<BuildId>) -> Option<u32> {
         let op = self.get_mut(key)?;
-        op.watchers = op.watchers.saturating_add(1);
+        op.watchers.attach(build, 1);
         op.client_less_since = None;
-        Some(op.watchers)
+        Some(op.watchers.count())
     }
 
-    /// Attaches a watcher by [`OperationName`], returning its [`OperationKey`] when found.
-    pub fn watch_by_name(&mut self, name: &OperationName) -> Option<OperationKey> {
+    /// Attaches a watcher of `build` by [`OperationName`], returning its [`OperationKey`] when
+    /// found.
+    pub fn watch_by_name(
+        &mut self,
+        name: &OperationName,
+        build: Option<BuildId>,
+    ) -> Option<OperationKey> {
         let key = self.lookup_name(name)?;
-        self.watch(key)?;
+        self.watch(key, build)?;
         Some(key)
     }
 
-    /// Detaches one watcher from `key`.
+    /// Detaches one watcher of `build` from `key`.
     ///
-    /// When `watchers` reaches zero on a non-terminal operation, `client_less_since` is stamped
-    /// with `now`.
-    pub fn unwatch(&mut self, key: OperationKey, now: Tick) -> Option<UnwatchResult> {
+    /// When no watcher remains on a non-terminal operation, `client_less_since` is stamped with
+    /// `now`.
+    pub fn unwatch(
+        &mut self,
+        key: OperationKey,
+        build: Option<BuildId>,
+        now: Tick,
+    ) -> Option<UnwatchResult> {
         let op = self.get_mut(key)?;
-        op.watchers = op.watchers.saturating_sub(1);
-        let became_client_less =
-            if op.watchers == 0 && !op.stage.is_terminal() && op.client_less_since.is_none() {
-                op.client_less_since = Some(now);
-                true
-            } else {
-                false
-            };
+        op.watchers.detach(build);
+        let became_client_less = if op.watchers.is_empty()
+            && !op.stage.is_terminal()
+            && op.client_less_since.is_none()
+        {
+            op.client_less_since = Some(now);
+            true
+        } else {
+            false
+        };
         Some(UnwatchResult {
-            watchers: op.watchers,
+            watchers: op.watchers.count(),
             became_client_less,
         })
     }
@@ -747,7 +838,7 @@ impl Operations {
             return false;
         };
         !op.stage.is_terminal()
-            && op.watchers == 0
+            && op.watchers.is_empty()
             && op
                 .client_less_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= timeout)
@@ -970,6 +1061,97 @@ impl Operations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build(id: &str) -> BuildId {
+        id.parse().expect("build id")
+    }
+
+    #[test]
+    fn watchers_count_streams_and_list_each_attached_build_once_in_order() {
+        let (b, a) = (build("zzzzzzzzzzzzzzzz"), build("12rsfjsg79g6h7f3"));
+        let mut watchers = Watchers::new(1, Some(b));
+        watchers.attach(Some(a), 1);
+        watchers.attach(Some(b), 1);
+        watchers.attach(None, 1);
+
+        assert_eq!(watchers.count(), 4);
+        assert_eq!(watchers.builds().collect::<Vec<_>>(), [a, b]);
+
+        watchers.detach(Some(b));
+        assert_eq!(
+            watchers.builds().collect::<Vec<_>>(),
+            [a, b],
+            "b keeps a stream"
+        );
+        watchers.detach(Some(b));
+        assert_eq!(watchers.builds().collect::<Vec<_>>(), [a]);
+        watchers.detach(Some(b));
+        assert_eq!(
+            watchers.count(),
+            2,
+            "a build without a stream detaches nothing"
+        );
+        watchers.detach(Some(a));
+        watchers.detach(None);
+        assert!(watchers.is_empty());
+        watchers.detach(None);
+        assert!(watchers.is_empty(), "detaching never underflows");
+    }
+
+    #[test]
+    fn reattaching_a_build_reuses_the_held_storage() {
+        let id = build("12rsfjsg79g6h7f3");
+        let mut watchers = Watchers::new(1, Some(id));
+        let held = watchers.builds.capacity();
+        for _ in 0..100 {
+            watchers.detach(Some(id));
+            watchers.attach(Some(id), 1);
+        }
+        assert_eq!(
+            watchers.builds.capacity(),
+            held,
+            "no allocation per retried stream"
+        );
+        assert!(
+            Watchers::default().builds.capacity() == 0,
+            "no waiter holds no allocation"
+        );
+    }
+
+    #[test]
+    fn a_joining_request_waits_under_its_own_build() {
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let (first, joiner) = (build("12rsfjsg79g6h7f3"), build("zzzzzzzzzzzzzzzz"));
+        let mut spec = new_op("operations/1", b"a", 100);
+        spec.build = Some(first);
+        let AdmitOutcome::Inserted { key, .. } = ops.admit(spec, now(1), &mut queue) else {
+            panic!("expected insert");
+        };
+        let mut join = new_op("operations/1-join", b"a", 100);
+        join.build = Some(joiner);
+        assert!(matches!(
+            ops.admit(join, now(2), &mut queue),
+            AdmitOutcome::Deduplicated { .. }
+        ));
+
+        let op = ops.get(key).expect("operation");
+        assert_eq!(
+            op.build,
+            Some(first),
+            "the first submitter stays the attribution"
+        );
+        assert_eq!(op.watchers.builds().collect::<Vec<_>>(), [first, joiner]);
+
+        ops.unwatch(key, Some(first), now(3).tick);
+        let op = ops.get(key).expect("operation");
+        assert_eq!(op.build, Some(first));
+        assert_eq!(op.watchers.builds().collect::<Vec<_>>(), [joiner]);
+        assert!(
+            op.client_less_since.is_none(),
+            "the joiner keeps the action alive"
+        );
+    }
 
     #[test]
     fn forgetting_terminal_entries_does_not_evict_active_operations() {
@@ -1212,7 +1394,7 @@ mod tests {
         );
         let second_op = ops.get(second).expect("second exists");
         assert_eq!(second_op.seq, 2);
-        assert_eq!(second_op.watchers, 2);
+        assert_eq!(second_op.watchers.count(), 2);
         assert_eq!(second_op.priority, 100);
         assert_eq!(second_op.cpu_weight, CpuWeight::INTERACTIVE);
 
@@ -1231,7 +1413,7 @@ mod tests {
                 cpu_weight: CpuWeight::INTERACTIVE,
             }
         );
-        assert_eq!(ops.get(second).expect("exists").watchers, 3);
+        assert_eq!(ops.get(second).expect("exists").watchers.count(), 3);
 
         // Higher incoming priority promotes to Gate tier (1000).
         let gate = ops.admit(new_op("operations/2-gate", b"b", 250), now(6), &mut queue);
@@ -1323,14 +1505,14 @@ mod tests {
 
         // Detach watcher at t=20s.
         assert_eq!(
-            ops.unwatch(queued_k, now(20).tick),
+            ops.unwatch(queued_k, None, now(20).tick),
             Some(UnwatchResult {
                 watchers: 0,
                 became_client_less: true,
             })
         );
         assert_eq!(
-            ops.unwatch(running_k, now(20).tick),
+            ops.unwatch(running_k, None, now(20).tick),
             Some(UnwatchResult {
                 watchers: 0,
                 became_client_less: true,
@@ -1348,14 +1530,14 @@ mod tests {
         );
 
         // Re-watching cancels the client-less timer.
-        assert_eq!(ops.watch(queued_k), Some(1));
+        assert_eq!(ops.watch(queued_k, None), Some(1));
         assert_eq!(
             ops.try_expire_client_less(queued_k, now(100).tick, timeout, &mut queue),
             None
         );
 
         // Unwatch again at t=100s, expire at t=160s.
-        ops.unwatch(queued_k, now(100).tick);
+        ops.unwatch(queued_k, None, now(100).tick);
         let q_expired = ops
             .try_expire_client_less(queued_k, now(160).tick, timeout, &mut queue)
             .expect("queued expires");

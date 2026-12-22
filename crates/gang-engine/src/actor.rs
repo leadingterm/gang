@@ -38,7 +38,7 @@ use gang_spi::{
     RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
-    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
+    ActionResources, AttemptId, BuildId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
     Identity, InstanceId, NonZeroDuration, OperationId, OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
@@ -297,6 +297,16 @@ impl OperationWatchState {
     }
 }
 
+/// A client stream attached to an operation: the build the scheduler counts it under, and the
+/// origin named in the log when it leaves.
+#[derive(Debug, Clone, Default)]
+pub struct Waiter {
+    /// The build the scheduler counts the stream under.
+    pub build: Option<BuildId>,
+    /// The origin of the client, if it had one.
+    pub origin: Option<Arc<Origin>>,
+}
+
 /// Active client subscription to an operation's lifecycle updates (`§5.10`).
 ///
 /// Backed by a lag-safe `tokio::sync::watch` channel so the scheduler actor never blocks on slow
@@ -309,8 +319,8 @@ pub struct OperationWatch {
     action_digest: Digest,
     receiver: watch::Receiver<OperationWatchState>,
     client_tx: mpsc::Sender<ClientMsg>,
-    /// The origin of the client that submitted or joined the operation, named when it leaves.
-    waiter: Option<Arc<Origin>>,
+    /// The client that submitted or joined the operation, detached again when it leaves.
+    waiter: Waiter,
     unwatched: bool,
 }
 
@@ -321,7 +331,7 @@ impl OperationWatch {
         action_digest: Digest,
         receiver: watch::Receiver<OperationWatchState>,
         client_tx: mpsc::Sender<ClientMsg>,
-        waiter: Option<Arc<Origin>>,
+        waiter: Waiter,
         track_watcher: bool,
     ) -> Self {
         Self {
@@ -384,7 +394,7 @@ impl OperationWatch {
                 .client_tx
                 .send(ClientMsg::Unwatch {
                     operation: self.key,
-                    waiter: self.waiter.take(),
+                    waiter: std::mem::take(&mut self.waiter),
                 })
                 .await;
         }
@@ -399,7 +409,7 @@ impl Drop for OperationWatch {
         self.unwatched = true;
         let msg = ClientMsg::Unwatch {
             operation: self.key,
-            waiter: self.waiter.take(),
+            waiter: std::mem::take(&mut self.waiter),
         };
         if let Err(mpsc::error::TrySendError::Full(msg)) = self.client_tx.try_send(msg)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -597,6 +607,8 @@ pub enum ClientMsg {
     Watch {
         /// Canonical `REAPI` operation resource name.
         operation: OperationName,
+        /// The origin of the client that attaches, if it has one.
+        origin: Option<Origin>,
         /// Reply channel delivering an [`OperationWatch`], or `None` if unknown.
         reply: oneshot::Sender<Option<OperationWatch>>,
     },
@@ -604,8 +616,8 @@ pub enum ClientMsg {
     Unwatch {
         /// Target operation handle.
         operation: OperationKey,
-        /// The origin of the client that stopped watching, if it had one.
-        waiter: Option<Arc<Origin>>,
+        /// The client that stopped watching.
+        waiter: Waiter,
     },
     /// Cancel an operation immediately, dequeuing or emitting `Kill(Cancelled)`.
     Cancel {
@@ -1660,13 +1672,18 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 let _ = reply.send(self.operation_attribution(id).cloned());
             }
             ClientMsg::Execute { spec, reply } => self.handle_execute(now, *spec, reply),
-            ClientMsg::Watch { operation, reply } => {
-                let watch = self.handle_watch(now, &operation);
+            ClientMsg::Watch {
+                operation,
+                origin,
+                reply,
+            } => {
+                let watch = self.handle_watch(now, &operation, origin);
                 let _ = reply.send(watch);
             }
             ClientMsg::Unwatch { operation, waiter } => {
-                self.scheduler.unwatch(now, operation, &mut self.effects);
-                self.log_watcher_left(operation, waiter.as_deref());
+                self.scheduler
+                    .unwatch(now, operation, waiter.build, &mut self.effects);
+                self.log_watcher_left(operation, waiter.origin.as_deref());
                 self.drain_effects(now);
             }
             ClientMsg::Cancel { operation, reply } => {
@@ -1700,6 +1717,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
         };
         let platform = request.platform_properties.clone();
         let track_watcher = request.initial_watchers > 0;
+        let build = request.build;
         match self.scheduler.admit(now, request, &mut self.effects) {
             Ok(admission) => {
                 let key = admission.operation();
@@ -1751,7 +1769,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                     action_digest,
                     receiver,
                     self.client_tx.clone(),
-                    origin,
+                    Waiter { build, origin },
                     track_watcher,
                 );
                 let _ = reply.send(Ok(watch));
@@ -1779,19 +1797,26 @@ impl<C: Clock + 'static> ControllerActor<C> {
         Ok(id)
     }
 
-    fn handle_watch(&mut self, now: Now, operation: &OperationName) -> Option<OperationWatch> {
+    fn handle_watch(
+        &mut self,
+        now: Now,
+        operation: &OperationName,
+        origin: Option<Origin>,
+    ) -> Option<OperationWatch> {
         if let Some(key) = self.scheduler.operations().lookup_name(operation)
             && let Some(tx) = self.op_watches.get(&key)
         {
             let action_digest = self.scheduler.operations().get(key)?.action_digest;
-            self.scheduler.watch(now, operation)?;
+            let origin = origin.map(Arc::new);
+            let build = origin.as_deref().map(|origin| origin.build.id());
+            self.scheduler.watch(now, operation, build)?;
             return Some(OperationWatch::new(
                 key,
                 operation.clone(),
                 action_digest,
                 tx.subscribe(),
                 self.client_tx.clone(),
-                None,
+                Waiter { build, origin },
                 true,
             ));
         }
@@ -1813,7 +1838,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
             retained.attribution.action_digest,
             rx,
             self.client_tx.clone(),
-            None,
+            Waiter::default(),
             false,
         ))
     }
@@ -2543,7 +2568,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 "execute joined a live operation",
                 joiner = %joiner,
                 joiner_invocation = invocation(origin),
-                watchers = op.watchers
+                watchers = op.watchers.count()
             );
             return;
         }
@@ -2660,7 +2685,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
             "a client stopped watching",
             waiter = invocation(waiter),
             release,
-            watchers = op.watchers
+            watchers = op.watchers.count()
         );
     }
 
@@ -3085,7 +3110,11 @@ mod tests {
             "expiration must release inline protos"
         );
         let replay = actor
-            .handle_watch(actor.now(), &test_operation_name("operations/expired"))
+            .handle_watch(
+                actor.now(),
+                &test_operation_name("operations/expired"),
+                None,
+            )
             .expect("retained cancellation");
         assert_eq!(
             replay.current().update,
@@ -3104,12 +3133,16 @@ mod tests {
         actor.drain_effects(actor.now());
         let live = execute(&mut actor, "operations/live");
         let live_watch = actor
-            .handle_watch(actor.now(), live.name())
+            .handle_watch(actor.now(), live.name(), None)
             .expect("live subscription");
         let after_old_window = Duration::from_secs(61);
         actor.clock.advance(after_old_window);
         actor.advance_due_timers(actor.now());
-        assert!(actor.handle_watch(actor.now(), terminal.name()).is_some());
+        assert!(
+            actor
+                .handle_watch(actor.now(), terminal.name(), None)
+                .is_some()
+        );
         assert!(attribution(&actor, terminal.name()).is_some());
         actor.clock.advance(
             actor
@@ -3122,7 +3155,11 @@ mod tests {
         );
         actor.advance_due_timers(actor.now());
 
-        assert!(actor.handle_watch(actor.now(), terminal.name()).is_none());
+        assert!(
+            actor
+                .handle_watch(actor.now(), terminal.name(), None)
+                .is_none()
+        );
         assert!(attribution(&actor, terminal.name()).is_none());
         assert_eq!(live_watch.current().update, OperationUpdate::Queued);
         assert!(attribution(&actor, live.name()).is_some());
@@ -3161,12 +3198,12 @@ mod tests {
         }
         assert_eq!(metrics.bytes(), budget);
         let evicted = test_operation_name("operations/first1");
-        assert!(actor.handle_watch(actor.now(), &evicted).is_none());
+        assert!(actor.handle_watch(actor.now(), &evicted, None).is_none());
         assert!(attribution(&actor, &evicted).is_none());
         assert_eq!(metrics.evictions("budget"), 1);
         for name in ["operations/second", "operations/third3"] {
             let watch = actor
-                .handle_watch(actor.now(), &test_operation_name(name))
+                .handle_watch(actor.now(), &test_operation_name(name), None)
                 .expect("retained operation");
             assert_eq!(
                 watch.current().update,
@@ -3210,9 +3247,17 @@ mod tests {
         actor.notify_watchers(actor.now(), oversized.key(), failure.clone());
 
         assert_eq!(oversized.current().update, failure);
-        assert!(actor.handle_watch(actor.now(), oversized.name()).is_none());
+        assert!(
+            actor
+                .handle_watch(actor.now(), oversized.name(), None)
+                .is_none()
+        );
         assert!(attribution(&actor, oversized.name()).is_none());
-        assert!(actor.handle_watch(actor.now(), retained.name()).is_some());
+        assert!(
+            actor
+                .handle_watch(actor.now(), retained.name(), None)
+                .is_some()
+        );
         assert!(attribution(&actor, retained.name()).is_some());
         assert_eq!(metrics.bytes(), before);
         assert!(metrics.bytes() <= budget);
@@ -4382,7 +4427,7 @@ mod tests {
         assert!(!attribution.contains(&failure.message));
         assert!(!attribution.contains(&failure.details[0].type_url));
         let replay = actor
-            .handle_watch(actor.now(), watch.name())
+            .handle_watch(actor.now(), watch.name(), None)
             .expect("retained replay");
         assert_eq!(
             replay.current().update,
@@ -4451,7 +4496,7 @@ mod tests {
         assert_eq!(after.attempts[0].input_fetch, Some(input_fetch));
         assert_eq!(metrics.bytes(), charged);
         let replay = actor
-            .handle_watch(actor.now(), watch.name())
+            .handle_watch(actor.now(), watch.name(), None)
             .expect("retained replay");
         assert_eq!(
             replay.current().update,
