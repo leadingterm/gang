@@ -2042,6 +2042,60 @@ mod tests {
     }
 
     #[test]
+    fn the_hold_limit_is_two_fifths_of_the_drainable_workers_rounded_up() {
+        for (workers, limit) in [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 3),
+            (12, 5),
+            (13, 6),
+            (24, 10),
+            (50, 20),
+        ] {
+            let (fleet, _) = PinFleet::new(workers);
+            assert_eq!(
+                fleet_hold_limit(0, &fleet.workers),
+                limit,
+                "{workers} drainable workers"
+            );
+        }
+    }
+
+    /// Two of six workers start draining while three heads hold: the limit falls from 3 to 2, and
+    /// the youngest hold, the third head's, is the one released; the older two keep their workers.
+    #[test]
+    fn a_fleet_that_shrinks_from_six_to_four_workers_releases_its_youngest_hold() {
+        let (mut fleet, keys) = PinFleet::new(6);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        let (first, _) = fleet.hold(100, resources(6_000, 1, 1));
+        let others = [100, 100].map(|priority| fleet.admit(priority, resources(6_000, 1, 1)));
+        fleet.at = now(31);
+        for entry in others {
+            assert!(fleet.place(entry).is_none());
+        }
+        let heads = [first, others[0], others[1]];
+        assert_eq!(
+            heads.map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1]), Some(keys[2])],
+            "three holds at a limit of three"
+        );
+        assert!(fleet.workers.set_controller_draining(keys[4], true));
+        assert!(fleet.workers.set_controller_draining(keys[5], true));
+        assert_eq!(fleet_hold_limit(0, &fleet.workers), 2);
+        refresh_headroom(&mut fleet.queue, &fleet.ops, &fleet.workers);
+        assert_eq!(
+            heads.map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1]), None],
+            "the youngest hold gives way to the smaller limit"
+        );
+    }
+
+    #[test]
     fn a_tier_first_hold_evicts_another_tier_extra_hold() {
         let (mut fleet, keys) = PinFleet::new(6);
         for (worker, runtime) in keys.iter().zip([100, 200, 300, 400, 500, 600]) {

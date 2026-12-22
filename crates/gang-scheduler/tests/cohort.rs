@@ -5,7 +5,10 @@
 mod support;
 
 use gang_scheduler::PriorityTier;
-use support::{DRAIN_FILLERS, DrainFleet, SHARD_MS, SHORT_BACKLOG_MS, drain_order, filler_ms};
+use support::{DRAIN_FILLERS, DrainFleet, SHARD_MS, drain_order, filler_ms};
+
+/// How much later than the two-wave bound the last shard may start with the hold limit of 6.
+const LAST_SHARD_SLACK_MS: u64 = 60_000;
 
 /// Interactive core-seconds the shard cohort scenario completes by the end of the first wave
 /// (1,260 s) and of the second (1,860 s) with at most one hold per priority tier, the rule this
@@ -18,10 +21,10 @@ const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: [u64; 2] = [15_360, 43_200];
 /// Interactive hold within that share.
 /// Interactive keeps a measured floor of its throughput under one hold per tier through each
 /// wave and finishes all of its work by 3,600 s, as it does under one hold per tier, and the
-/// shards still start within two waves and one short Gate backlog action: with 6 of the 13
-/// workers held, a worker that frees without a hold can be refilled by the 120 s backlog action
-/// queued behind the shards, so the last shard starts at 1,920 s, not the 1,800 s that holding
-/// 12 workers gave (1,740 s without Interactive).
+/// shards still start within two waves and one minute. The last shard starts at 1,860 s when 12
+/// of 13 workers hold or when 5 do, and at 1,920 s with the 6 holds of two fifths of 13: fewer held
+/// workers drain for the cohort, so the last shard waits for the third shard on the earliest-draining
+/// worker (720, 1,320, 1,920 s) instead of for a late-draining one.
 #[test]
 fn a_gate_cohort_leaves_interactive_a_floor() {
     let mut fleet = DrainFleet::shard_cohort(true);
@@ -88,7 +91,7 @@ fn a_gate_cohort_leaves_interactive_a_floor() {
         .map(|(_, started_ms)| started_ms - fleet.started_ms)
         .max();
     assert!(
-        last_shard_ms.is_some_and(|last| last <= wave_ends[1] + SHORT_BACKLOG_MS),
-        "the last shard started at {last_shard_ms:?} ms, after the two-wave bound and a backlog action"
+        last_shard_ms.is_some_and(|last| last <= wave_ends[1] + LAST_SHARD_SLACK_MS),
+        "the last shard started at {last_shard_ms:?} ms, after the two-wave bound and a minute"
     );
 }
