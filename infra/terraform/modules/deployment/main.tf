@@ -77,8 +77,10 @@ locals {
   # without them (the rule worker-fleet checks). The sizes are raw, before the filesystem's
   # overhead, so a type this rejects can never work and one it accepts may still fall short. The
   # share is the worker's default (worker-defaults.json, pinned to the Rust constant by a test)
-  # unless extra_config_toml sets worker.fast_cas_percent, read as the config classifier below reads
-  # every key, over the text this plan knows.
+  # unless extra_config_toml sets worker.fast_cas_percent. The key is placed by the same header/key
+  # classification as `key_paths` below, repeated over extra_config_toml alone: `key_paths` classifies
+  # the rendered gang.toml, which holds values known only after an apply (the worker role, the issuer)
+  # on a first plan, so a precondition on it would wait for the apply, and this one must fail the plan.
   worker_defaults  = jsondecode(file("${path.module}/worker-defaults.json"))
   extra_lines      = split("\n", var.extra_config_toml)
   extra_headers    = [for line in local.extra_lines : try(replace(regex("^\\s*\\[\\[?\\s*([A-Za-z0-9_.\"-]+)\\s*\\]\\]?\\s*(?:#.*)?$", line)[0], "\"", ""), null)]
