@@ -32,7 +32,7 @@ use crate::config::{
 use crate::errors::AwsError;
 use crate::events::Events;
 use crate::fallback::{self, Counts, Tier};
-use crate::group::{DESCRIBE_GROUPS, Group, Member};
+use crate::group::{DESCRIBE_GROUPS, Group, Member, generation_of, target_template};
 use crate::launch_failure::{Assessment, assess};
 use crate::mutation::{self, MutationMetrics};
 use crate::retirement::{self, Removal};
@@ -319,7 +319,6 @@ impl Fleets {
         into.clear();
         let names = GroupNames::of(fleet);
         let groups = self.observe_groups(&names).await?;
-        let fleet_groups = FleetGroups::read(&groups, &names)?;
         let mut members = HashMap::new();
         for group in groups.auto_scaling_groups().iter().filter(|group| {
             group
@@ -332,7 +331,13 @@ impl Fleets {
                         .lifecycle_state()
                         .is_some_and(|state| state.as_str() == "InService")
                 {
-                    members.insert(id, member.health_status());
+                    members.insert(
+                        id,
+                        (
+                            member.health_status(),
+                            generation_of(member, target_template(group)),
+                        ),
+                    );
                 }
             }
         }
@@ -347,7 +352,7 @@ impl Fleets {
             ) else {
                 return Ok(());
             };
-            let Some(health) = members.get(id) else {
+            let Some((health, generation)) = members.get(id).copied() else {
                 return Ok(());
             };
             let physical_health = if matches!(
@@ -369,12 +374,6 @@ impl Fleets {
             };
             let id = InstanceId::try_new(id.to_owned())
                 .map_err(|_| AwsError::malformed(DESCRIBE_INSTANCES, "instance id"))?;
-            let generation = fleet_groups
-                .groups()
-                .find_map(|group| group.member(&id))
-                .map_or(gang_spi::InstanceGeneration::Unknown, |member| {
-                    member.generation
-                });
             into.push(RecoveryMember {
                 incarnation: FleetIncarnation {
                     fleet: fleet.name.clone(),
@@ -2253,6 +2252,96 @@ mod tests {
 
         assert_eq!(harness.desired(FLEET), Some(5));
         assert_eq!(harness.requests("SetDesiredCapacity"), 1);
+        Ok(())
+    }
+
+    fn recovery_group(name: &str, members: &[&str]) -> FakeGroup {
+        let members: Vec<_> = members.iter().map(|id| (*id, "InService")).collect();
+        let mut group = candidates(
+            name,
+            i32::try_from(members.len()).unwrap_or_default(),
+            &members,
+            true,
+        );
+        group.stale_instances = vec!["i-stale".to_owned()];
+        group.unknown_instances = vec!["i-unknown".to_owned()];
+        group
+    }
+
+    async fn recovered(
+        harness: &Harness,
+        fleet: &crate::fleet_harness::TestFleet,
+    ) -> Result<Vec<(String, gang_spi::InstanceGeneration)>, Box<dyn Error>> {
+        let mut members = Vec::new();
+        harness
+            .fleets
+            .recovery_members(fleet.view(), &mut members)
+            .await?;
+        let mut found: Vec<_> = members
+            .into_iter()
+            .map(|member| (member.incarnation.instance.to_string(), member.generation))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(found)
+    }
+
+    #[tokio::test]
+    async fn recovery_members_report_each_instances_launch_generation() -> TestResult {
+        let harness = Harness::start().await?;
+        harness.add_group_with(recovery_group(
+            FLEET,
+            &["i-current", "i-stale", "i-unknown"],
+        ));
+        for id in ["i-current", "i-stale", "i-unknown"] {
+            harness.add_launch(id, LAUNCHED_RFC3339);
+        }
+        assert_eq!(
+            recovered(&harness, &fleet(FLEET)?).await?,
+            [
+                (
+                    "i-current".to_owned(),
+                    gang_spi::InstanceGeneration::Current
+                ),
+                ("i-stale".to_owned(), gang_spi::InstanceGeneration::Stale),
+                (
+                    "i-unknown".to_owned(),
+                    gang_spi::InstanceGeneration::Unknown
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_members_survive_a_missing_twin_group() -> TestResult {
+        let harness = Harness::start().await?;
+        harness.add_group_with(recovery_group(FLEET, &["i-current", "i-stale"]));
+        for id in ["i-current", "i-stale"] {
+            harness.add_launch(id, LAUNCHED_RFC3339);
+        }
+        // The fleet owns an on-demand twin that the account does not have.
+        let fleet = fleet_with(
+            FLEET,
+            AwsFleetOptions {
+                capacity: Capacity::Spot,
+                machine_class: None,
+                fallback: Some(SpotFallback {
+                    retry_spot_after: RetrySpotAfter::try_new(Duration::from_mins(5))?,
+                    drain_on_demand_first: true,
+                }),
+            },
+        )?;
+        assert_eq!(
+            recovered(&harness, &fleet).await?,
+            [
+                (
+                    "i-current".to_owned(),
+                    gang_spi::InstanceGeneration::Current
+                ),
+                ("i-stale".to_owned(), gang_spi::InstanceGeneration::Stale),
+            ],
+            "a generation that cannot be read must not stop the removal of dead members"
+        );
         Ok(())
     }
 

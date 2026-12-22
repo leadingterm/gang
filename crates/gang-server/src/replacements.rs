@@ -76,6 +76,12 @@ impl ReplacementAudit {
         )
     }
 
+    /// Whether the scan has read as far back as the launch of `replacement`'s instance, so that a
+    /// drain start for it, if the log has one, is known.
+    pub(crate) fn is_covered(&self, replacement: &Unaudited) -> bool {
+        self.scan.covers(replacement.launched_at)
+    }
+
     /// Forgets the drain starts of instances that are neither listed by their fleet's provider
     /// nor cordoned, so the map follows the fleet instead of growing for the whole term.
     pub(crate) fn retain_live(&mut self, hosted: &HostedSnapshot, passes: &[FleetPass]) {

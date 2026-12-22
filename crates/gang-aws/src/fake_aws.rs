@@ -415,6 +415,8 @@ pub(crate) struct FakeGroup {
     pub(crate) instance_types: Vec<String>,
     /// Members launched with an older launch-template version.
     pub(crate) stale_instances: Vec<String>,
+    /// Members the group lists without a launch template.
+    pub(crate) unknown_instances: Vec<String>,
     /// The ASG field that declares the current launch template.
     pub(crate) template_kind: FakeTemplateKind,
     /// Whether instances entering the group start protected from scale-in.
@@ -452,6 +454,7 @@ impl FakeGroup {
             availability_zones: vec![ZONE.to_owned()],
             instance_types: Vec::new(),
             stale_instances: Vec::new(),
+            unknown_instances: Vec::new(),
             template_kind: FakeTemplateKind::Direct,
             new_instances_protected: true,
             suspended_processes: vec!["Terminate".to_owned(), "AZRebalance".to_owned()],
@@ -1027,11 +1030,18 @@ fn group_xml(group: &FakeGroup) -> String {
         .iter()
         .map(|instance| {
             format!(
-                "<member><InstanceId>{id}</InstanceId><AvailabilityZone>{ZONE}</AvailabilityZone><HealthStatus>Healthy</HealthStatus><LifecycleState>{state}</LifecycleState><ProtectedFromScaleIn>{protected}</ProtectedFromScaleIn><LaunchTemplate><LaunchTemplateId>lt-test</LaunchTemplateId><Version>{version}</Version></LaunchTemplate></member>",
+                "<member><InstanceId>{id}</InstanceId><AvailabilityZone>{ZONE}</AvailabilityZone><HealthStatus>Healthy</HealthStatus><LifecycleState>{state}</LifecycleState><ProtectedFromScaleIn>{protected}</ProtectedFromScaleIn>{template}</member>",
                 id = instance.id,
                 state = instance.lifecycle_state,
                 protected = instance.protected,
-                version = if group.stale_instances.contains(&instance.id) { "1" } else { "2" },
+                template = if group.unknown_instances.contains(&instance.id) {
+                    String::new()
+                } else {
+                    format!(
+                        "<LaunchTemplate><LaunchTemplateId>lt-test</LaunchTemplateId><Version>{}</Version></LaunchTemplate>",
+                        if group.stale_instances.contains(&instance.id) { "1" } else { "2" }
+                    )
+                },
             )
         })
         .collect::<Vec<_>>()

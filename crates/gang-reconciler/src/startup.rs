@@ -47,9 +47,6 @@ pub(crate) const MAX_HOLD: Duration = Duration::from_hours(1);
 /// Strikes before a fleet is held: one failed attempt is routine, two in a row are not.
 const HOLD_AT: u32 = 2;
 
-/// Generations remembered per fleet; a term sees a handful of deploys.
-const MAX_GENERATIONS: usize = 8;
-
 /// How an instance failed to start a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupCause {
@@ -120,21 +117,19 @@ enum Standing {
 struct FleetStanding {
     /// The last target the provisioner reported, kept while it reports none.
     current: Generation,
+    /// One record per generation that produced evidence in this term: a few small entries per
+    /// deploy, so it is not capped, and a cap could forget a proven generation.
     standings: Vec<(Generation, Standing)>,
     /// Failed starts reported since the last settle, with the generation each counts for.
     failed: Vec<(Generation, FailedStart)>,
 }
 
 impl FleetStanding {
-    /// The generation evidence about an instance counts for: where the provisioner has no
-    /// generations, the one there is; otherwise the target, for an instance known to run it and
-    /// for no other.
-    fn evidence_for(&self, instance: InstanceGeneration) -> Option<Generation> {
-        match (&self.current, instance) {
-            (None, _) => Some(None),
-            (Some(_), InstanceGeneration::Current) => Some(self.current.clone()),
-            (Some(_), _) => None,
-        }
+    /// Whether evidence about an instance counts for the current generation: where the
+    /// provisioner has no generations, always; otherwise for an instance known to run the target
+    /// and for no other.
+    fn counts(&self, instance: InstanceGeneration) -> bool {
+        self.current.is_none() || instance == InstanceGeneration::Current
     }
 
     fn standing(&self, key: &Generation) -> Option<&Standing> {
@@ -147,14 +142,6 @@ impl FleetStanding {
         if let Some(held) = self.standings.iter_mut().find(|(held, _)| held == key) {
             held.1 = standing;
             return;
-        }
-        if self.standings.len() >= MAX_GENERATIONS
-            && let Some(oldest) = self
-                .standings
-                .iter()
-                .position(|(held, _)| held != &self.current)
-        {
-            self.standings.remove(oldest);
         }
         self.standings.push((key.clone(), standing));
     }
@@ -195,8 +182,9 @@ impl Startup {
     /// Notes the fleet's target, which a provisioner that has no generation reports as `None`; an
     /// unknown target after a known one changes nothing.
     pub(crate) fn target(&mut self, fleet: usize, target: &Generation) {
-        if target.is_some() {
-            self.fleets[fleet].current.clone_from(target);
+        let standing = &mut self.fleets[fleet];
+        if target.is_some() && standing.current != *target {
+            standing.current.clone_from(target);
         }
     }
 
@@ -204,7 +192,10 @@ impl Startup {
     /// proven.
     pub(crate) fn served(&mut self, fleet: usize, generation: InstanceGeneration) {
         let standing = &mut self.fleets[fleet];
-        if let Some(key) = standing.evidence_for(generation) {
+        if standing.counts(generation)
+            && !matches!(standing.standing(&standing.current), Some(Standing::Proven))
+        {
+            let key = standing.current.clone();
             standing.set(&key, Standing::Proven);
         }
     }
@@ -213,7 +204,8 @@ impl Startup {
     /// counts it, against the generation it is known to run now.
     pub(crate) fn failed(&mut self, fleet: usize, start: FailedStart) {
         let standing = &mut self.fleets[fleet];
-        if let Some(key) = standing.evidence_for(start.generation) {
+        if standing.counts(start.generation) {
+            let key = standing.current.clone();
             standing.failed.push((key, start));
         }
     }
