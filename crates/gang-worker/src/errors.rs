@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gang_clock::Timestamp;
 use gang_spi::PortError;
-use gang_types::{ActionEnvironment, Bytes, FleetName, Isa};
+use gang_types::{ActionEnvironment, Bytes, Capability, FleetName, InstanceType, Isa};
 
 use crate::credentials::EnrollError;
 use crate::transport::ServerCaError;
@@ -42,6 +42,26 @@ pub enum WorkerError {
         configured: ActionEnvironment,
         /// The identity reported by the local sandbox.
         actual: ActionEnvironment,
+    },
+    /// The fleet grants actions a capability that this node cannot provide.
+    #[error(
+        "fleet `{fleet}` grants capability `{capability}`, which instance type `{instance_type}` cannot provide"
+    )]
+    #[fix(
+        "remove `{}` from the grants of fleet `{}`, or restrict its instance types to ones that provide it",
+        capability,
+        fleet
+    )]
+    CapabilityUnavailable {
+        /// The fleet of the instance.
+        fleet: FleetName,
+        /// The granted capability the node failed to prove.
+        capability: Capability,
+        /// The provider's machine type of the node.
+        instance_type: InstanceType,
+        /// Why the operating system refused.
+        #[source]
+        cause: std::io::Error,
     },
     /// The scratch volume leaves the worker's actions less disk than its fleet declares.
     #[error(
@@ -146,6 +166,12 @@ mod tests {
                 fleet: fleet("linux-arm64"),
                 configured: "host:expected".parse().expect("valid identity"),
                 actual: "host:actual".parse().expect("valid identity"),
+            },
+            WorkerError::CapabilityUnavailable {
+                fleet: fleet("linux-arm64"),
+                capability: Capability::PerfCounters,
+                instance_type: InstanceType::try_new("r6idn.4xlarge").expect("valid type"),
+                cause: io::Error::from_raw_os_error(2),
             },
             WorkerError::FleetDiskUnavailable {
                 fleet: fleet("linux-arm64"),

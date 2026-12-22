@@ -40,4 +40,4 @@ pub use sys::ProcessExitQueue;
 pub use sys::{
     arm_parent_death, enter_attempt_mounts, isolate_mount_supervisor, restrict_inherited_fds,
 };
-pub use sys::{physical_memory, set_tcp_user_timeout};
+pub use sys::{physical_memory, probe_instruction_counter, set_tcp_user_timeout};

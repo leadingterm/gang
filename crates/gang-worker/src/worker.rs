@@ -10,9 +10,9 @@ use gang_clock::{Clock, Timestamp};
 use gang_config::{InputTrees, PluginSet, SandboxFile, SandboxSelection, WorkerConfig};
 use gang_os::DirectoryLock;
 use gang_spi::{
-    ActionLimitsPort, CacheStorePort, ClientTls, ContentStore, NodeLifecyclePort, PluginContext,
-    PortError, ProvisionerPort, SchedulerPort, SchedulerWorker, ScratchVolumePort, StoreAccess,
-    WorkerEvacuation, WorkerSpec, WorkerStores, WorkerTls, WorkloadCredentialPort,
+    ActionLimitsPort, CacheStorePort, CapabilityProbe, ClientTls, ContentStore, NodeLifecyclePort,
+    PluginContext, PortError, ProvisionerPort, SchedulerPort, SchedulerWorker, ScratchVolumePort,
+    StoreAccess, WorkerEvacuation, WorkerSpec, WorkerStores, WorkerTls, WorkloadCredentialPort,
 };
 use gang_types::ActionEnvironment;
 
@@ -80,6 +80,7 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
     let WorkerParts {
         provisioner,
         cache,
+        capabilities,
         scheduler,
         clock,
         transport,
@@ -91,8 +92,15 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
         () = requested(shutdown.as_mut()) => return Ok(()),
         () = wait_until_serving(&provisioner, &clock, interval) => {}
     }
-    let (plan, _limits, fast_cas_lock) =
-        describe::<D, P>(&provisioner, &cache, settings, build_limits, build_sandbox).await?;
+    let (plan, _limits, fast_cas_lock) = describe::<D, P>(
+        &provisioner,
+        &cache,
+        &capabilities,
+        settings,
+        build_limits,
+        build_sandbox,
+    )
+    .await?;
     let stores = plan.stores.clone();
     let result = run_described::<D>(
         &provisioner,
@@ -268,6 +276,7 @@ type PreparedPlan<D> = Plan<
 async fn describe<D: WorkerDeployment, P: PluginSet>(
     provisioner: &D::Provisioner,
     cache: &D::Cache,
+    capabilities: &D::Capabilities,
     settings: WorkerSettings<P>,
     build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<D::Limits, PortError>,
     build_sandbox: impl FnOnce(P::SandboxKey, &mut P::Sandbox) -> Result<SandboxInfo, PortError>,
@@ -288,6 +297,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         .by_name(&identity.fleet)
         .ok_or_else(|| WorkerError::NoFleet(identity.fleet.clone()))?;
     check_isa(&identity, fleet.isa)?;
+    check_capabilities(capabilities, &identity, &fleet.actions)?;
     let lifetime = provisioner.worker_lifetime();
     let volume = provisioner.mount(&identity.instance).await?;
     let layout = Layout::new(&volume.path);
@@ -419,6 +429,26 @@ fn prepare_sandbox<S: SandboxSelection>(
         });
     }
     Ok(info)
+}
+
+/// Proves every capability the fleet grants on this node, so a grant the hardware does not back
+/// stops the worker before it registers.
+fn check_capabilities(
+    probe: &impl CapabilityProbe,
+    identity: &gang_spi::InstanceIdentity,
+    actions: &gang_types::FleetActionPolicy,
+) -> Result<(), WorkerError> {
+    for &capability in &actions.grants {
+        probe
+            .probe(capability)
+            .map_err(|failure| WorkerError::CapabilityUnavailable {
+                fleet: identity.fleet.clone(),
+                capability,
+                instance_type: identity.instance_type.clone(),
+                cause: failure.cause,
+            })?;
+    }
+    Ok(())
 }
 
 fn check_isa(
@@ -798,6 +828,7 @@ mod tests {
     impl WorkerDeployment for SpyDeployment {
         type Provisioner = FakeProvisioner;
         type Cache = Arc<SpyCache>;
+        type Capabilities = gang_testkit::ScriptedProbe;
         type Scheduler = FakeScheduler;
         type Limits = RecordingLimits;
         type Clock = Arc<TestClock>;
@@ -855,6 +886,7 @@ mod tests {
         let parts = WorkerParts::<SpyDeployment> {
             provisioner,
             cache: Arc::clone(&cache),
+            capabilities: gang_testkit::ScriptedProbe::default(),
             scheduler: scheduler.clone(),
             clock: Arc::new(TestClock::default()),
             transport: Transport::Plain,
@@ -905,6 +937,7 @@ mod tests {
         let parts = WorkerParts::<SpyDeployment> {
             provisioner,
             cache: Arc::clone(&cache),
+            capabilities: gang_testkit::ScriptedProbe::default(),
             scheduler: scheduler.clone(),
             clock: Arc::clone(&clock),
             transport: Transport::Mutual(DummyEnroller {
@@ -979,6 +1012,7 @@ mod tests {
         let parts = WorkerParts::<SpyDeployment> {
             provisioner,
             cache: Arc::clone(&cache),
+            capabilities: gang_testkit::ScriptedProbe::default(),
             scheduler: scheduler.clone(),
             clock: Arc::new(TestClock::default()),
             transport: Transport::Plain,

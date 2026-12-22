@@ -9,7 +9,7 @@ use gang_client::ClientOptions;
 use gang_clock::{Clock, SystemClock};
 use gang_config::{InputTrees, WorkerConfig, WorkerView};
 use gang_engine::{Engine, EngineConfig};
-use gang_spi::{ActionIsolationPort, PluginContext, SchedulerPort};
+use gang_spi::{ActionIsolationPort, HostProbe, PluginContext, SchedulerPort};
 use gang_types::{AuthenticationSettings, ProviderName, Url};
 use gang_worker::{SandboxInfo, Transport, WorkerDeployment, WorkerParts, WorkerSettings};
 
@@ -29,6 +29,7 @@ struct GangWorker;
 impl WorkerDeployment for GangWorker {
     type Provisioner = Provisioner;
     type Cache = Cache;
+    type Capabilities = HostProbe;
     type Scheduler = Engine;
     type Limits = Limits;
     type Clock = SystemClock;
@@ -121,6 +122,7 @@ async fn serve(
     let parts = WorkerParts::<GangWorker> {
         provisioner,
         cache,
+        capabilities: HostProbe,
         scheduler,
         clock: SystemClock::new(),
         transport,

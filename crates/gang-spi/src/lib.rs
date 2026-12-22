@@ -33,6 +33,7 @@ mod authentication_port;
 mod blob_store;
 mod cache_port;
 mod candidate_priority;
+mod capability_probe;
 mod completion_rates;
 mod counter;
 mod credential_port;
@@ -70,6 +71,7 @@ pub use authentication_port::{
 pub use blob_store::{ActionRead, ActionStore, BlobStream, ByteRange, ContentStore};
 pub use cache_port::{CacheFlush, CacheStorePort, MeasuredUsage, checkpoint_cache};
 pub use candidate_priority::{CandidatePriority, CandidatePriorityRef};
+pub use capability_probe::{CapabilityProbe, HostProbe, ProbeFailure};
 pub use completion_rates::{CompletionRates, NonNegativeFinite, ResourceRates};
 pub use credential_port::WorkloadCredentialPort;
 pub use errors::{

@@ -121,6 +121,84 @@ pub fn enter_attempt_mounts(supervisor: std::os::fd::BorrowedFd<'_>) -> io::Resu
     Ok(())
 }
 
+/// The `perf_event_attr` prefix up to `PERF_ATTR_SIZE_VER0`, the oldest layout the kernel accepts.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct PerfEventAttr {
+    kind: u32,
+    size: u32,
+    config: u64,
+    sample_period: u64,
+    sample_type: u64,
+    read_format: u64,
+    flags: u64,
+    wakeup_events: u32,
+    bp_type: u32,
+    config1: u64,
+}
+
+/// Opens, then closes, a disabled hardware instruction counter that counts user space only, for
+/// the calling process on any CPU: the counter unprivileged benchmarks open.
+///
+/// # Errors
+/// Returns the kernel's error: `ENOENT` when the host exposes no hardware counters (a virtual
+/// machine without a virtual PMU), `EACCES` or `EPERM` when `perf_event_paranoid` forbids it, or
+/// `ENOSYS` when the kernel lacks `perf_event_open`.
+#[cfg(target_os = "linux")]
+pub fn probe_instruction_counter() -> io::Result<()> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    const PERF_TYPE_HARDWARE: u32 = 0;
+    const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+    const PERF_ATTR_SIZE_VER0: u32 = 64;
+    const DISABLED: u64 = 1 << 0;
+    const EXCLUDE_KERNEL: u64 = 1 << 5;
+    const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
+
+    let attr = PerfEventAttr {
+        kind: PERF_TYPE_HARDWARE,
+        size: PERF_ATTR_SIZE_VER0,
+        config: PERF_COUNT_HW_INSTRUCTIONS,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: 0,
+        flags: DISABLED | EXCLUDE_KERNEL,
+        wakeup_events: 0,
+        bp_type: 0,
+        config1: 0,
+    };
+    // SAFETY: attr is a valid perf_event_attr prefix of the size it declares and outlives the
+    // call; the remaining arguments select this process on any CPU with no group leader.
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            &raw const attr,
+            0 as libc::pid_t,
+            -1 as libc::c_int,
+            -1 as libc::c_int,
+            PERF_FLAG_FD_CLOEXEC,
+        )
+    };
+    let Ok(descriptor) = i32::try_from(descriptor) else {
+        return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
+    };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful perf_event_open returned a descriptor this call owns.
+    drop(unsafe { OwnedFd::from_raw_fd(descriptor) });
+    Ok(())
+}
+
+/// Hardware counters are probed on Linux only.
+///
+/// # Errors
+/// Always [`io::ErrorKind::Unsupported`].
+#[cfg(not(target_os = "linux"))]
+pub fn probe_instruction_counter() -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// Returns the operating system's reported physical memory in bytes.
 ///
 /// # Errors

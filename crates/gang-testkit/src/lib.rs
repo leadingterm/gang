@@ -21,6 +21,7 @@
 //! - [`FakeRepository`]: an in-memory state repository with failure injection.
 //! - [`Fixture`] and [`database_contract`]: shared database contract checks.
 //! - [`FakeDynamoDb`]: an in-memory `DynamoDB` protocol server.
+//! - [`ScriptedProbe`] and [`probe_contract`]: a capability probe driven by a script, and the contract every probe passes.
 //! - [`FakeProvisioner`]: a configurable fleet and worker-side provisioner.
 //! - [`FakeScheduler`] and its [`Controller`], [`Behaviour`] and [`CallCount`] helpers.
 //! - [`TestPlugins`], [`OpaquePlugins`] and [`STANDARD_GANG_TOML`]: plugin sets and a standard configuration.
@@ -61,6 +62,9 @@ mod limits;
 mod park;
 mod plugins;
 mod postgres;
+mod probe;
+/// The contract suite that every `CapabilityProbe` must pass.
+pub mod probe_contract;
 mod provisioner;
 /// Shared contract checks for `ProvisionerPort` implementations.
 pub mod provisioner_contract;
@@ -102,6 +106,7 @@ pub use plugins::{
 pub use postgres::{
     POSTGRES_ARCHIVE_ENV, PostgresError, PostgresServer, SUPERUSER, shared_postgres,
 };
+pub use probe::ScriptedProbe;
 pub use provisioner::{FakeProvisioner, FleetCall};
 #[cfg(unix)]
 pub use pty::{PtyOutput, run_answering};
