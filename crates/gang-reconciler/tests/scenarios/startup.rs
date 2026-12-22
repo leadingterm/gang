@@ -332,7 +332,7 @@ fn a_target_generation_that_changed_is_unproven() -> TestResult {
     Ok(())
 }
 
-/// Version 1 serves, version 2 fails twice and is held, and the deploy is rolled back.
+/// Version 1 serves, version 2 fails twice and is held, and the target returns to version 1.
 fn held_on_version_two(sim: &mut Sim) -> TestResult {
     sim.deploy(1)?;
     sim.serve_then_scale_to_zero()?;
@@ -349,7 +349,7 @@ fn held_on_version_two(sim: &mut Sim) -> TestResult {
 }
 
 #[test]
-fn a_rollback_to_the_generation_that_served_is_not_held() -> TestResult {
+fn a_return_to_a_generation_that_served_is_not_held() -> TestResult {
     let mut sim = Sim::new()?;
     held_on_version_two(&mut sim)?;
     sim.deploy(1)?;
@@ -363,6 +363,10 @@ fn a_rollback_to_the_generation_that_served_is_not_held() -> TestResult {
         sim.bought
     );
     assert!(sim.gap(before) <= SLACK, "{:?}", sim.bought);
+    // The proof is the generation's own: two more waves that never serve still hold nothing.
+    sim.run_until_bought(before + 3)?;
+    assert!(sim.h.passes[X86].startup.is_none(), "{:?}", sim.bought);
+    assert_eq!(sim.size(before + 2), DEMAND as usize, "{:?}", sim.bought);
     Ok(())
 }
 
@@ -400,6 +404,53 @@ fn a_target_that_is_briefly_unknown_loses_no_standing() -> TestResult {
     let before = sim.bought.len();
     sim.run_until_bought(before + 1)?;
     assert_eq!(sim.size(before), DEMAND as usize, "{:?}", sim.bought);
+    Ok(())
+}
+
+#[test]
+fn a_target_that_is_unknown_for_a_while_keeps_the_strikes_of_the_one_it_returns_to() -> TestResult {
+    let mut sim = Sim::new()?;
+    sim.deploy(1)?;
+    sim.serve_then_scale_to_zero()?;
+    sim.deploy(2)?;
+    sim.queue(DEMAND)?;
+    sim.run_until_bought(3)?;
+    sim.empty_fleet()?;
+    sim.h.snapshot.queued.clear();
+    sim.h.supply_mut(X86)?.target_generation = None;
+    sim.run_for(Duration::from_hours(1))?;
+    sim.deploy(2)?;
+    sim.step()?;
+    assert_eq!(
+        sim.h.passes[X86].startup.as_ref().map(|hold| hold.strikes),
+        Some(2),
+        "version 2 still has its strikes: {:?}",
+        sim.bought
+    );
+    Ok(())
+}
+
+#[test]
+fn a_proven_generation_survives_more_than_eight_deploys() -> TestResult {
+    let mut sim = Sim::new()?;
+    sim.deploy(1)?;
+    sim.serve_then_scale_to_zero()?;
+    for version in 2..=12 {
+        sim.deploy(version)?;
+        sim.h
+            .launch(X86, "serving", InstanceLifecycle::InService, Duration::ZERO)?;
+        sim.h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Current;
+        sim.h.set_desired_capacity(X86, 1);
+        sim.h.connect(X86, "serving")?;
+        sim.step()?;
+        sim.h.disconnect("serving")?;
+        sim.empty_fleet()?;
+    }
+    sim.deploy(1)?;
+    sim.queue(DEMAND)?;
+    sim.run_until_bought(4)?;
+    assert!(sim.h.passes[X86].startup.is_none(), "{:?}", sim.bought);
+    assert_eq!(sim.size(3), DEMAND as usize, "{:?}", sim.bought);
     Ok(())
 }
 
