@@ -1,5 +1,6 @@
 //! End-to-end tests of the embedded controller and worker, in one process over loopback.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt::Write as _;
@@ -985,6 +986,30 @@ impl Harness {
     }
 }
 
+impl Harness {
+    /// Runs `wait`, and fails at once with the outcome of a worker that ends first: nothing the
+    /// test waits for can come from a worker that is gone.
+    async fn while_workers_run<T>(
+        &mut self,
+        wait: impl Future<Output = Result<T, Box<dyn Error>>>,
+    ) -> Result<T, Box<dyn Error>> {
+        tokio::select! {
+            result = wait => result,
+            ended = self.worker_ended() => Err(ended),
+        }
+    }
+
+    /// Resolves with the outcome of the first worker to end, and never while there is none.
+    async fn worker_ended(&mut self) -> Box<dyn Error> {
+        if self.workers.is_empty() {
+            return std::future::pending().await;
+        }
+        let tasks = self.workers.iter_mut().map(|worker| &mut worker.task);
+        let (ended, _, _) = futures::future::select_all(tasks).await;
+        format!("a worker ended while the test waited for it: {ended:?}").into()
+    }
+}
+
 impl Drop for Harness {
     /// Requests worker shutdown and aborts the worker and controller tasks.
     fn drop(&mut self) {
@@ -1766,6 +1791,19 @@ async fn upload_blobs(
     Ok(())
 }
 
+/// Runs `flow` for at most [`FLOW_TIMEOUT`]. `waiting_for` is what the flow last said it waits
+/// for: a flow that fails, or runs out of time, reports it.
+async fn within_flow_timeout<T>(
+    waiting_for: &Cell<&'static str>,
+    flow: impl Future<Output = Result<T, Box<dyn Error>>>,
+) -> Result<T, Box<dyn Error>> {
+    match tokio::time::timeout(FLOW_TIMEOUT, flow).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(format!("while waiting for {}: {error}", waiting_for.get()).into()),
+        Err(_) => Err(format!("timed out waiting for {}", waiting_for.get()).into()),
+    }
+}
+
 /// Reads the operation stream until the action is done, and returns its response.
 async fn await_response(
     mut operations: Streaming<Operation>,
@@ -2463,11 +2501,11 @@ async fn an_output_upload_error_is_not_a_successful_action() -> TestResult {
 /// then offered again however often it was refused: a refusal spends none of the retry allowance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disk_refusal_requeues_without_spending_an_attempt() -> TestResult {
-    let mut waiting_for = "server promotion";
-    let flow: Result<TestResult, _> = tokio::time::timeout(FLOW_TIMEOUT, async {
+    let waiting_for = Cell::new("server promotion");
+    Box::pin(within_flow_timeout(&waiting_for, async {
         let server = WorkerServer::start().await?;
         let channel = server.channel().await?;
-        waiting_for = "worker registration";
+        waiting_for.set("worker registration");
         let mut connection = WorkerConnection::connect(&server.worker).await?;
         let (mut worker, id) = register_worker(
             &mut connection,
@@ -2481,7 +2519,7 @@ async fn a_disk_refusal_requeues_without_spending_an_attempt() -> TestResult {
         let refusals = gang_config::ActionsConfig::default().max_job_retries.get() + 1;
         let mut offered = HashSet::new();
         for _ in 0..refusals {
-            waiting_for = "the action to be offered";
+            waiting_for.set("the action to be offered");
             let assign = wire_dispatch(&mut worker, &digest).await?;
             assert!(
                 offered.insert(assign.attempt.clone()),
@@ -2495,15 +2533,15 @@ async fn a_disk_refusal_requeues_without_spending_an_attempt() -> TestResult {
                     free_bytes: 0,
                 },
             ))?;
-            waiting_for = "the scheduler to hold the worker and requeue the refused action";
+            waiting_for.set("the scheduler to hold the worker and requeue the refused action");
             await_disk_hold(&server, &id).await?;
             wire_keepalive(&mut worker, None)?;
         }
-        waiting_for = "the action to be offered after its last refusal";
+        waiting_for.set("the action to be offered after its last refusal");
         let assign = wire_dispatch(&mut worker, &digest).await?;
         wire_accept(&mut worker, &assign.attempt)?;
         wire_complete(&mut worker, &id, &assign)?;
-        waiting_for = "the action's result";
+        waiting_for.set("the action's result");
         let response = await_response(response).await?;
         assert_eq!(response.status.as_ref().map(|status| status.code), Some(0));
         assert_eq!(
@@ -2514,13 +2552,8 @@ async fn a_disk_refusal_requeues_without_spending_an_attempt() -> TestResult {
             0
         );
         Ok(())
-    })
-    .await;
-    match flow {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(format!("while waiting for {waiting_for}: {error}").into()),
-        Err(_) => Err(format!("timed out waiting for {waiting_for}").into()),
-    }
+    }))
+    .await
 }
 
 /// An action exceeding every fleet's disk declaration is rejected without waiting for a worker.
@@ -4068,7 +4101,8 @@ async fn higher_priority_actions_dispatch_first_through_engine() -> TestResult {
 /// `AttemptId` workspace without waiting on cleanup (§10.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_uses_fresh_attempt_workspace_without_waiting_on_cleanup() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let waiting_for = Cell::new("the worker to register");
+    within_flow_timeout(&waiting_for, async {
         let scratch = tempfile::tempdir()?;
         let paths = WorkerPaths::new(scratch.path(), "worker");
         let mut harness = Harness::start().await?;
@@ -4096,11 +4130,17 @@ async fn retry_uses_fresh_attempt_workspace_without_waiting_on_cleanup() -> Test
             .await?
             .into_inner();
 
-        let (dir_stream_1, _) = workdir_listener.accept().await?;
+        waiting_for.set("the first attempt to report its work directory");
+        let (dir_stream_1, _) = harness
+            .while_workers_run(async { Ok(workdir_listener.accept().await?) })
+            .await?;
         let mut dir_1 = String::new();
         BufReader::new(dir_stream_1).read_line(&mut dir_1).await?;
         let dir_1 = PathBuf::from(dir_1.trim());
-        let (hold_1, _) = hold_listener.accept().await?;
+        waiting_for.set("the first attempt to hold");
+        let (hold_1, _) = harness
+            .while_workers_run(async { Ok(hold_listener.accept().await?) })
+            .await?;
 
         // Stop the first worker mid-attempt so the scheduler retries the exact same operation.
         let first_worker = harness.workers.pop().ok_or("missing first worker")?;
@@ -4108,19 +4148,36 @@ async fn retry_uses_fresh_attempt_workspace_without_waiting_on_cleanup() -> Test
             .stop
             .send(())
             .map_err(|()| "first worker already stopped")?;
+        waiting_for.set("the first worker to stop");
         first_worker.task.await??;
         drop(hold_1);
 
-        // Start a replacement worker sharing the same work_directory.
-        harness.add_worker(paths.clone(), default_fleet()?)?;
-        let (dir_stream_2, _) = workdir_listener.accept().await?;
+        // The replacement keeps the work directory, whose attempt directories are the subject
+        // here, but not the fast cache. That cache's lock is an open file description, which a
+        // child forked by any other test of this process holds until it execs, so reopening the
+        // cache in that moment is refused.
+        let replacement = WorkerPaths {
+            fast: scratch.path().join("replacement-fast"),
+            ..paths.clone()
+        };
+        harness.add_worker(replacement, default_fleet()?)?;
+        waiting_for.set("the retry to report its work directory");
+        let (dir_stream_2, _) = harness
+            .while_workers_run(async { Ok(workdir_listener.accept().await?) })
+            .await?;
         let mut dir_2 = String::new();
         BufReader::new(dir_stream_2).read_line(&mut dir_2).await?;
         let dir_2 = PathBuf::from(dir_2.trim());
-        let (hold_2, _) = hold_listener.accept().await?;
+        waiting_for.set("the retry to hold");
+        let (hold_2, _) = harness
+            .while_workers_run(async { Ok(hold_listener.accept().await?) })
+            .await?;
         drop(hold_2);
 
-        let response = await_response(operations).await?;
+        waiting_for.set("the retried action's response");
+        let response = harness
+            .while_workers_run(await_response(operations))
+            .await?;
         assert_eq!(response.result.ok_or("missing result")?.exit_code, 0);
         assert_ne!(
             dir_1, dir_2,
@@ -4129,9 +4186,9 @@ async fn retry_uses_fresh_attempt_workspace_without_waiting_on_cleanup() -> Test
         let canonical_work = std::fs::canonicalize(&paths.work)?;
         assert!(dir_1.starts_with(&canonical_work) || dir_1.starts_with(&paths.work));
         assert!(dir_2.starts_with(&canonical_work) || dir_2.starts_with(&paths.work));
-        Ok::<(), Box<dyn Error>>(())
+        Ok(())
     })
-    .await?
+    .await
 }
 
 /// Stopping a worker drains its graveyard and returns with an empty `work_directory` (§10.3).
