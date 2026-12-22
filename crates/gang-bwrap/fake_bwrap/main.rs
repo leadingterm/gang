@@ -16,7 +16,8 @@
 //! - `mask <path>`: writes its blocked-signal mask and its and its parent's process groups.
 //! - `exec-session <program> [args...]`: starts a new-session leader (`setsid`) with `--chdir`
 //!   and `--setenv`, reports the leader's pid on `--info-fd`, `exec`s `<program> [args...]`, and
-//!   exits with its status.
+//!   exits with its status. As under `--die-with-parent`, the leader and the program die with this
+//!   process, whatever session they are in.
 //!
 //! The leader and the action are this binary re-executed with a leading `leader`, `exec-leader`,
 //! or `action` argument. The leader ignores `SIGTERM` as the sandbox's PID-namespace init does.
@@ -32,9 +33,11 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// The first argument that makes this binary the sandbox's leader.
 const LEADER: &str = "leader";
-/// The first argument that makes this binary a `setsid` command-running sandbox leader.
+/// The first argument that makes this binary a `setsid` command-running sandbox leader. The second
+/// is the pid of the process it dies with.
 const EXEC_LEADER: &str = "exec-leader";
-/// The first argument that clears the signal mask and `exec`s the action inside `exec-leader`.
+/// The first argument that clears the signal mask and `exec`s the action inside `exec-leader`. The
+/// second is the pid of the process it dies with.
 const EXEC_ACTION: &str = "exec-action";
 /// The first argument that makes this binary the action.
 const ACTION: &str = "action";
@@ -352,6 +355,27 @@ fn action(arguments: &[OsString]) -> ! {
     std::process::exit(0)
 }
 
+/// Makes this process die with its parent `pid`, as `bwrap --die-with-parent` does for the sandbox,
+/// and fails when that parent is already gone.
+///
+/// The death signal survives the `exec` of the action.
+#[cfg(target_os = "linux")]
+fn die_with(pid: &OsStr) {
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+        .unwrap_or_else(|error| fail(format!("setting the death signal: {error}")));
+    let parent = rustix::process::getppid().map(|parent| parent.as_raw_nonzero().to_string());
+    if parent.as_deref() != pid.to_str() {
+        fail("the process this one dies with is already gone");
+    }
+}
+
+/// Only Linux has the parent-death signal that `exec-session` ends with its launcher through, and
+/// the report goes through `/proc` there too.
+#[cfg(not(target_os = "linux"))]
+fn die_with(_pid: &OsStr) {
+    fail("exec-session needs Linux")
+}
+
 /// Starts a new-session leader running `operands`, reports its pid on `info_fd`, and exits with
 /// its status.
 fn supervise_exec_session(
@@ -366,7 +390,11 @@ fn supervise_exec_session(
     let executable =
         std::env::current_exe().unwrap_or_else(|error| fail(format!("finding self: {error}")));
     let mut command = Command::new(executable);
-    command.arg(EXEC_LEADER).args(operands).env_clear();
+    command
+        .arg(EXEC_LEADER)
+        .arg(rustix::process::getpid().as_raw_nonzero().to_string())
+        .args(operands)
+        .env_clear();
     for &(name, value) in env {
         command.env(name, value);
     }
@@ -387,9 +415,10 @@ fn supervise_exec_session(
 /// spawns [`EXEC_ACTION`] as its child so `/proc/<pid>/task/<pid>/children` is populated, and
 /// exits with the child's status.
 fn exec_leader(arguments: &[OsString]) -> ! {
-    if arguments.is_empty() {
-        fail("exec-leader needs a program");
-    }
+    let Some((launcher, operands)) = arguments.split_first() else {
+        fail("exec-leader needs the launcher's pid and a program")
+    };
+    die_with(launcher);
     rustix::process::setsid().unwrap_or_else(|error| fail(format!("creating session: {error}")));
     let pid = rustix::process::getpid();
     if rustix::process::getsid(None) != Ok(pid) {
@@ -399,7 +428,8 @@ fn exec_leader(arguments: &[OsString]) -> ! {
         std::env::current_exe().unwrap_or_else(|error| fail(format!("finding self: {error}")));
     let mut child = Command::new(executable)
         .arg(EXEC_ACTION)
-        .args(arguments)
+        .arg(pid.as_raw_nonzero().to_string())
+        .args(operands)
         .spawn()
         .unwrap_or_else(|error| fail(format!("starting exec-action: {error}")));
     let status = child
@@ -410,9 +440,13 @@ fn exec_leader(arguments: &[OsString]) -> ! {
 
 /// Resets the signal mask like `/gang-reset` and `exec`s the action command.
 fn exec_action(arguments: &[OsString]) -> ! {
-    let Some((program, args)) = arguments.split_first() else {
+    let Some((parent, command)) = arguments.split_first() else {
+        fail("exec-action needs the parent's pid and a program")
+    };
+    let Some((program, args)) = command.split_first() else {
         fail("exec-action needs a program")
     };
+    die_with(parent);
     gang_os::clear_mask().unwrap_or_else(|error| fail(format!("resetting mask: {error}")));
     let error = Command::new(program).args(args).exec();
     fail(format!("execing {}: {error}", program.to_string_lossy()))
