@@ -21,8 +21,12 @@ pub struct NoopConfig {
 }
 
 impl SandboxPrograms for NoopConfig {
-    fn supports_capability(&self, _capability: gang_types::Capability) -> bool {
-        false
+    fn supports_capability(&self, capability: gang_types::Capability) -> bool {
+        // The sandbox isolates nothing, so only capabilities it would have to mediate are absent.
+        match capability {
+            gang_types::Capability::Network => false,
+            gang_types::Capability::PerfCounters => true,
+        }
     }
 
     fn try_for_each_program<E>(
@@ -116,6 +120,7 @@ mod tests {
     fn noop_cannot_grant_network() -> Result<(), Box<dyn std::error::Error>> {
         let config: NoopConfig = toml::from_str("environment = 'host:test'")?;
         assert!(!config.supports_capability(gang_types::Capability::Network));
+        assert!(config.supports_capability(gang_types::Capability::PerfCounters));
         Ok(())
     }
 

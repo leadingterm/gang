@@ -27,9 +27,9 @@ use gang_spi::{
 };
 use gang_testkit::must_ready as ready;
 use gang_types::{
-    AuthenticationSettings, Bytes, CertSerial, Digest, Fleet, FleetActionPolicy, FleetCatalog,
-    FleetName, FleetProperties, Identity, InstanceId, InstanceLifecycle, Isa, MemorySettings,
-    NetworkRequest, NonZeroBytes, Principal, Proof, ProviderName, RefreshToken, Resources, Url,
+    AuthenticationSettings, Bytes, CapabilityRequest, CertSerial, Digest, Fleet, FleetActionPolicy,
+    FleetCatalog, FleetName, FleetProperties, Identity, InstanceId, InstanceLifecycle, Isa,
+    MemorySettings, NonZeroBytes, Principal, Proof, ProviderName, RefreshToken, Resources, Url,
     WorkerLifetime,
 };
 use parking_lot::Mutex;
@@ -1132,18 +1132,18 @@ fn sandbox_program_visit_stops_at_the_first_error() -> Result<(), Box<dyn Error>
 
 #[test]
 fn network_request_round_trips_through_text() -> Result<(), Box<dyn Error>> {
-    assert_eq!(NetworkRequest::Requested.to_string(), "requested");
-    assert_eq!(NetworkRequest::NotRequested.to_string(), "not-requested");
+    assert_eq!(CapabilityRequest::Requested.to_string(), "requested");
+    assert_eq!(CapabilityRequest::NotRequested.to_string(), "not-requested");
     assert_eq!(
-        "requested".parse::<NetworkRequest>()?,
-        NetworkRequest::Requested
+        "requested".parse::<CapabilityRequest>()?,
+        CapabilityRequest::Requested
     );
     assert_eq!(
-        "not-requested".parse::<NetworkRequest>()?,
-        NetworkRequest::NotRequested
+        "not-requested".parse::<CapabilityRequest>()?,
+        CapabilityRequest::NotRequested
     );
     assert!(matches!(
-        "open".parse::<NetworkRequest>(),
+        "open".parse::<CapabilityRequest>(),
         Err(error) if error.to_string().contains("requested")
     ));
     Ok(())

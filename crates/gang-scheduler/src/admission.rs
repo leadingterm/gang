@@ -354,9 +354,7 @@ fn operation_platform_key(properties: &BTreeMap<String, String>) -> String {
             .iter()
             .filter(|(key, value)| {
                 !gang_types::property::is_unmatched(key)
-                    && !(key.as_str() == gang_types::property::NETWORK
-                        && (value.is_empty()
-                            || value.as_str() == gang_types::NetworkRequest::NotRequested.as_str()))
+                    && !gang_types::Capability::is_unrequested(key, value)
             })
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )

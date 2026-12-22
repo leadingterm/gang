@@ -349,7 +349,7 @@ fn lifecycle_does_not_request_network() {
     assert_compliant(&lifecycle(&system, &variant).expect("the lifecycle runs"));
     assert!(system.report(Probe::Isolated).is_ok());
     assert!(system.report(Probe::Pinned).is_ok());
-    assert!(system.report(Probe::NetworkRequested).is_err());
+    assert!(system.report(Probe::CapabilityRequested).is_err());
 }
 
 #[test]

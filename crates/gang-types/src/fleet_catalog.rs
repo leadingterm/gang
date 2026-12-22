@@ -2,7 +2,7 @@
 
 use crate::fleet_properties::Rule;
 use crate::{
-    Capability, FleetCountError, FleetProperties, FleetSet, MatchKind, NetworkRequest, Refusal,
+    Capability, CapabilityRequest, FleetCountError, FleetProperties, FleetSet, MatchKind, Refusal,
     Resources, property,
 };
 
@@ -238,9 +238,9 @@ impl FleetCatalog {
                 if value.is_empty() {
                     continue;
                 }
-                match value.parse::<NetworkRequest>() {
-                    Ok(NetworkRequest::NotRequested) => continue,
-                    Ok(NetworkRequest::Requested) => accepting &= *mask,
+                match value.parse::<CapabilityRequest>() {
+                    Ok(CapabilityRequest::NotRequested) => continue,
+                    Ok(CapabilityRequest::Requested) => accepting &= *mask,
                     Err(_) => return FleetSet::EMPTY,
                 }
             } else {
@@ -264,7 +264,7 @@ impl FleetCatalog {
         let mut pairs: Vec<_> = request.into_iter().collect();
         pairs.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)));
         let mut accepting = self.all;
-        let mut capability = None;
+        let mut capabilities: Vec<(&'static str, &str, FleetSet)> = Vec::new();
         let mut mismatch = None;
         for (key, value) in pairs {
             let Some(column) = self.columns.iter().find(|column| column.key == key) else {
@@ -279,9 +279,11 @@ impl FleetCatalog {
                 if value.is_empty() {
                     continue;
                 }
-                match value.parse::<NetworkRequest>() {
-                    Ok(NetworkRequest::NotRequested) => continue,
-                    Ok(NetworkRequest::Requested) => capability = Some((column.key, value, *mask)),
+                match value.parse::<CapabilityRequest>() {
+                    Ok(CapabilityRequest::NotRequested) => continue,
+                    Ok(CapabilityRequest::Requested) => {
+                        capabilities.push((column.key, value, *mask));
+                    }
                     Err(error) => {
                         return Err(Refusal::InvalidCapability {
                             key: column.key,
@@ -309,7 +311,7 @@ impl FleetCatalog {
         if let Some(refusal) = mismatch {
             return Err(refusal);
         }
-        if let Some((key, value, mask)) = capability {
+        for (key, value, mask) in capabilities {
             let before = accepting;
             accepting &= mask;
             if accepting.is_empty() {
@@ -693,6 +695,7 @@ mod tests {
                 ("disk_kb", MatchKind::Minimum),
                 ("capacity", MatchKind::Exact),
                 ("network", MatchKind::Capability),
+                ("perf_counters", MatchKind::Capability),
                 ("supports-workers", MatchKind::Ignored),
             ]
         );
@@ -741,6 +744,7 @@ mod tests {
                 "capacity",
                 "zone",
                 "network",
+                "perf_counters",
                 "supports-workers",
             ]
         );
@@ -796,6 +800,87 @@ mod tests {
         }
         assert!(matches!(
             catalog().admit([("network", "eth0")]),
+            Err(Refusal::InvalidCapability { .. })
+        ));
+    }
+
+    /// Fleets 0..=3 grant nothing, only network, only perf counters, and both.
+    fn capability_catalog() -> FleetCatalog {
+        let fleets = [
+            ("plain", &[][..]),
+            ("net", &[Capability::Network][..]),
+            ("perf", &[Capability::PerfCounters][..]),
+            ("both", &[Capability::Network, Capability::PerfCounters][..]),
+        ]
+        .into_iter()
+        .map(|(name, grants)| {
+            FleetProperties::new(
+                &FleetName::try_new(name).unwrap(),
+                Isa::X86_64,
+                &"bwrap",
+                &"host:test".parse().unwrap(),
+                Resources {
+                    vcpus: 8,
+                    memory: Bytes::new(16 << 30),
+                    disk: Bytes::new(100 << 30),
+                },
+                &crate::FleetActionPolicy {
+                    grants: grants.iter().copied().collect(),
+                    ..Default::default()
+                },
+                [],
+            )
+        })
+        .collect();
+        FleetCatalog::try_new(fleets).unwrap()
+    }
+
+    #[test]
+    fn requested_perf_counters_admit_only_fleets_granting_them() {
+        let catalog = capability_catalog();
+        assert_eq!(
+            catalog.admit([("perf_counters", "requested")]),
+            Ok(set(&[2, 3]))
+        );
+        assert_eq!(
+            catalog.accepting(request(&[("perf_counters", "requested")])),
+            set(&[2, 3])
+        );
+        for value in ["", "not-requested"] {
+            assert_eq!(
+                catalog.admit([("perf_counters", value)]),
+                Ok(set(&[0, 1, 2, 3]))
+            );
+        }
+    }
+
+    #[test]
+    fn every_requested_capability_restricts_admission() {
+        let catalog = capability_catalog();
+        assert_eq!(
+            catalog.admit([("network", "requested"), ("perf_counters", "requested")]),
+            Ok(set(&[3]))
+        );
+        assert_eq!(
+            catalog.admit([("perf_counters", "requested"), ("network", "requested")]),
+            Ok(set(&[3]))
+        );
+    }
+
+    #[test]
+    fn ungranted_perf_counters_refuse_naming_the_property_and_fleets() {
+        let catalog =
+            FleetCatalog::try_new(vec![fleet("plain", Isa::X86_64, 8, 16, 100, &[])]).unwrap();
+        assert_eq!(
+            catalog.admit([("perf_counters", "requested")]),
+            Err(Refusal::Incompatible {
+                key: "perf_counters",
+                requested: "requested".into(),
+                fleets: vec!["plain".into()],
+            })
+        );
+        assert!(matches!(
+            catalog.admit([("perf_counters", "yes")]),
             Err(Refusal::InvalidCapability { .. })
         ));
     }

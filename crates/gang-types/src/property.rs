@@ -18,6 +18,8 @@ pub const MEMORY_KB: &str = "memory_kb";
 pub const DISK_KB: &str = "disk_kb";
 /// The action's requested network capability.
 pub const NETWORK: &str = "network";
+/// The action's requested hardware performance counters capability.
+pub const PERF_COUNTERS: &str = "perf_counters";
 /// Persistent-worker marker; actions still execute one-shot.
 pub const SUPPORTS_WORKERS: &str = "supports-workers";
 /// The worker rootfs identity an action is pinned to: a content digest or a `host:` assertion.
@@ -30,7 +32,7 @@ pub const ACTION_ENVIRONMENT: &str = "gang_action_environment";
 pub const GANG_VERSION: &str = "gang_version";
 
 /// Every reserved property key.
-pub const RESERVED: [&str; 11] = [
+pub const RESERVED: [&str; 12] = [
     FLEET,
     ISA,
     SANDBOX,
@@ -39,6 +41,7 @@ pub const RESERVED: [&str; 11] = [
     MEMORY_KB,
     DISK_KB,
     NETWORK,
+    PERF_COUNTERS,
     SUPPORTS_WORKERS,
     ACTION_ENVIRONMENT,
     GANG_VERSION,

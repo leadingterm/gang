@@ -15,6 +15,9 @@ crate::string_enum! {
     pub enum Capability("capability") {
         /// Public network egress.
         Network = "network",
+        /// Unprivileged user-space hardware instruction counters (`perf_event_open` with
+        /// `exclude_kernel`), which each worker of the fleet proves at startup.
+        PerfCounters = "perf_counters",
     }
 }
 
@@ -24,16 +27,33 @@ impl Capability {
     pub const fn property(self) -> &'static str {
         match self {
             Self::Network => property::NETWORK,
+            Self::PerfCounters => property::PERF_COUNTERS,
         }
+    }
+
+    /// The capability a request property names, if it names one.
+    #[must_use]
+    pub fn from_property(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|capability| capability.property() == key)
+    }
+
+    /// Whether `key` is a capability property whose `value` requests nothing: empty or
+    /// `not-requested`. Such a property is baseline and imposes nothing on matching.
+    #[must_use]
+    pub fn is_unrequested(key: &str, value: &str) -> bool {
+        Self::from_property(key).is_some()
+            && (value.is_empty() || value == CapabilityRequest::NotRequested.as_str())
     }
 }
 
 crate::string_enum! {
-    /// Whether an action requests network access.
-    pub enum NetworkRequest("network request") {
-        /// The action needs no network access.
+    /// Whether an action requests a capability.
+    pub enum CapabilityRequest("capability request") {
+        /// The action does not need the capability.
         NotRequested = "not-requested",
-        /// The action requests network access.
+        /// The action requests the capability.
         Requested = "requested",
     }
 }
@@ -276,13 +296,30 @@ mod tests {
     }
 
     #[test]
-    fn network_request_uses_one_closed_parser() {
-        for request in [NetworkRequest::NotRequested, NetworkRequest::Requested] {
-            assert_eq!(request.as_str().parse::<NetworkRequest>(), Ok(request));
+    fn capability_request_uses_one_closed_parser() {
+        for request in [
+            CapabilityRequest::NotRequested,
+            CapabilityRequest::Requested,
+        ] {
+            assert_eq!(request.as_str().parse::<CapabilityRequest>(), Ok(request));
         }
-        let error = "networked".parse::<NetworkRequest>().unwrap_err();
-        assert_eq!(error.kind(), "network request");
+        let error = "networked".parse::<CapabilityRequest>().unwrap_err();
+        assert_eq!(error.kind(), "capability request");
         assert_eq!(error.expected(), &["not-requested", "requested"]);
+    }
+
+    #[test]
+    fn unrequested_capabilities_are_baseline_only_for_capability_keys() {
+        for key in [property::NETWORK, property::PERF_COUNTERS] {
+            assert!(Capability::is_unrequested(key, ""));
+            assert!(Capability::is_unrequested(key, "not-requested"));
+            assert!(!Capability::is_unrequested(key, "requested"));
+        }
+        assert!(!Capability::is_unrequested(property::CPU_COUNT, ""));
+        assert_eq!(
+            Capability::from_property("perf_counters"),
+            Some(Capability::PerfCounters)
+        );
     }
 
     #[test]

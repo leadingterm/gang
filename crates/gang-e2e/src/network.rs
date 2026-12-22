@@ -11,7 +11,7 @@ use crate::system::{Probe, System};
 /// Returns an error when the system cannot be driven.
 pub fn network<S: System>(system: &S) -> Result<Vec<Check>> {
     system.start_server()?;
-    let outcome = system.build(&[Probe::NetworkRequested])?;
+    let outcome = system.build(&[Probe::CapabilityRequested])?;
     let diagnostic = outcome.stderr.to_ascii_lowercase().replace('_', " ");
     Ok(vec![Check::expect(
         names::network::ADMISSION,
@@ -19,7 +19,7 @@ pub fn network<S: System>(system: &S) -> Result<Vec<Check>> {
             && diagnostic.contains("invalid argument")
             && diagnostic.contains("network")
             && diagnostic.contains("fleet")
-            && system.report(Probe::NetworkRequested).is_err(),
+            && system.report(Probe::CapabilityRequested).is_err(),
         || outcome.exit_summary(),
     )])
 }
