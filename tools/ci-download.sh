@@ -56,12 +56,15 @@ try() {
   local selected id name digest target ids
   zips=$(mktemp -d)
   trap 'rm -rf "$zips"' EXIT
+  # The listing lands in a file first: a process substitution would lose its failure, and a listing that stops after
+  # some pages must fail the try rather than select from the pages that came.
+  run_artifacts >"$zips/listing"
   : >"$zips/selected"
   while IFS=$'\t' read -r id name digest; do
     if [[ -z $ARTIFACT_NAME$ARTIFACT_IDS$ARTIFACT_PATTERN ]] || wanted "$id" "$name"; then
       printf '%s\t%s\t%s\n' "$id" "$name" "$digest" >>"$zips/selected"
     fi
-  done < <(run_artifacts)
+  done <"$zips/listing"
   selected=$(wc -l <"$zips/selected")
   if (( selected == 0 )); then
     echo "No artifact of run $RUN_ID matches $label" >&2

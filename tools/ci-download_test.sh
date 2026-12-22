@@ -33,6 +33,12 @@ echo "$*" >>"$CALLS"
 case $2 in
   --paginate)
     [[ $3 == 'repos/org/repo/actions/runs/7/artifacts?per_page=100' && $4 == --jq ]] || exit 2
+    case $LIST_MODE in
+      fail-first) if [[ ! -e $LIST_STATE ]]; then : >"$LIST_STATE"; echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1; fi ;;
+      fail) echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1 ;;
+      after-first-page) jq -r "$5" "$LISTING/page1.json"; echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1 ;;
+      ok) ;;
+    esac
     for page in "$LISTING"/page*.json; do jq -r "$5" "$page"; done
     ;;
   repos/org/repo/actions/artifacts/*/zip)
@@ -51,12 +57,12 @@ case $2 in
 esac
 GH
 chmod +x "$scratch/bin/gh"
-export PATH="$scratch/bin:$PATH" CALLS="$scratch/calls" LISTING="$scratch" STATE="$scratch/state" ZIP="$scratch/amis.zip"
+export PATH="$scratch/bin:$PATH" CALLS="$scratch/calls" LISTING="$scratch" STATE="$scratch/state" LIST_STATE="$scratch/list-state" ZIP="$scratch/amis.zip"
 export GH_TOKEN=token GH_REPO=org/repo RUN_ID=7
 
 run() { # ENV... ; runs the script with a limit of 1 s
-  : >"$CALLS"; rm -rf "$scratch/dest" "$STATE"
-  env DEST="$scratch/dest" MERGE_MULTIPLE=false ZIP_MODE=ok "$@" "$script" 1 >"$scratch/out" 2>&1 || return 1
+  : >"$CALLS"; rm -rf "$scratch/dest" "$STATE" "$LIST_STATE"
+  env DEST="$scratch/dest" MERGE_MULTIPLE=false ZIP_MODE=ok LIST_MODE=ok "$@" "$script" 1 >"$scratch/out" 2>&1 || return 1
 }
 zips() { grep -c '/zip$' "$CALLS" || true; }
 listings() { grep -c -- '--paginate' "$CALLS" || true; }
@@ -93,6 +99,16 @@ jq --slurpfile first "$scratch/page1.json" '.artifacts += [($first[0].artifacts[
 run ARTIFACT_NAME=gang-amis || fail "a duplicated name failed"
 grep -q 'artifacts/99/zip' "$CALLS" || fail "the newer duplicate was not the one fetched: $(cat "$CALLS")"
 [[ $(zips) == 1 ]] || fail "both duplicates were fetched"
+
+# The listing is the first thing fetched and a failure of it is a failure of the try, not an empty or partial run.
+run ARTIFACT_NAME=gang-amis LIST_MODE=fail-first || { cat "$scratch/out" >&2; fail "one failed listing failed the download"; }
+grep -q '::warning.*failed (exit 1).*Bad Gateway (HTTP 502)' "$scratch/out" || fail "the failed listing is not reported: $(cat "$scratch/out")"
+[[ $(listings) == 2 && $(files) == ./gang-amis.json ]] || fail "a failed listing is listed again: $(listings) listings, $(files)"
+run ARTIFACT_NAME=gang-amis LIST_MODE=fail && fail "two failed listings succeeded"
+grep -q '::error.*failed twice.*Bad Gateway (HTTP 502)' "$scratch/out" || fail "GitHub's error is not shown: $(cat "$scratch/out")"
+if grep -q 'No artifact of run' "$scratch/out"; then fail "a failed listing was reported as a missing artifact: $(cat "$scratch/out")"; fi
+run ARTIFACT_PATTERN='gang-*' MERGE_MULTIPLE=true LIST_MODE=after-first-page && fail "a listing that failed after its first page succeeded with a partial set"
+[[ $(listings) == 2 && $(zips) == 0 ]] || fail "a partial listing was acted on: $(listings) listings, $(zips) zips"
 
 # Nothing to fetch is final: a second try cannot change it.
 run ARTIFACT_NAME=nope && fail "a missing artifact succeeded"
