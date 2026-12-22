@@ -770,11 +770,8 @@ where
                 .await
                 .is_ok()
             {
-                self.replacements.wrote(
-                    replacement.fleet,
-                    replacement.instance,
-                    at.max(replacement.launched_at),
-                );
+                self.replacements
+                    .wrote(replacement.fleet, replacement.instance);
             }
         }
     }

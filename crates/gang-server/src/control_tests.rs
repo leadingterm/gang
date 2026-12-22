@@ -1935,33 +1935,6 @@ async fn a_new_leadership_term_does_not_audit_a_replacement_again() -> TestResul
 }
 
 #[tokio::test]
-async fn a_replacement_before_the_instance_launched_is_not_the_audited_one() -> TestResult {
-    let fixture = ReplacementFixture::new()?;
-    let worker = worker_on(&fixture.instance)?;
-    // An earlier incarnation of the instance name was replaced before this one launched.
-    fixture
-        .repository
-        .record_scaling_event(&ScalingAuditEvent {
-            at: Timestamp::from_unix_millis(0),
-            fleet: fleet_name(),
-            kind: ScalingEventKind::DrainStarted {
-                worker,
-                detail: Some("reason=spot_interruption".to_owned()),
-            },
-            cause: None,
-        })
-        .await?;
-    fixture.provisioner.set_supply(
-        &fleet_name(),
-        supply_with("local-1", Timestamp::from_unix_millis(500_000), 1),
-    );
-    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
-    fixture.control().pass().await;
-    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 2);
-    Ok(())
-}
-
-#[tokio::test]
 async fn an_audited_replacement_is_found_beyond_the_first_page_of_the_log() -> TestResult {
     let fixture = ReplacementFixture::new()?;
     fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
@@ -2277,6 +2250,32 @@ async fn an_unreadable_audit_log_does_not_keep_a_finished_instance_running() -> 
         1,
         "the audit records decisions and never blocks them"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drifting_launch_stamp_does_not_audit_a_cordon_twice() -> TestResult {
+    // The AWS provisioner stamps an instance EC2 no longer describes with the pass's clock, so
+    // its launch time moves forward with every pass.
+    let fixture = ReplacementFixture::new()?;
+    let mut control = fixture.control();
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    for _ in 0..4 {
+        fixture.provisioner.set_supply(
+            &fleet_name(),
+            supply_with("local-1", fixture.clock.wall(), 1),
+        );
+        control.pass().await;
+        fixture.clock.advance(Duration::from_secs(2));
+    }
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    // A new term finds the row whatever stamp the instance has by then.
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        supply_with("local-1", fixture.clock.wall(), 1),
+    );
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
     Ok(())
 }
 
