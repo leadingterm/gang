@@ -4271,11 +4271,47 @@ fn closable_accepted(
         .boxed()
 }
 
+/// Runs an action that holds its public response stream open, hands the controller off while it
+/// does, and returns the drain once the action has finished.
+async fn hand_off_while_a_stream_is_open(
+    plugin: &Engine,
+    channel: &Channel,
+    waiting_for: &Cell<&'static str>,
+) -> Result<gang_spi::ControllerDrain, Box<dyn Error>> {
+    let hold_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let hold_address = hold_listener.local_addr()?.to_string();
+    let held = build_action_with(&[("ISA", "x86-64")], &[(HOLD_ENV, &hold_address)])?;
+    let execution = tokio::spawn({
+        let channel = channel.clone();
+        async move {
+            execute_with_metadata(&channel, held)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    waiting_for.set("the action to hold");
+    let (release, _) = hold_listener.accept().await?;
+
+    // A public response stream that began before the handoff is still open, so the drain cannot be
+    // complete.
+    let mut drain = gang_spi::ControllerDrain::default();
+    plugin.hand_off(&mut drain).await?;
+    assert!(
+        !drain.complete,
+        "the drain completed with a public stream open"
+    );
+    drop(release);
+    waiting_for.set("the action's response");
+    execution.await??;
+    Ok(drain)
+}
+
 /// After cooperative drain and `run_controller` exit, `learned_history()` still flushes the
 /// retained observations while `snapshot()` returns `Unavailable` (§10.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let waiting_for = Cell::new("the controller to serve");
+    Box::pin(within_flow_timeout(&waiting_for, async {
         let scratch = tempfile::tempdir()?;
         let public_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let worker_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -4350,16 +4386,22 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
         );
 
         let channel = public_channel(public_port).await?;
-        execute_with_metadata(&channel, build_action(&[("ISA", "x86-64")])?).await?;
+        let mut drain = hand_off_while_a_stream_is_open(&plugin, &channel, &waiting_for).await?;
         drop(channel);
 
+        waiting_for.set("the worker to stop");
         let _ = worker_stop_tx.send(());
         worker_task.await??;
-        let mut drain = gang_spi::ControllerDrain::default();
-        plugin.hand_off(&mut drain).await?;
-        assert!(drain.complete);
+        // The server notices that the last stream has ended after the client sees its response, so
+        // a drain that is not yet complete is asked again, as the server's own hand-off loop does.
+        waiting_for.set("the handoff to complete");
+        while !drain.complete {
+            plugin.hand_off(&mut drain).await?;
+            tokio::task::yield_now().await;
+        }
         let _ = public_close_tx.send(());
         let _ = worker_close_tx.send(());
+        waiting_for.set("the controller to exit");
         controller.await??;
 
         assert!(matches!(
@@ -4371,9 +4413,9 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
         let mut records = Vec::new();
         plugin.learned_history(now, &mut records).await?;
         assert!(!records.is_empty(), "post-drain learned_history() empty");
-        Ok::<(), Box<dyn Error>>(())
-    })
-    .await?
+        Ok(())
+    }))
+    .await
 }
 
 /// Child helper for [`bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups`].
