@@ -91,6 +91,8 @@ pub struct RecoveryMember {
     pub health: RecoveryHealth,
     /// The instance type the provider launched, when it reports one.
     pub instance_type: Option<gang_types::InstanceType>,
+    /// The member's launch generation relative to its fleet's target.
+    pub generation: crate::InstanceGeneration,
 }
 
 /// The worker fleets, on the compute backend that runs the instances.

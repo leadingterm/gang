@@ -1,0 +1,6 @@
+{
+  "rollout_generation_known": "gang.control.worker.rollout_generation_known",
+  "rollout_stalled": "gang.control.worker.rollout_stalled",
+  "start_failures": "gang.control.fleet.start_failures",
+  "startup_strikes": "gang.control.fleet.startup_strikes"
+}

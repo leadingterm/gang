@@ -1,8 +1,11 @@
 //! A fleet whose new instances never serve buys at a falling pace until a worker registers.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use gang_spi::LaunchFailure;
+use gang_clock::Clock;
+use gang_reconciler::{FailedStart, StartupCause};
+use gang_spi::{InstanceGeneration, LaunchFailure, LaunchTemplateVersion};
 use gang_testkit::TestResult;
 use gang_types::{ActionResources, InstanceLifecycle};
 
@@ -12,6 +15,8 @@ use crate::support::{Harness, X86};
 
 /// Time between passes.
 const TICK: Duration = Duration::from_secs(30);
+/// Time from a pass to the launch of what it bought.
+const LAUNCH_DELAY: Duration = Duration::from_secs(1);
 /// The fleet's `boot_grace`.
 const GRACE: Duration = Duration::from_mins(10);
 /// Instances the queued work needs.
@@ -32,6 +37,20 @@ struct Sim {
     elapsed: Duration,
     bought: Vec<Bought>,
     lifecycle: InstanceLifecycle,
+    /// Whether the provisioner reports generations, so launched instances run the target.
+    targeted: bool,
+}
+
+/// The launch generation `version` of the test fleet.
+fn generation(version: u64) -> BTreeMap<String, LaunchTemplateVersion> {
+    [(
+        "gang-x86".to_owned(),
+        LaunchTemplateVersion {
+            id: "lt".to_owned(),
+            version,
+        },
+    )]
+    .into()
 }
 
 impl Sim {
@@ -45,7 +64,34 @@ impl Sim {
             elapsed: Duration::ZERO,
             bought: Vec::new(),
             lifecycle: InstanceLifecycle::InService,
+            targeted: false,
         })
+    }
+
+    /// The fleet's target becomes launch generation `version`; what it launches runs it.
+    fn deploy(&mut self, version: u64) -> TestResult {
+        self.h.supply_mut(X86)?.target_generation = Some(generation(version));
+        self.targeted = true;
+        Ok(())
+    }
+
+    /// A worker of the target generation serves, as the first of a fleet that then scales to zero.
+    fn serve_then_scale_to_zero(&mut self) -> TestResult {
+        self.h
+            .launch(X86, "serving", InstanceLifecycle::InService, Duration::ZERO)?;
+        self.h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Current;
+        self.h.set_desired_capacity(X86, 1);
+        self.h.connect(X86, "serving")?;
+        self.step()?;
+        self.h.disconnect("serving")?;
+        self.empty_fleet()
+    }
+
+    /// Every instance is gone and nothing is requested.
+    fn empty_fleet(&mut self) -> TestResult {
+        self.h.supply_mut(X86)?.instances.clear();
+        self.h.set_desired_capacity(X86, 0);
+        Ok(())
     }
 
     fn queue(&mut self, count: u32) -> TestResult {
@@ -60,6 +106,9 @@ impl Sim {
     /// One pass, then `TICK` passes; what the fleet bought is launched.
     fn step(&mut self) -> TestResult<Vec<Change>> {
         let steps = changes(&self.h.run());
+        // What the pass bought is launched after the pass read the wall clock, as on a provider.
+        self.h.advance(LAUNCH_DELAY);
+        self.elapsed += LAUNCH_DELAY;
         for change in &steps {
             if let Change::Scale(_, from, to, _) = change {
                 let round = self.bought.len();
@@ -68,6 +117,11 @@ impl Sim {
                     .collect();
                 for name in &instances {
                     self.h.launch(X86, name, self.lifecycle, Duration::ZERO)?;
+                    if self.targeted
+                        && let Some(launched) = self.h.supply_mut(X86)?.instances.last_mut()
+                    {
+                        launched.generation = InstanceGeneration::Current;
+                    }
                 }
                 self.bought.push(Bought {
                     at: self.elapsed,
@@ -251,15 +305,8 @@ fn a_generation_that_has_served_is_never_held() -> TestResult {
 #[test]
 fn a_generation_that_served_stays_proven_when_the_fleet_scales_to_zero() -> TestResult {
     let mut sim = Sim::new()?;
-    sim.h
-        .launch(X86, "serving", InstanceLifecycle::InService, Duration::ZERO)?;
-    sim.h.set_desired_capacity(X86, 1);
-    sim.h.connect(X86, "serving")?;
-    sim.step()?;
-    // The worker goes, and with it the instance: nothing of the fleet serves any more.
-    sim.h.disconnect("serving")?;
-    sim.h.supply_mut(X86)?.instances.clear();
-    sim.h.set_desired_capacity(X86, 0);
+    sim.deploy(1)?;
+    sim.serve_then_scale_to_zero()?;
     sim.queue(DEMAND)?;
     sim.run_until_bought(5)?;
     for index in 1..5 {
@@ -272,28 +319,9 @@ fn a_generation_that_served_stays_proven_when_the_fleet_scales_to_zero() -> Test
 #[test]
 fn a_target_generation_that_changed_is_unproven() -> TestResult {
     let mut sim = Sim::new()?;
-    let generation = |version| {
-        Some(
-            [(
-                "gang-x86".to_owned(),
-                gang_spi::LaunchTemplateVersion {
-                    id: "lt".to_owned(),
-                    version,
-                },
-            )]
-            .into(),
-        )
-    };
-    sim.h.supply_mut(X86)?.target_generation = generation(1);
-    sim.h
-        .launch(X86, "serving", InstanceLifecycle::InService, Duration::ZERO)?;
-    sim.h.set_desired_capacity(X86, 1);
-    sim.h.connect(X86, "serving")?;
-    sim.step()?;
-    sim.h.disconnect("serving")?;
-    sim.h.supply_mut(X86)?.instances.clear();
-    sim.h.set_desired_capacity(X86, 0);
-    sim.h.supply_mut(X86)?.target_generation = generation(2);
+    sim.deploy(1)?;
+    sim.serve_then_scale_to_zero()?;
+    sim.deploy(2)?;
     sim.queue(DEMAND)?;
     sim.run_until_bought(4)?;
     assert!(
@@ -304,36 +332,178 @@ fn a_target_generation_that_changed_is_unproven() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_lone_failed_start_expires() -> TestResult {
-    let mut sim = Sim::new()?;
-    sim.queue(1)?;
-    sim.run_until_bought(1)?;
-    // The attempt fails and the demand goes away; a week later another attempt fails.
-    sim.h.snapshot.queued.clear();
-    sim.run_for(Duration::from_hours(168))?;
+/// Version 1 serves, version 2 fails twice and is held, and the deploy is rolled back.
+fn held_on_version_two(sim: &mut Sim) -> TestResult {
+    sim.deploy(1)?;
+    sim.serve_then_scale_to_zero()?;
+    sim.deploy(2)?;
     sim.queue(DEMAND)?;
     sim.run_until_bought(3)?;
-    assert_eq!(sim.size(2), DEMAND as usize, "{:?}", sim.bought);
+    let hold = sim.h.passes[X86].startup.clone();
     assert!(
-        near(sim.gap(2), GRACE),
-        "a strike a week old is no strike: {:?}",
+        hold.is_some_and(|hold| hold.strikes == 2),
+        "version 2 is held: {:?}",
+        sim.bought
+    );
+    sim.empty_fleet()
+}
+
+#[test]
+fn a_rollback_to_the_generation_that_served_is_not_held() -> TestResult {
+    let mut sim = Sim::new()?;
+    held_on_version_two(&mut sim)?;
+    sim.deploy(1)?;
+    let before = sim.bought.len();
+    sim.run_until_bought(before + 1)?;
+    assert!(sim.h.passes[X86].startup.is_none(), "{:?}", sim.bought);
+    assert_eq!(
+        sim.size(before),
+        DEMAND as usize,
+        "version 1 buys the full demand: {:?}",
+        sim.bought
+    );
+    assert!(sim.gap(before) <= SLACK, "{:?}", sim.bought);
+    Ok(())
+}
+
+#[test]
+fn a_fix_starts_clean_and_a_return_to_the_failed_generation_finds_its_strikes() -> TestResult {
+    let mut sim = Sim::new()?;
+    held_on_version_two(&mut sim)?;
+    sim.deploy(3)?;
+    let before = sim.bought.len();
+    sim.run_until_bought(before + 1)?;
+    assert!(sim.h.passes[X86].startup.is_none(), "{:?}", sim.bought);
+    assert_eq!(sim.size(before), DEMAND as usize, "{:?}", sim.bought);
+    sim.empty_fleet()?;
+    sim.deploy(2)?;
+    let before = sim.bought.len();
+    sim.run_until_bought(before + 1)?;
+    assert_eq!(
+        sim.size(before),
+        1,
+        "version 2 is still unproven and buys a probe: {:?}",
         sim.bought
     );
     Ok(())
 }
 
 #[test]
-fn a_provisioner_that_removes_never_registered_members_owns_their_failed_starts() -> TestResult {
+fn a_target_that_is_briefly_unknown_loses_no_standing() -> TestResult {
     let mut sim = Sim::new()?;
-    sim.h.reconciler.leave_failed_starts_to_removal();
+    held_on_version_two(&mut sim)?;
+    sim.h.snapshot.queued.clear();
+    sim.h.supply_mut(X86)?.target_generation = None;
+    sim.step()?;
+    sim.deploy(1)?;
     sim.queue(DEMAND)?;
-    sim.run_until_bought(5)?;
-    for index in 1..5 {
-        assert!(near(sim.gap(index), GRACE), "{:?}", sim.bought);
-        assert_eq!(sim.size(index), DEMAND as usize, "{:?}", sim.bought);
+    let before = sim.bought.len();
+    sim.run_until_bought(before + 1)?;
+    assert_eq!(sim.size(before), DEMAND as usize, "{:?}", sim.bought);
+    Ok(())
+}
+
+#[test]
+fn strikes_do_not_expire_while_the_fleet_idles() -> TestResult {
+    let mut sim = Sim::new()?;
+    sim.queue(DEMAND)?;
+    sim.run_until_bought(3)?;
+    sim.h.snapshot.queued.clear();
+    sim.empty_fleet()?;
+    sim.run_for(Duration::from_hours(3))?;
+    sim.queue(DEMAND)?;
+    let before = sim.bought.len();
+    sim.run_until_bought(before + 1)?;
+    assert_eq!(
+        sim.size(before),
+        1,
+        "two attempts that never served still hold the fleet: {:?}",
+        sim.bought
+    );
+    Ok(())
+}
+
+#[test]
+fn an_instance_reported_by_both_removers_is_one_strike() -> TestResult {
+    let mut sim = Sim::new()?;
+    sim.queue(DEMAND)?;
+    // Besides the orphan rule, the provisioner's own removal reports every instance that is past
+    // its boot_grace without a worker, as one that removes it for never registering does.
+    for _ in 0..10_000 {
+        if sim.bought.len() >= 3 {
+            break;
+        }
+        let now = sim.h.clock.wall();
+        let reported: Vec<_> = sim
+            .h
+            .supply(X86)?
+            .instances
+            .iter()
+            .filter(|instance| now.saturating_duration_since(instance.launched_at) >= GRACE)
+            .map(|instance| (instance.id.clone(), instance.launched_at))
+            .collect();
+        for (instance, launched_at) in reported {
+            sim.h.reconciler.failed_start(
+                X86,
+                FailedStart {
+                    instance,
+                    instance_type: None,
+                    launched_at,
+                    generation: InstanceGeneration::Unknown,
+                    cause: StartupCause::NeverRegistered,
+                },
+            );
+        }
+        sim.step()?;
     }
-    assert!(sim.h.passes[X86].startup.is_none());
+    assert_eq!(
+        sim.size(2),
+        1,
+        "two strikes hold the fleet: {:?}",
+        sim.bought
+    );
+    assert_eq!(
+        sim.h.passes[X86].startup.as_ref().map(|hold| hold.strikes),
+        Some(2),
+        "one attempt is one strike however many removers report its instances"
+    );
+    Ok(())
+}
+
+#[test]
+fn one_batch_that_fails_over_several_passes_is_one_strike() -> TestResult {
+    let mut h = Harness::with_scaling(vec![fleet("gang-x86", 12, 16)?], settings(50)?);
+    h.settle_term()?;
+    let failed = |instance: &str, launched_at| -> TestResult<FailedStart> {
+        Ok(FailedStart {
+            instance: gang_types::InstanceId::try_new(instance)?,
+            instance_type: None,
+            launched_at,
+            generation: InstanceGeneration::Unknown,
+            cause: StartupCause::NeverRegistered,
+        })
+    };
+    let batch = h.clock.wall();
+    h.reconciler.failed_start(X86, failed("a", batch)?);
+    h.run();
+    assert_eq!(h.passes[X86].startup, None, "one strike holds nothing");
+    // The batch's other instances are reported later, after the first has left the supply.
+    h.advance(TICK);
+    h.reconciler.failed_start(X86, failed("b", batch)?);
+    h.reconciler.failed_start(X86, failed("a", batch)?);
+    h.run();
+    assert_eq!(
+        h.passes[X86].startup, None,
+        "the same attempt is one strike"
+    );
+    h.advance(TICK);
+    h.reconciler.failed_start(X86, failed("c", h.clock.wall())?);
+    h.run();
+    assert_eq!(
+        h.passes[X86].startup.as_ref().map(|hold| hold.strikes),
+        Some(2),
+        "a later launch is the second attempt"
+    );
     Ok(())
 }
 
@@ -402,7 +572,9 @@ impl Pair {
     /// One pass: what each fleet bought is launched, and the second fleet's workers register.
     fn step(&mut self) -> TestResult {
         let round = self.purchases.len();
-        for step in self.h.run() {
+        let steps = self.h.run();
+        self.h.advance(LAUNCH_DELAY);
+        for step in steps {
             if let gang_reconciler::Action::ScaleOut { from, to, .. } = step.action {
                 for index in from..to {
                     let name = format!("fleet-{}-{round}-{index}", step.fleet);
@@ -460,6 +632,7 @@ fn a_probing_fleet_gets_the_probe_and_the_other_fleet_the_rest() -> TestResult {
 #[test]
 fn a_stale_generation_does_not_prove_the_current_one() -> TestResult {
     let mut sim = Sim::new()?;
+    sim.deploy(2)?;
     sim.h
         .launch(X86, "old", InstanceLifecycle::InService, Duration::ZERO)?;
     sim.h.supply_mut(X86)?.instances[0].generation = gang_spi::InstanceGeneration::Stale;

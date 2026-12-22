@@ -1,37 +1,42 @@
 //! The startup-failure backoff: a fleet whose new instances never serve buys capacity at a
 //! falling pace until one of them does.
 //!
-//! A *strike* is an attempt that failed: an instance of this term that ended without a worker ever
-//! having registered on it, and that the previous strike did not already cover (it was not in the
-//! fleet's supply when that strike was struck). A batch that fails together is one strike. Only
-//! one producer reports a provisioner's failed starts: the provider's removal for never
-//! registering where the provisioner has a registration grace, the reconciler's orphan rule where
-//! it has none. A strike expires once it is older than the longest hold plus two boot graces (the
-//! probe bought when the hold lapses has that long to fail), so a lone failure long ago is no
-//! strike. From the second strike the fleet is held: it buys nothing for
-//! `boot_grace · 2^(strikes − 2)`, at most [`MAX_HOLD`], then buys a single probe instance and
-//! nothing more until a worker registers. A failed probe is another strike.
+//! Standing belongs to a launch generation. For each generation a fleet has targeted in this term
+//! there is one record: [`Standing::Proven`] once a worker served on it, or [`Standing::Struck`]
+//! with a count of failed attempts. A generation that served carries no strikes, so "proven with
+//! strikes" cannot be written. The hold in force is the record of the current target: a rollback
+//! finds its generation proven and a fix starts clean, while going back to a generation that was
+//! struck finds its strikes. A target that is briefly unknown loses nothing.
 //!
-//! The hold is for a launch generation that has never produced a worker: a bad image or bad
-//! configuration, which no further purchase repairs. Once a worker of the fleet's target
-//! generation has served in this term, the generation is *proven* and stays so until the target
-//! generation changes, even if the fleet then scales to zero: its strikes clear and its failures
-//! stop counting, because a failure is from then on one bad instance type or one bad instance,
-//! which a hold cannot repair and would only starve the instances that work. Such failures are
-//! still reported, by type, and alarmed.
+//! A *failed start* is an instance that ended without a worker ever registering on it. Evidence
+//! counts only for the generation an instance is known to run: an instance the provisioner calls
+//! `Current` runs the target, a `Stale` or `Unknown` one proves and strikes nothing, and where the
+//! provisioner has no generations at all (no target) everything counts for that one generation. A
+//! failed start is a *strike* when it was launched after the latest strike: instances launched no
+//! later than the strike are the same attempt, so a batch that fails together is one strike
+//! however its failures arrive, and a second report of one instance adds nothing. Strikes do not
+//! expire: only a worker serving on the generation ends them, so two attempts in a row that never
+//! served are the hold's condition however far apart.
 //!
-//! Nothing here persists: a new term starts without strikes and without proof, so after a
-//! handover a fleet at zero that cannot start workers costs up to two full attempts before it is
-//! held, and a fleet at zero that works is held no longer than its first two failures.
+//! From the second strike the fleet is held: it buys nothing for `boot_grace · 2^(strikes − 2)`,
+//! at most [`MAX_HOLD`], then buys a single probe instance and nothing more until a worker serves.
+//! A failed probe is another strike. After two failed first boots a fleet is held for at least one
+//! `boot_grace`, and then it buys one probe at a time until something serves.
+//!
+//! Nothing here persists: a new term starts without records, so after a handover a fleet at zero
+//! is unproven until a worker serves, and the cost of an unproven fleet that cannot start workers
+//! is up to two full-demand attempts before it is held.
 
 use std::collections::BTreeMap;
+use std::mem;
 use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
-use gang_spi::LaunchTemplateVersion;
+use gang_spi::{InstanceGeneration, LaunchTemplateVersion};
 use gang_types::{InstanceId, InstanceType};
 
-/// The launch generation a fleet targets, as its provisioner reports it.
+/// The launch generation a fleet targets, as its provisioner reports it; `None` where the
+/// provisioner has none, or does not know it.
 pub(crate) type Generation = Option<BTreeMap<String, LaunchTemplateVersion>>;
 
 /// The longest a fleet is held between probes. An hour is long enough that a fleet that cannot
@@ -39,8 +44,11 @@ pub(crate) type Generation = Option<BTreeMap<String, LaunchTemplateVersion>>;
 /// is held is noticed within the hour.
 pub(crate) const MAX_HOLD: Duration = Duration::from_hours(1);
 
-/// Strikes before a fleet is held: one orphan is routine, two consecutive attempts are not.
+/// Strikes before a fleet is held: one failed attempt is routine, two in a row are not.
 const HOLD_AT: u32 = 2;
+
+/// Generations remembered per fleet; a term sees a handful of deploys.
+const MAX_GENERATIONS: usize = 8;
 
 /// How an instance failed to start a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +57,21 @@ pub enum StartupCause {
     Orphan,
     /// The provider's registration grace passed with no worker admitted on it, and it was removed.
     NeverRegistered,
+}
+
+/// An instance that ended without a worker ever having registered on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedStart {
+    /// The instance.
+    pub instance: InstanceId,
+    /// Its instance type, when the provider reports one.
+    pub instance_type: Option<InstanceType>,
+    /// When it was launched.
+    pub launched_at: Timestamp,
+    /// Its launch generation relative to the fleet's target, as the provisioner reported it.
+    pub generation: InstanceGeneration,
+    /// How it failed.
+    pub cause: StartupCause,
 }
 
 /// A fleet that buys capacity at a reduced pace because its new instances never served.
@@ -63,7 +86,7 @@ pub struct StartupHold {
     /// Its instance type, when the provider reports one.
     pub instance_type: Option<InstanceType>,
     /// When the fleet may buy a probe instance, by the wall clock; `None` once it may, until a
-    /// worker registers.
+    /// worker serves.
     pub resume_at: Option<Timestamp>,
 }
 
@@ -77,136 +100,146 @@ impl StartupHold {
 
 #[derive(Debug, Clone)]
 struct Strike {
-    /// The instance whose failure began the strike.
     instance: InstanceId,
     instance_type: Option<InstanceType>,
     cause: StartupCause,
-    /// When the strike was struck.
     at: Tick,
     wall: Timestamp,
-    /// The instances in the fleet's supply when it was struck: the attempt the strike counts. A
-    /// failure among them belongs to it, and only an instance bought after it can be another.
-    covered: Vec<InstanceId>,
 }
 
-/// The first qualifying failure of a pass.
-#[derive(Debug)]
-struct Failure {
-    instance: InstanceId,
-    instance_type: Option<InstanceType>,
-    cause: StartupCause,
+/// What a fleet knows of one launch generation.
+#[derive(Debug, Clone)]
+enum Standing {
+    /// A worker served on it in this term.
+    Proven,
+    /// Failed attempts, and none served; at least one.
+    Struck { count: u32, latest: Strike },
 }
 
 #[derive(Debug, Default)]
-struct FleetStrikes {
-    count: u32,
-    latest: Option<Strike>,
-    /// The first qualifying failure of the running pass.
-    failed: Option<Failure>,
-    /// A worker of a non-stale generation served in the running pass.
-    served: bool,
-    /// The target generation a worker has served on, until the target changes.
-    proven: Option<Generation>,
+struct FleetStanding {
+    /// The last target the provisioner reported, kept while it reports none.
+    current: Generation,
+    standings: Vec<(Generation, Standing)>,
+    /// Failed starts reported since the last settle, with the generation each counts for.
+    failed: Vec<(Generation, FailedStart)>,
 }
 
-/// The strikes of every fleet, in configured order.
+impl FleetStanding {
+    /// The generation evidence about an instance counts for: where the provisioner has no
+    /// generations, the one there is; otherwise the target, for an instance known to run it and
+    /// for no other.
+    fn evidence_for(&self, instance: InstanceGeneration) -> Option<Generation> {
+        match (&self.current, instance) {
+            (None, _) => Some(None),
+            (Some(_), InstanceGeneration::Current) => Some(self.current.clone()),
+            (Some(_), _) => None,
+        }
+    }
+
+    fn standing(&self, key: &Generation) -> Option<&Standing> {
+        self.standings
+            .iter()
+            .find_map(|(held, standing)| (held == key).then_some(standing))
+    }
+
+    fn set(&mut self, key: &Generation, standing: Standing) {
+        if let Some(held) = self.standings.iter_mut().find(|(held, _)| held == key) {
+            held.1 = standing;
+            return;
+        }
+        if self.standings.len() >= MAX_GENERATIONS
+            && let Some(oldest) = self
+                .standings
+                .iter()
+                .position(|(held, _)| held != &self.current)
+        {
+            self.standings.remove(oldest);
+        }
+        self.standings.push((key.clone(), standing));
+    }
+
+    /// Strikes the generation of `start` unless it is proven or `start` belongs to the attempt of
+    /// the latest strike.
+    fn strike(&mut self, key: &Generation, start: FailedStart, (now, wall): (Tick, Timestamp)) {
+        let count = match self.standing(key) {
+            Some(Standing::Proven) => return,
+            Some(Standing::Struck { latest, .. }) if start.launched_at <= latest.wall => return,
+            Some(Standing::Struck { count, .. }) => count.saturating_add(1),
+            None => 1,
+        };
+        let latest = Strike {
+            instance: start.instance,
+            instance_type: start.instance_type,
+            cause: start.cause,
+            at: now,
+            wall,
+        };
+        self.set(key, Standing::Struck { count, latest });
+    }
+}
+
+/// The standing of every fleet's launch generations, in configured order.
 #[derive(Debug)]
 pub(crate) struct Startup {
-    fleets: Vec<FleetStrikes>,
+    fleets: Vec<FleetStanding>,
 }
 
 impl Startup {
     pub(crate) fn new(fleets: usize) -> Self {
         Self {
-            fleets: (0..fleets).map(|_| FleetStrikes::default()).collect(),
+            fleets: (0..fleets).map(|_| FleetStanding::default()).collect(),
         }
     }
 
-    /// Notes that `instance` ended without ever serving. It is a failed attempt, and adds a
-    /// strike, only if `counts` and the previous strike did not already cover it.
-    pub(crate) fn failed(
-        &mut self,
-        fleet: usize,
-        instance: &InstanceId,
-        instance_type: Option<InstanceType>,
-        cause: StartupCause,
-        counts: bool,
-    ) {
-        let strikes = &mut self.fleets[fleet];
-        let new_attempt = strikes
-            .latest
-            .as_ref()
-            .is_none_or(|strike| !strike.covered.contains(instance));
-        if counts && new_attempt && strikes.failed.is_none() {
-            strikes.failed = Some(Failure {
-                instance: instance.clone(),
-                instance_type,
-                cause,
-            });
+    /// Notes the fleet's target, which a provisioner that has no generation reports as `None`; an
+    /// unknown target after a known one changes nothing.
+    pub(crate) fn target(&mut self, fleet: usize, target: &Generation) {
+        if target.is_some() {
+            self.fleets[fleet].current.clone_from(target);
         }
     }
 
-    /// Notes that a worker serves on an instance that is not of an obsolete generation.
-    pub(crate) fn served(&mut self, fleet: usize) {
-        self.fleets[fleet].served = true;
+    /// Notes that a worker serves on an instance of `generation`: the fleet's generation is
+    /// proven.
+    pub(crate) fn served(&mut self, fleet: usize, generation: InstanceGeneration) {
+        let standing = &mut self.fleets[fleet];
+        if let Some(key) = standing.evidence_for(generation) {
+            standing.set(&key, Standing::Proven);
+        }
     }
 
-    /// Settles the pass's observations of `fleet`, whatever their order: a proven target
-    /// generation clears every strike and counts none, otherwise a failed attempt adds one
-    /// covering `instances`. Returns the hold now in force.
-    pub(crate) fn settle<'a>(
+    /// Notes that `start`, launched in this term, ended without ever serving. The next settle
+    /// counts it, against the generation it is known to run now.
+    pub(crate) fn failed(&mut self, fleet: usize, start: FailedStart) {
+        let standing = &mut self.fleets[fleet];
+        if let Some(key) = standing.evidence_for(start.generation) {
+            standing.failed.push((key, start));
+        }
+    }
+
+    /// Counts the failed starts reported since the last settle, then returns the hold in force on
+    /// `fleet`: the current target's strikes, once there are enough.
+    pub(crate) fn settle(
         &mut self,
         fleet: usize,
         boot_grace: Duration,
         (now, wall): (Tick, Timestamp),
-        (generation, instances): (&Generation, impl Iterator<Item = &'a InstanceId>),
     ) -> Option<StartupHold> {
-        let strikes = &mut self.fleets[fleet];
-        let failed = strikes.failed.take();
-        if strikes
-            .proven
-            .as_ref()
-            .is_some_and(|proven| proven != generation)
-        {
-            strikes.proven = None;
+        let standing = &mut self.fleets[fleet];
+        for (key, start) in mem::take(&mut standing.failed) {
+            standing.strike(&key, start, (now, wall));
         }
-        if std::mem::take(&mut strikes.served) && strikes.proven.is_none() {
-            strikes.proven = Some(generation.clone());
-        }
-        let expired = strikes.latest.as_ref().is_some_and(|strike| {
-            now.saturating_duration_since(strike.at) >= MAX_HOLD.saturating_add(boot_grace * 2)
-        });
-        if expired || strikes.proven.is_some() {
-            strikes.count = 0;
-            strikes.latest = None;
-        }
-        if strikes.proven.is_some() {
+        let Some(Standing::Struck { count, latest }) = standing.standing(&standing.current) else {
+            return None;
+        };
+        if *count < HOLD_AT {
             return None;
         }
-        if let Some(Failure {
-            instance,
-            instance_type,
-            cause,
-        }) = failed
-        {
-            strikes.count = strikes.count.saturating_add(1);
-            strikes.latest = Some(Strike {
-                instance,
-                instance_type,
-                cause,
-                at: now,
-                wall,
-                covered: instances.cloned().collect(),
-            });
-        }
-        let latest = strikes.latest.as_ref()?;
-        if strikes.count < HOLD_AT {
-            return None;
-        }
-        let hold = hold_after(strikes.count, boot_grace);
+        let hold = hold_after(*count, boot_grace);
         let holding = now.saturating_duration_since(latest.at) < hold;
         Some(StartupHold {
-            strikes: strikes.count,
+            strikes: *count,
             cause: latest.cause,
             instance: latest.instance.clone(),
             instance_type: latest.instance_type.clone(),

@@ -319,6 +319,7 @@ impl Fleets {
         into.clear();
         let names = GroupNames::of(fleet);
         let groups = self.observe_groups(&names).await?;
+        let fleet_groups = FleetGroups::read(&groups, &names)?;
         let mut members = HashMap::new();
         for group in groups.auto_scaling_groups().iter().filter(|group| {
             group
@@ -368,6 +369,12 @@ impl Fleets {
             };
             let id = InstanceId::try_new(id.to_owned())
                 .map_err(|_| AwsError::malformed(DESCRIBE_INSTANCES, "instance id"))?;
+            let generation = fleet_groups
+                .groups()
+                .find_map(|group| group.member(&id))
+                .map_or(gang_spi::InstanceGeneration::Unknown, |member| {
+                    member.generation
+                });
             into.push(RecoveryMember {
                 incarnation: FleetIncarnation {
                     fleet: fleet.name.clone(),
@@ -378,6 +385,7 @@ impl Fleets {
                 instance_type: current
                     .instance_type()
                     .and_then(|kind| gang_types::InstanceType::try_new(kind.as_str()).ok()),
+                generation,
             });
             Ok(())
         })

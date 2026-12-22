@@ -22,6 +22,7 @@
 //! ```
 
 mod actions;
+mod alarms;
 mod api;
 mod api_error;
 mod attempts;
