@@ -4503,7 +4503,18 @@ pub(crate) mod tests {
             fs::create_dir_all(root.join("work/.graveyard/old"))?;
             fs::write(root.join("work/stale-file"), b"old")?;
 
-            let spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
+            // The reported peak is the sampled working set whenever the sampler measured the
+            // attempt, and the sandbox's own report only when it did not (`AttemptUsage`). The
+            // report is what this test feeds the action result, so the memory sampling interval
+            // is out of reach and cannot measure the child, however long it lives.
+            let mut spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
+            spec.actions = Arc::new(ActionsConfig {
+                memory: gang_config::MemoryTuning {
+                    sample_interval: gang_types::NonZeroDuration::from_hours(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
             let content = Arc::new(MemoryContentStore::new());
             let actions = Arc::new(MemoryActionStore::new());
             let (controller, mut sessions) = MockController::new();
