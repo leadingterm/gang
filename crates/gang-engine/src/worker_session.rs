@@ -5,7 +5,7 @@
 //! `Register` -> `Registered` handshake, sends periodic `KeepAlive` frames with store and memory
 //! telemetry, forwards inbound controller messages (`Assign`, `Kill`, `SetDraining`, `Rehome`),
 //! sends outbound worker messages (`Accept`, `Decline`, `Executed`, `Completed`, `GoingAway`),
-//! reconnects with exponential backoff and jitter capped at `connect_timeout`, handles `Rehome`
+//! reconnects with exponential backoff and jitter capped at [`RECONNECT_DELAY_CAP`], handles `Rehome`
 //! immediately on a fresh session, and stops without reconnecting on revocation or
 //! unauthenticated refusals.
 
@@ -15,7 +15,7 @@ use std::pin::{Pin, pin};
 use std::time::Duration;
 
 use futures::{StreamExt as _, stream};
-use gang_clock::Clock;
+use gang_clock::{Clock, Tick};
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_reapi::leadingterm::gang::worker::v1::worker_message::Kind as WorkerKind;
@@ -38,6 +38,20 @@ const DEFAULT_OUTBOUND_BUFFER: NonZeroUsize = NonZeroUsize::new(64).expect("64 i
 /// Default initial reconnect backoff before exponential doubling.
 const DEFAULT_INITIAL_BACKOFF: NonZeroDuration = NonZeroDuration::from_millis(100);
 
+/// The longest a worker waits between attempts to reach its controller, however long the outage.
+///
+/// A controller hand-off leaves workers refused until the successor is promoted; a worker idle
+/// through it is back only after its current delay, so the cap is the most that delay can add to
+/// the time no work starts. It is independent of `[worker] connect_timeout`, which bounds one
+/// attempt. At one attempt per second a fleet of N workers sends the controller about 1.3 N
+/// connection attempts per second; the delay is jittered so they do not arrive in step.
+const RECONNECT_DELAY_CAP: Duration = Duration::from_secs(1);
+
+/// How often a worker that keeps failing to reach its controller says so: the first failure of an
+/// outage is reported at once, later ones once per interval with the count held back, so a
+/// controller that is down for hours does not fill the log at one line per attempt.
+const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Maximum wait when flushing a final `GoingAway` frame before tearing down the stream.
 const GOING_AWAY_FLUSH_CAP: Duration = Duration::from_millis(250);
 
@@ -52,8 +66,7 @@ const MIN_KEEPALIVE: Duration = Duration::from_millis(1);
 pub struct SessionConfig {
     /// Initial `Register` payload sent as the first frame of every session generation.
     pub register: proto::Register,
-    /// Timeout for dialing a channel and completing the `Register` -> `Registered` handshake,
-    /// and the cap on reconnect backoff.
+    /// Timeout for dialing a channel and completing the `Register` -> `Registered` handshake.
     pub connect_timeout: NonZeroDuration,
     /// Fallback `KeepAlive` cadence used when `Registered.keepalive_interval` is absent or zero.
     pub keepalive_interval: NonZeroDuration,
@@ -355,7 +368,7 @@ pub fn generate_worker_id(instance: &InstanceId) -> Result<WorkerId, SessionErro
 }
 
 /// Computes exponential reconnect backoff with equal jitter in `[ceiling / 2, ceiling]`, capped
-/// at `cap`.
+/// at `cap`, where `ceiling` is `initial * 2^attempt`.
 #[must_use]
 pub fn backoff_delay(attempt: u32, initial: Duration, cap: Duration, entropy: u64) -> Duration {
     let cap = cap.max(Duration::from_millis(1));
@@ -420,6 +433,7 @@ where
         InstanceId::try_new(&config.register.instance).map_err(SessionError::InvalidInstance)?;
     let mut stop = pin!(stop);
     let mut attempt: u32 = 0;
+    let mut retry_log = RetryLog::default();
 
     loop {
         if futures::poll!(stop.as_mut()).is_ready() {
@@ -427,38 +441,44 @@ where
         }
 
         let generation_id = generate_worker_id(&instance)?;
-        let Some(connected) = dial_with_timeout(config, connector, clock, stop.as_mut()).await?
-        else {
-            if let Some(outcome) = sleep_backoff(config, attempt, clock, stop.as_mut()).await {
-                return outcome;
-            }
-            attempt = attempt.saturating_add(1);
-            continue;
-        };
-
-        let outcome = run_one_session(
-            config,
-            connected,
-            &generation_id,
-            telemetry,
-            clock,
-            &events,
-            stop.as_mut(),
-        )
-        .await?;
-
-        match outcome {
-            LoopControl::Stopped => return Ok(()),
-            LoopControl::Rehome => {
-                attempt = 0;
-            }
-            LoopControl::Reconnect | LoopControl::HandshakeFailed => {
-                if let Some(outcome) = sleep_backoff(config, attempt, clock, stop.as_mut()).await {
-                    return outcome;
+        let failure = match dial_with_timeout(config, connector, clock, stop.as_mut()).await? {
+            Dialed::Stopped => return Ok(()),
+            Dialed::Failed(failure) => Some(failure),
+            Dialed::Connected(connected) => {
+                let outcome = run_one_session(
+                    config,
+                    connected,
+                    &generation_id,
+                    telemetry,
+                    clock,
+                    &events,
+                    stop.as_mut(),
+                )
+                .await?;
+                match outcome {
+                    LoopControl::Stopped => return Ok(()),
+                    LoopControl::Rehome => {
+                        retry_log.recovered();
+                        attempt = 0;
+                        continue;
+                    }
+                    LoopControl::Reconnect => {
+                        retry_log.recovered();
+                        None
+                    }
+                    LoopControl::HandshakeFailed(failure) => Some(failure),
                 }
-                attempt = attempt.saturating_add(1);
             }
+        };
+        if let Some(failure) = failure
+            && let Some(held_back) = retry_log.due(clock.monotonic())
+        {
+            failure.report(&generation_id, config.connect_timeout.get(), held_back);
         }
+        if let Some(outcome) = sleep_backoff(config, attempt, clock, stop.as_mut()).await {
+            return outcome;
+        }
+        attempt = attempt.saturating_add(1);
     }
 }
 
@@ -466,7 +486,70 @@ enum LoopControl {
     Stopped,
     Rehome,
     Reconnect,
-    HandshakeFailed,
+    HandshakeFailed(Unreached),
+}
+
+/// Why one attempt to reach the controller failed; every one is retried after a backoff.
+enum Unreached {
+    Dial(String),
+    DialTimedOut,
+    Registration(String),
+    RegistrationTimedOut,
+}
+
+impl Unreached {
+    fn report(&self, generation_id: &WorkerId, connect_timeout: Duration, held_back: u64) {
+        match self {
+            Self::Dial(error) => tracing::warn!(held_back, %error, "worker dial failed"),
+            Self::DialTimedOut => {
+                tracing::warn!(held_back, timeout = ?connect_timeout, "worker dial timed out");
+            }
+            Self::Registration(reason) => {
+                tracing::warn!(held_back, %generation_id, %reason, "worker registration failed");
+            }
+            Self::RegistrationTimedOut => tracing::warn!(
+                held_back,
+                %generation_id,
+                timeout = ?connect_timeout,
+                "worker registration timed out"
+            ),
+        }
+    }
+}
+
+/// Decides which failed attempts of one outage are reported: the first, then one per
+/// [`RETRY_LOG_INTERVAL`].
+#[derive(Default)]
+struct RetryLog {
+    reported_at: Option<Tick>,
+    held_back: u64,
+}
+
+impl RetryLog {
+    /// The number of failures held back since the last report, if this failure at `now` is to be
+    /// reported.
+    fn due(&mut self, now: Tick) -> Option<u64> {
+        let quiet = self
+            .reported_at
+            .is_some_and(|at| now.saturating_duration_since(at) < RETRY_LOG_INTERVAL);
+        if quiet {
+            self.held_back = self.held_back.saturating_add(1);
+            return None;
+        }
+        self.reported_at = Some(now);
+        Some(std::mem::take(&mut self.held_back))
+    }
+
+    /// Ends the outage: the next failure is reported at once.
+    fn recovered(&mut self) {
+        *self = Self::default();
+    }
+}
+
+enum Dialed {
+    Connected(ConnectedChannel),
+    Stopped,
+    Failed(Unreached),
 }
 
 async fn dial_with_timeout<C: SessionConnector, K: Clock>(
@@ -474,22 +557,18 @@ async fn dial_with_timeout<C: SessionConnector, K: Clock>(
     connector: &mut C,
     clock: &K,
     mut stop: Pin<&mut impl Future<Output = ()>>,
-) -> Result<Option<ConnectedChannel>, SessionError> {
+) -> Result<Dialed, SessionError> {
     tokio::select! {
         biased;
-        () = &mut stop => Ok(None),
+        () = &mut stop => Ok(Dialed::Stopped),
         dialed = clock.timeout(config.connect_timeout.get(), connector.connect()) => {
             match dialed {
-                Ok(Ok(connected)) => Ok(Some(connected)),
+                Ok(Ok(connected)) => Ok(Dialed::Connected(connected)),
                 Ok(Err(ConnectError::Revoked(error))) => Err(SessionError::Revoked(error)),
-                Ok(Err(ConnectError::Transient(error))) => {
-                    tracing::warn!(error = %gang_types::error_chain(error.as_ref()), "worker dial failed");
-                    Ok(None)
-                }
-                Err(_elapsed) => {
-                    tracing::warn!(timeout = ?config.connect_timeout.get(), "worker dial timed out");
-                    Ok(None)
-                }
+                Ok(Err(ConnectError::Transient(error))) => Ok(Dialed::Failed(Unreached::Dial(
+                    gang_types::error_chain(error.as_ref()).to_string(),
+                ))),
+                Err(_elapsed) => Ok(Dialed::Failed(Unreached::DialTimedOut)),
             }
         }
     }
@@ -530,12 +609,10 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
             Ok(Ok(registered)) => registered,
             Ok(Err(HandshakeError::Terminal(err))) => return Err(err),
             Ok(Err(HandshakeError::Transient(reason))) => {
-                tracing::warn!(%generation_id, %reason, "worker registration failed");
-                return Ok(LoopControl::HandshakeFailed);
+                return Ok(LoopControl::HandshakeFailed(Unreached::Registration(reason)));
             }
             Err(_elapsed) => {
-                tracing::warn!(%generation_id, timeout = ?config.connect_timeout.get(), "worker registration timed out");
-                return Ok(LoopControl::HandshakeFailed);
+                return Ok(LoopControl::HandshakeFailed(Unreached::RegistrationTimedOut));
             }
         }
     };
@@ -939,7 +1016,7 @@ async fn sleep_backoff<K: Clock>(
     let delay = backoff_delay(
         attempt,
         config.initial_backoff.get(),
-        config.connect_timeout.get(),
+        RECONNECT_DELAY_CAP,
         random_entropy(),
     );
     tokio::select! {
@@ -998,7 +1075,7 @@ mod tests {
     use std::collections::HashMap;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
     use gang_clock::{SystemClock, TestClock, Timestamp};
@@ -1204,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn backoff_delay_grows_exponentially_with_jitter_and_caps_at_connect_timeout() {
+    fn backoff_delay_grows_exponentially_with_jitter_and_caps_at_the_given_ceiling() {
         let initial = Duration::from_millis(100);
         let cap = Duration::from_secs(5);
         for attempt in 0..12 {
@@ -1755,6 +1832,118 @@ mod tests {
         task.await??;
         server.abort();
         Ok(())
+    }
+
+    // A worker that backed off through a long refusal must be back about a second after the
+    // controller is ready, whatever one connection attempt is allowed to take.
+    #[tokio::test]
+    async fn refused_worker_returns_within_a_second_of_the_controller_becoming_ready() -> TestResult
+    {
+        let (controller, mut sessions) = MockController::new();
+        let (addr, server) = spawn_mock_server(controller).await?;
+        let controller_ready = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempted = Arc::new(Notify::new());
+        let uri = format!("http://{addr}");
+        let ready_ref = Arc::clone(&controller_ready);
+        let attempts_ref = Arc::clone(&attempts);
+        let attempted_ref = Arc::clone(&attempted);
+        let mut connector = move || {
+            let uri = uri.clone();
+            let ready = Arc::clone(&ready_ref);
+            let attempts = Arc::clone(&attempts_ref);
+            let attempted = Arc::clone(&attempted_ref);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                attempted.notify_one();
+                if !ready.load(Ordering::SeqCst) {
+                    return Err(ConnectError::Transient(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "controller not ready",
+                    ))));
+                }
+                let endpoint = Endpoint::from_shared(uri)
+                    .map_err(|err| ConnectError::Transient(Box::new(err)))?;
+                let channel = endpoint
+                    .connect()
+                    .await
+                    .map_err(|err| ConnectError::from_transport(Box::new(err)))?;
+                Ok(ConnectedChannel {
+                    channel,
+                    revoked: None,
+                })
+            }
+        };
+
+        let config = test_config(NonZeroDuration::from_secs(5));
+        let telemetry = || (WorkerCacheStats::default(), None);
+        let (events_tx, _events_rx) = mpsc::channel(config.event_buffer.get());
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let clock = Arc::new(TestClock::new(Timestamp::UNIX_EPOCH));
+        let run_clock = Arc::clone(&clock);
+        let task = tokio::spawn(async move {
+            run_session(
+                &config,
+                &mut connector,
+                &telemetry,
+                &run_clock,
+                events_tx,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+
+        // Ten refusals, each followed by the whole backoff, so the delay has stopped growing.
+        for expected in 1..=10 {
+            while attempts.load(Ordering::SeqCst) < expected {
+                attempted.notified().await;
+            }
+            tokio::task::yield_now().await;
+            if expected < 10 {
+                clock.advance(Duration::from_secs(5));
+            }
+        }
+        controller_ready.store(true, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(1));
+
+        let session = tokio::time::timeout(Duration::from_secs(10), sessions.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            session.is_some(),
+            "the worker did not reconnect within a second of the controller becoming ready"
+        );
+
+        let _ = stop_tx.send(());
+        task.await??;
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn an_outage_is_reported_at_once_and_then_once_per_interval() {
+        let clock = TestClock::new(Timestamp::UNIX_EPOCH);
+        let mut log = RetryLog::default();
+        assert_eq!(log.due(clock.monotonic()), Some(0), "the first failure");
+        for second in 1..RETRY_LOG_INTERVAL.as_secs() {
+            clock.advance(Duration::from_secs(1));
+            assert_eq!(log.due(clock.monotonic()), None, "failure at {second}s");
+        }
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            log.due(clock.monotonic()),
+            Some(RETRY_LOG_INTERVAL.as_secs() - 1),
+            "one report per interval, counting what it held back"
+        );
+        log.recovered();
+        assert_eq!(
+            log.due(clock.monotonic()),
+            Some(0),
+            "the first failure of a new outage"
+        );
     }
 
     #[tokio::test]
