@@ -1057,6 +1057,54 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// A session the fake starts for a command ends with its launcher, as the real sandbox does
+    /// under `--die-with-parent`: dropping the running action kills the launcher, and the command,
+    /// which left the launcher's process group, must go with it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_exec_session_ends_with_its_launcher() -> Result<(), Box<dyn std::error::Error>> {
+        let _spawn = SPAWN.lock().await;
+        let directory = tempfile::tempdir()?;
+        let fifo = directory.path().join("record");
+        make_fifo(&fifo)?;
+        let program = fake_bwrap()?;
+        let bwrap = Bwrap::build(
+            BwrapConfig {
+                program: program.clone(),
+                ..config(directory.path())
+            },
+            &context(),
+        )?;
+        let argv = [
+            OsString::from("exec-session"),
+            program.into_os_string(),
+            OsString::from("action"),
+            fifo.clone().into_os_string(),
+        ];
+        let spec = ActionExecutionSpec {
+            read_only_trees: &[],
+            ephemeral_dirs: &[],
+            command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
+            launcher: &[],
+            environment: &[],
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
+            working_directory: directory.path(),
+            network: NetworkAccess::Offline,
+            memory_cgroup: None,
+        };
+
+        let running = bwrap.start(&spec).await?;
+        let record = open_record(fifo).await?;
+        let (record, line) = next_line(record).await?;
+        assert_eq!(line, "ready\n");
+        drop(running);
+        let (_record, line) = next_line(record).await?;
+        assert_eq!(line, "", "the command outlived its launcher");
+        Ok(())
+    }
+
     /// Relays a termination to the action once the sandbox runs it. The action records the
     /// termination itself and bwrap is not signalled, so bwrap exits with the action's status.
     #[cfg(target_os = "linux")]
