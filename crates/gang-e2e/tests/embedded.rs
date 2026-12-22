@@ -4152,8 +4152,15 @@ async fn retry_uses_fresh_attempt_workspace_without_waiting_on_cleanup() -> Test
         first_worker.task.await??;
         drop(hold_1);
 
-        // Start a replacement worker sharing the same work_directory.
-        harness.add_worker(paths.clone(), default_fleet()?)?;
+        // The replacement keeps the work directory, whose attempt directories are the subject
+        // here, but not the fast cache. That cache's lock is an open file description, which a
+        // child forked by any other test of this process holds until it execs, so reopening the
+        // cache in that moment is refused.
+        let replacement = WorkerPaths {
+            fast: scratch.path().join("replacement-fast"),
+            ..paths.clone()
+        };
+        harness.add_worker(replacement, default_fleet()?)?;
         waiting_for.set("the retry to report its work directory");
         let (dir_stream_2, _) = harness
             .while_workers_run(async { Ok(workdir_listener.accept().await?) })
