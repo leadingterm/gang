@@ -1744,12 +1744,15 @@ async fn replacement_cordon_forwards_destroy_mode_for_current_worker() -> TestRe
             draining: true,
             ..idle_worker(&name, clock.wall())?
         }],
+        // The fleet needs the machine's slot, so the pass buys capacity for the demand and the
+        // departing machine is replaced rather than lowering the request.
+        queued: vec![queued_demand(FleetSet::prefix(1)?)],
         ..SchedulerSnapshot::default()
     });
     assert_eq!(
         control.pass().await,
         PassOutcome::Completed {
-            applied: 1,
+            applied: 2,
             failed: 0
         }
     );

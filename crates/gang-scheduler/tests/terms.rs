@@ -127,7 +127,7 @@ fn configuration_rollout_uses_real_scheduler_replacement_cordon() {
         &mut fleets,
         &mut plan,
     );
-    assert!(plan.steps.iter().any(|step| matches!(&step.action, Action::Terminate { instance, mode: gang_spi::TerminationMode::Replace, .. } if instance == old.as_ref())));
+    assert!(plan.steps.iter().any(|step| matches!(&step.action, Action::Terminate { instance, mode: gang_spi::TerminationMode::ScaleIn, .. } if instance == old.as_ref())));
 }
 
 fn reconcile_snapshot(
