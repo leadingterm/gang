@@ -119,17 +119,14 @@ fn check_projections(sim: &mut Sim, context: &str) {
         ListingLimits {
             running: 0,
             queued: 0,
-            waiters: 4,
         },
         ListingLimits {
             running: 1,
             queued: 1,
-            waiters: 4,
         },
         ListingLimits {
             running: 4,
             queued: 6,
-            waiters: 4,
         },
     ] {
         sim.scheduler.actions(limits, &mut sim.view);

@@ -2939,26 +2939,28 @@ mod tests {
         spec
     }
 
-    async fn waiting_builds(handle: &ControllerHandle) -> Vec<BuildId> {
+    async fn running_builds(handle: &ControllerHandle) -> Vec<BuildId> {
         let mut view = ActionsView::default();
         handle
             .actions(
                 ListingLimits {
                     running: 8,
                     queued: 8,
-                    waiters: 8,
                 },
                 &mut view,
             )
             .await
             .expect("actions");
         assert_eq!(view.running.len(), 1, "one execution runs");
-        assert_eq!(view.running[0].truncated_waiters, 0);
-        view.running[0].waiters.clone()
+        view.waiting
+            .iter()
+            .filter(|row| row.running > 0)
+            .map(|row| row.build)
+            .collect()
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_running_action_lists_the_builds_that_submitted_or_joined_it_while_they_wait() {
+    async fn a_running_action_counts_the_builds_that_submitted_or_joined_it_while_they_wait() {
         let (handle, task, _clock) = controller_with_policy(patient_policy());
         let mut worker = handle
             .register_worker(worker_reg("i-wait", 7))
@@ -2986,12 +2988,12 @@ mod tests {
 
         let mut both = vec![first_build, second_build];
         both.sort();
-        assert_eq!(waiting_builds(&handle).await, both);
+        assert_eq!(running_builds(&handle).await, both);
 
         drop(second);
         client_lane_barrier(&handle).await;
         assert_eq!(
-            waiting_builds(&handle).await,
+            running_builds(&handle).await,
             [first_build],
             "a joiner that disconnected no longer waits"
         );
@@ -3008,13 +3010,13 @@ mod tests {
         drop(first);
         client_lane_barrier(&handle).await;
         assert_eq!(
-            waiting_builds(&handle).await,
+            running_builds(&handle).await,
             [first_build],
             "the retried stream keeps the build waiting, once"
         );
         drop(retry);
         client_lane_barrier(&handle).await;
-        assert!(waiting_builds(&handle).await.is_empty());
+        assert!(running_builds(&handle).await.is_empty());
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");

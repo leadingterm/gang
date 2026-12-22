@@ -2579,7 +2579,7 @@ mod tests {
     };
 
     use super::*;
-    use gang_spi::KillReason;
+    use gang_spi::{BuildWaiting, KillReason};
 
     use crate::attempts::{TerminalFailure, WorkerFailure, WorkerFailureCode};
     use crate::escalation::{EscalationFailureReason, KillCause, KillResource};
@@ -7880,21 +7880,24 @@ mod tests {
         sched.execute(now(3), joiner, out).expect("joiner");
     }
 
-    fn running_waiters(sched: &Scheduler, waiters: usize) -> (Vec<BuildId>, u32) {
+    fn waiting(sched: &Scheduler) -> Vec<BuildWaiting> {
         let mut view = ActionsView::default();
         sched.actions(
             ListingLimits {
-                running: 10,
-                queued: 10,
-                waiters,
+                running: 0,
+                queued: 0,
             },
             &mut view,
         );
-        assert_eq!(view.running.len(), 1, "one execution runs");
-        (
-            view.running[0].waiters.clone(),
-            view.running[0].truncated_waiters,
-        )
+        view.waiting
+    }
+
+    fn row(build: BuildId, queued: u32, running: u32) -> BuildWaiting {
+        BuildWaiting {
+            build,
+            queued,
+            running,
+        }
     }
 
     #[test]
@@ -7904,21 +7907,27 @@ mod tests {
         let mut out = Effects::new();
         running_with_joiner(&mut sched, &mut out);
 
-        let (waiters, truncated) = running_waiters(&sched, 4);
-        assert_eq!(waiters, [build(), other_build()]);
-        assert_eq!(truncated, 0);
+        assert_eq!(
+            waiting(&sched),
+            [row(build(), 0, 1), row(other_build(), 0, 1)]
+        );
 
         let key = sched
             .operations()
             .lookup_name(&OperationName::try_new("operations/a").expect("op"))
             .expect("operation");
         sched.unwatch(now(4), key, Some(other_build()), &mut out);
-        let (waiters, _) = running_waiters(&sched, 4);
-        assert_eq!(waiters, [build()], "a joiner that left no longer waits");
+        assert_eq!(
+            waiting(&sched),
+            [row(build(), 0, 1)],
+            "a joiner that left no longer waits"
+        );
 
         sched.unwatch(now(5), key, Some(build()), &mut out);
-        let (waiters, _) = running_waiters(&sched, 4);
-        assert!(waiters.is_empty(), "nobody waits once every stream left");
+        assert!(
+            waiting(&sched).is_empty(),
+            "nobody waits once every stream left"
+        );
     }
 
     #[test]
@@ -7954,13 +7963,13 @@ mod tests {
                 ListingLimits {
                     running: 10,
                     queued: 10,
-                    waiters: 4,
                 },
                 &mut view,
             );
             (view.running.len(), view.queued.len())
         };
         assert_eq!(listed(&sched), (1, 0));
+        assert_eq!(waiting(&sched), [row(build(), 0, 1)]);
 
         // A keepalive at t=10 s moves the deadline to t=20 s: nothing happens at t=15 s.
         sched.on_worker(
@@ -7993,10 +8002,30 @@ mod tests {
             sched.operations().get(op).expect("op").stage,
             OperationStage::Queued
         );
+        assert_eq!(
+            waiting(&sched),
+            [row(build(), 1, 0)],
+            "the requeued action is one the build still waits on, now queued"
+        );
     }
 
     #[test]
-    fn an_action_uploading_its_outputs_is_still_running_with_its_waiters() {
+    fn a_cancelled_action_is_not_waited_on() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let key = sched
+            .execute(now(1), exec_req("operations/a", b"a", 100), &mut out)
+            .expect("queued");
+        assert_eq!(waiting(&sched), [row(build(), 1, 0)]);
+
+        sched.cancel(now(2), key, &mut out);
+
+        assert!(waiting(&sched).is_empty());
+    }
+
+    #[test]
+    fn an_action_uploading_its_outputs_is_still_running_for_its_build() {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let mut out = Effects::new();
@@ -8030,10 +8059,9 @@ mod tests {
             }),
             &mut out,
         );
-        let (waiters, _) = running_waiters(&sched, 4);
         assert_eq!(
-            waiters,
-            [build()],
+            waiting(&sched),
+            [row(build(), 0, 1)],
             "the process exited but the build still waits for the outputs"
         );
 
@@ -8052,26 +8080,69 @@ mod tests {
             ListingLimits {
                 running: 10,
                 queued: 10,
-                waiters: 4,
             },
             &mut view,
         );
         assert!(view.running.is_empty(), "a completed action is not running");
+        assert!(view.waiting.is_empty(), "nor does its build wait on it");
     }
 
     #[test]
-    fn waiters_beyond_the_bound_are_counted_not_listed() {
+    fn a_build_joined_to_a_queued_action_waits_on_it_beyond_the_listing_limit() {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let mut out = Effects::new();
-        running_with_joiner(&mut sched, &mut out);
+        let first = sched
+            .execute(now(1), exec_req("operations/q0", b"q0", 100), &mut out)
+            .expect("q0");
+        for (at, name) in [(2, "q1"), (3, "q2")] {
+            sched
+                .execute(
+                    now(at),
+                    exec_req(&format!("operations/{name}"), name.as_bytes(), 100),
+                    &mut out,
+                )
+                .expect("queued");
+        }
+        let mut joiner = exec_req("operations/q0-join", b"q0", 100);
+        joiner.build = Some(other_build());
+        sched.execute(now(4), joiner, &mut out).expect("joiner");
 
-        let (waiters, truncated) = running_waiters(&sched, 1);
-        assert_eq!(waiters, [build()], "the first builds in order stay");
-        assert_eq!(truncated, 1);
-        let (waiters, truncated) = running_waiters(&sched, 0);
-        assert!(waiters.is_empty());
-        assert_eq!(truncated, 2);
+        let mut view = ActionsView::default();
+        sched.actions(
+            ListingLimits {
+                running: 10,
+                queued: 1,
+            },
+            &mut view,
+        );
+        assert_eq!(view.queued.len(), 1, "the listing is cut to one row");
+        assert_eq!(view.truncated_queued, 2);
+        assert_eq!(
+            view.waiting,
+            [row(build(), 3, 0), row(other_build(), 1, 0)],
+            "the joiner's action is not listed, still the build waits on it"
+        );
+
+        // One slot: the oldest action, the joined one, starts.
+        let mut registration = worker_reg("small", "i-1", 1, 16_000, 8, 100);
+        registration.max_inflight = Some(NonZeroU32::new(1).expect("one slot"));
+        sched
+            .register(now(5), registration, &mut out)
+            .expect("register");
+        assert!(extract_assign(&out).is_some(), "the joined action started");
+        assert_eq!(
+            waiting(&sched),
+            [row(build(), 2, 1), row(other_build(), 0, 1)]
+        );
+
+        sched.unwatch(now(6), first, Some(other_build()), &mut out);
+        sched.unwatch(now(7), first, Some(build()), &mut out);
+        assert_eq!(
+            waiting(&sched),
+            [row(build(), 2, 0)],
+            "a build with no stream left on an action does not wait on it"
+        );
     }
 
     #[test]
@@ -8086,23 +8157,20 @@ mod tests {
         let key = sched
             .watch(now(4), &name, Some(other_build()))
             .expect("attached to the live operation");
-        let (waiters, _) = running_waiters(&sched, 4);
         assert_eq!(
-            waiters,
-            [build(), other_build()],
+            waiting(&sched),
+            [row(build(), 0, 1), row(other_build(), 0, 1)],
             "two streams of one build are one waiter"
         );
 
         sched.unwatch(now(5), key, Some(other_build()), &mut out);
-        let (waiters, _) = running_waiters(&sched, 4);
         assert_eq!(
-            waiters,
-            [build(), other_build()],
+            waiting(&sched),
+            [row(build(), 0, 1), row(other_build(), 0, 1)],
             "the build still has a stream"
         );
         sched.unwatch(now(6), key, Some(other_build()), &mut out);
-        let (waiters, _) = running_waiters(&sched, 4);
-        assert_eq!(waiters, [build()]);
+        assert_eq!(waiting(&sched), [row(build(), 0, 1)]);
     }
 
     #[test]
@@ -8135,7 +8203,6 @@ mod tests {
             ListingLimits {
                 running: 10,
                 queued: 10,
-                waiters: 10,
             },
             &mut view,
         );

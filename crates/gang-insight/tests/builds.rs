@@ -9,11 +9,11 @@ use gang_clock::Timestamp;
 use gang_config::BuildsConfig;
 use gang_insight::{BuildFilter, Builds};
 use gang_spi::{
-    Call, CallOutcome, Executed, ExecutionTimes, Observation, Origin, Phase, QueueEnd, Queued, Rpc,
-    Transferred,
+    BuildWaiting, Call, CallOutcome, Executed, ExecutionTimes, Observation, Origin, Phase,
+    QueueEnd, Queued, Rpc, Transferred, WaitingCounts,
 };
 use gang_types::{BuildKey, Digest};
-use gang_wire::BuildState;
+use gang_wire::{BuildState, Waiting};
 
 fn time(ms: u64) -> Timestamp {
     Timestamp::from_unix_millis(ms)
@@ -95,7 +95,7 @@ fn hit_and_miss_count_in_their_build() {
         time(1),
         &call(&alice, Rpc::GetActionResult, CallOutcome::NotFound),
     );
-    let row = builds.get(alice.build.id(), time(1)).unwrap();
+    let row = builds.get(alice.build.id(), time(1), None).unwrap();
     assert_eq!((row.usage.cache.hits, row.usage.cache.misses), (1, 1));
     assert_eq!(
         (
@@ -112,7 +112,7 @@ fn hit_and_miss_count_in_their_build() {
     );
     assert_eq!(
         builds
-            .list(&BuildFilter::default(), time(2), None, usize::MAX)
+            .list(&BuildFilter::default(), time(2), None, usize::MAX, None)
             .0
             .len(),
         2
@@ -134,12 +134,16 @@ fn same_invocation_other_principal_is_another_build() {
     );
     assert_eq!(
         builds
-            .list(&BuildFilter::default(), time(1), None, usize::MAX)
+            .list(&BuildFilter::default(), time(1), None, usize::MAX, None)
             .0
             .len(),
         2
     );
-    let cache = builds.get(alice.build.id(), time(1)).unwrap().usage.cache;
+    let cache = builds
+        .get(alice.build.id(), time(1), None)
+        .unwrap()
+        .usage
+        .cache;
     assert_eq!((cache.hits, cache.misses), (1, 0));
 }
 
@@ -150,7 +154,7 @@ fn queued_and_executing_from_an_execution() {
     builds.observe(time(0), &call(&o, Rpc::Execute, CallOutcome::Ok));
     builds.observe(time(18_000), &executed(&o, 0, 18_000, 0));
     builds.observe(time(18_000), &executed(&o, 0, 18_000, 1));
-    let row = builds.get(o.build.id(), time(18_000)).unwrap();
+    let row = builds.get(o.build.id(), time(18_000), None).unwrap();
     let a = &row.slowest[0];
     assert_eq!(
         (
@@ -190,7 +194,7 @@ fn an_action_cancelled_while_queued_still_reports_its_queue_time() {
         time(forty_minutes),
         &queued(&o, 0, forty_minutes, QueueEnd::Cancelled),
     );
-    let row = builds.get(o.build.id(), time(forty_minutes)).unwrap();
+    let row = builds.get(o.build.id(), time(forty_minutes), None).unwrap();
     assert_eq!(
         row.usage.action_time.queued,
         Duration::from_mins(40),
@@ -232,7 +236,7 @@ fn flood_keeps_the_record_bounded_and_slowest_exact() {
         );
     }
     all.sort_by_key(|item| Reverse(item.0));
-    let row = builds.get(o.build.id(), time(200_000)).unwrap();
+    let row = builds.get(o.build.id(), time(200_000), None).unwrap();
     assert_eq!(
         row.slowest
             .iter()
@@ -258,14 +262,14 @@ fn the_257th_build_drops_the_least_recently_active() {
             &call(o, Rpc::Execute, CallOutcome::Ok),
         );
     }
-    assert!(builds.get(keys[0].build.id(), time(300)).is_none());
+    assert!(builds.get(keys[0].build.id(), time(300), None).is_none());
     for o in &keys[1..] {
-        assert!(builds.get(o.build.id(), time(300)).is_some());
+        assert!(builds.get(o.build.id(), time(300), None).is_some());
     }
     builds.observe(time(301), &call(&keys[1], Rpc::Execute, CallOutcome::Ok));
     assert_eq!(
         builds
-            .list(&BuildFilter::default(), time(301), None, usize::MAX)
+            .list(&BuildFilter::default(), time(301), None, usize::MAX, None)
             .0
             .len(),
         256
@@ -288,7 +292,7 @@ fn timeline_doubling_conserves_totals() {
         &call(&o, Rpc::GetActionResult, CallOutcome::NotFound),
     );
     let timeline = builds
-        .get(o.build.id(), time(1_000_000))
+        .get(o.build.id(), time(1_000_000), None)
         .unwrap()
         .timeline
         .unwrap();
@@ -319,13 +323,16 @@ fn idle_after_without_observation() {
     let idle = config.idle_after.as_millis();
     assert_eq!(
         builds
-            .get(o.build.id(), time(1_000 + idle - 1))
+            .get(o.build.id(), time(1_000 + idle - 1), None)
             .unwrap()
             .state,
         BuildState::Active
     );
     assert_eq!(
-        builds.get(o.build.id(), time(1_000 + idle)).unwrap().state,
+        builds
+            .get(o.build.id(), time(1_000 + idle), None)
+            .unwrap()
+            .state,
         BuildState::Idle
     );
 }
@@ -336,7 +343,7 @@ fn lost_observations_count_as_unrecorded() {
     let o = origin("alice", "lost").unwrap();
     builds.lose(time(10), &o.build, 3);
     builds.lose(time(20), &o.build, 4);
-    let row = builds.get(o.build.id(), time(20)).unwrap();
+    let row = builds.get(o.build.id(), time(20), None).unwrap();
     assert_eq!(
         (row.unrecorded, row.start_time, row.last_active_time),
         (7, time(10), time(20))
@@ -349,7 +356,7 @@ fn lost_observations_saturate_at_u64_max() {
     let o = origin("alice", "lost").unwrap();
     builds.lose(time(10), &o.build, u64::MAX);
     builds.lose(time(20), &o.build, u64::MAX);
-    let row = builds.get(o.build.id(), time(20)).unwrap();
+    let row = builds.get(o.build.id(), time(20), None).unwrap();
     assert_eq!(row.unrecorded, u64::MAX);
 }
 
@@ -367,7 +374,7 @@ fn mnemonic_cap_and_call_outcomes() {
     builds.observe(time(1), &call(&o, Rpc::Execute, CallOutcome::Error));
     o.mnemonic = None;
     builds.observe(time(2), &call(&o, Rpc::UpdateActionResult, CallOutcome::Ok));
-    let row = builds.get(o.build.id(), time(2)).unwrap();
+    let row = builds.get(o.build.id(), time(2), None).unwrap();
     assert_eq!(row.mnemonics.len(), 1);
     assert_eq!(row.mnemonics[0].usage.executions.execute_calls, 1);
     let other = row.other_mnemonics.unwrap();
@@ -421,7 +428,7 @@ fn transferred_bytes_fold_into_each_usage_without_cas_counters() {
             },
         }),
     );
-    let row = builds.get(o.build.id(), time(1)).unwrap();
+    let row = builds.get(o.build.id(), time(1), None).unwrap();
     let cache = &row.usage.cache;
     assert_eq!((cache.uploaded_bytes, cache.downloaded_bytes), (23, 36));
     assert_eq!(
@@ -471,7 +478,7 @@ fn recent_list_and_filter() {
     builds.observe(time(1), &call(&a, Rpc::Execute, CallOutcome::Ok));
     builds.observe(time(2), &call(&b, Rpc::Execute, CallOutcome::Ok));
     let rows = builds
-        .list(&BuildFilter::default(), time(2), None, usize::MAX)
+        .list(&BuildFilter::default(), time(2), None, usize::MAX, None)
         .0;
     assert_eq!(
         rows.iter()
@@ -485,7 +492,7 @@ fn recent_list_and_filter() {
     );
     assert_eq!(
         builds
-            .list(&text.parse().unwrap(), time(2), None, usize::MAX)
+            .list(&text.parse().unwrap(), time(2), None, usize::MAX, None)
             .0
             .len(),
         1
@@ -496,7 +503,8 @@ fn recent_list_and_filter() {
                 &"invocationId=\"b\"".parse().unwrap(),
                 time(2),
                 None,
-                usize::MAX
+                usize::MAX,
+                None
             )
             .0
             .len(),
@@ -511,11 +519,11 @@ fn recent_list_and_filter() {
         assert!(text.parse::<BuildFilter>().is_err());
     }
     let mut recent = vec![];
-    builds.fill_recent(time(2), time(2), &mut recent);
+    builds.fill_recent(time(2), time(2), None, &mut recent);
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].invocation_id, "b");
     assert!(recent[0].timeline.is_none());
-    builds.fill_recent(time(0), time(2), &mut recent);
+    builds.fill_recent(time(0), time(2), None, &mut recent);
     assert_eq!(recent.len(), 2);
     assert!(recent[0].name < recent[1].name);
 }
@@ -538,7 +546,7 @@ fn list_pages_in_order_and_filters_before_limiting() {
     tied.sort_by_key(|(origin, _)| origin.build.id());
 
     let filter = BuildFilter::default();
-    let (first, more) = builds.list(&filter, time(30), None, 2);
+    let (first, more) = builds.list(&filter, time(30), None, 2, None);
     assert_eq!(
         first
             .iter()
@@ -547,7 +555,13 @@ fn list_pages_in_order_and_filters_before_limiting() {
         ["newest", tied[0].1]
     );
     assert!(more);
-    let (second, more) = builds.list(&filter, time(30), Some((time(20), tied[0].0.build.id())), 2);
+    let (second, more) = builds.list(
+        &filter,
+        time(30),
+        Some((time(20), tied[0].0.build.id())),
+        2,
+        None,
+    );
     assert_eq!(
         second
             .iter()
@@ -556,7 +570,13 @@ fn list_pages_in_order_and_filters_before_limiting() {
         [tied[1].1, tied[2].1]
     );
     assert!(more);
-    let (third, more) = builds.list(&filter, time(30), Some((time(20), tied[2].0.build.id())), 2);
+    let (third, more) = builds.list(
+        &filter,
+        time(30),
+        Some((time(20), tied[2].0.build.id())),
+        2,
+        None,
+    );
     assert_eq!(
         third
             .iter()
@@ -565,14 +585,20 @@ fn list_pages_in_order_and_filters_before_limiting() {
         ["oldest"]
     );
     assert!(!more);
-    let (empty, more) = builds.list(&filter, time(30), Some((time(10), oldest.build.id())), 2);
+    let (empty, more) = builds.list(
+        &filter,
+        time(30),
+        Some((time(10), oldest.build.id())),
+        2,
+        None,
+    );
     assert!(empty.is_empty());
     assert!(!more);
 
     let alice: BuildFilter = "principal=\"principals/example-idp%3aalice\""
         .parse()
         .unwrap();
-    let (filtered, more) = builds.list(&alice, time(30), None, 2);
+    let (filtered, more) = builds.list(&alice, time(30), None, 2, None);
     assert_eq!(
         filtered
             .iter()
@@ -581,8 +607,13 @@ fn list_pages_in_order_and_filters_before_limiting() {
         [tied[0].1, tied[1].1]
     );
     assert!(more);
-    let (remaining, more) =
-        builds.list(&alice, time(30), Some((time(20), tied[1].0.build.id())), 2);
+    let (remaining, more) = builds.list(
+        &alice,
+        time(30),
+        Some((time(20), tied[1].0.build.id())),
+        2,
+        None,
+    );
     assert_eq!(
         remaining
             .iter()
@@ -592,13 +623,13 @@ fn list_pages_in_order_and_filters_before_limiting() {
     );
     assert!(!more);
     let missing: BuildFilter = "invocationId=\"missing\"".parse().unwrap();
-    let (empty, more) = builds.list(&missing, time(30), None, 2);
+    let (empty, more) = builds.list(&missing, time(30), None, 2, None);
     assert!(empty.is_empty());
     assert!(!more);
-    let (empty, more) = builds.list(&filter, time(30), None, 0);
+    let (empty, more) = builds.list(&filter, time(30), None, 0, None);
     assert!(empty.is_empty());
     assert!(more);
-    let (empty, more) = builds.list(&missing, time(30), None, 0);
+    let (empty, more) = builds.list(&missing, time(30), None, 0, None);
     assert!(empty.is_empty());
     assert!(!more);
 }
@@ -626,7 +657,7 @@ fn absent_execution_phases_do_not_invent_time_or_slowest() {
     });
     builds.observe(time(0), &call(&o, Rpc::Execute, CallOutcome::Ok));
     builds.observe(time(2_000), &observation);
-    let row = builds.get(o.build.id(), time(2_000)).unwrap();
+    let row = builds.get(o.build.id(), time(2_000), None).unwrap();
     assert_eq!(row.usage.executions.completed, 1);
     assert_eq!(row.usage.action_time.queued, Duration::ZERO);
     assert_eq!(row.usage.action_time.input_fetch, Duration::ZERO);
@@ -659,7 +690,7 @@ fn missed_targets_replace_the_earliest_minimum() {
             &call(&o, Rpc::GetActionResult, CallOutcome::NotFound),
         );
     }
-    let row = builds.get(o.build.id(), time(0)).unwrap();
+    let row = builds.get(o.build.id(), time(0), None).unwrap();
     assert_eq!(
         row.missed_targets
             .iter()
@@ -678,7 +709,13 @@ fn filter_normalizes_principals_and_validates_invocations() {
         "  principal=\"principals/example-idp%3aalice\" AND   invocationId=\"build\""
             .parse()
             .unwrap();
-    assert_eq!(builds.list(&filter, time(0), None, usize::MAX).0.len(), 1);
+    assert_eq!(
+        builds
+            .list(&filter, time(0), None, usize::MAX, None)
+            .0
+            .len(),
+        1
+    );
     for field in ["invocationId", "correlatedInvocationsId"] {
         for value in [String::new(), "invalid\nid".to_owned(), "x".repeat(65)] {
             assert!(
@@ -688,4 +725,155 @@ fn filter_normalizes_principals_and_validates_invocations() {
             );
         }
     }
+}
+
+fn waiting_row(origin: &Origin, queued: u32, running: u32) -> BuildWaiting {
+    BuildWaiting {
+        build: origin.build.id(),
+        queued,
+        running,
+    }
+}
+
+fn sorted(mut rows: Vec<BuildWaiting>) -> Vec<BuildWaiting> {
+    rows.sort_by_key(|row| row.build);
+    rows
+}
+
+fn counts(rows: &[BuildWaiting], idle_before: Option<Timestamp>) -> WaitingCounts<'_> {
+    WaitingCounts { rows, idle_before }
+}
+
+#[test]
+fn counts_come_from_the_sample_and_idle_builds_wait_on_nothing() {
+    let mut builds = Builds::new(&BuildsConfig::default());
+    let waits = origin("alice", "waits").unwrap();
+    let quiet = origin("alice", "quiet").unwrap();
+    builds.observe(time(1_000), &call(&waits, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(1_000), &call(&quiet, Rpc::Execute, CallOutcome::Ok));
+    let rows = sorted(vec![waiting_row(&waits, 2, 1)]);
+
+    let get = |o: &Origin, counts| {
+        builds
+            .get(o.build.id(), time(9_000), counts)
+            .unwrap()
+            .waiting
+    };
+    let counted = Some(Waiting {
+        queued: 2,
+        running: 1,
+    });
+    assert_eq!(get(&waits, None), None, "no sample, no counts");
+    assert_eq!(get(&quiet, None), None);
+    assert_eq!(get(&waits, Some(counts(&rows, None))), counted);
+    assert_eq!(
+        get(&quiet, Some(counts(&rows, None))),
+        None,
+        "with no idle time a build without a count is unknown"
+    );
+    assert_eq!(
+        get(&quiet, Some(counts(&rows, Some(time(999))))),
+        None,
+        "a build active after the idle time may still have a client coming back"
+    );
+    assert_eq!(
+        get(&quiet, Some(counts(&rows, Some(time(1_000))))),
+        Some(Waiting::default()),
+        "a build idle since the idle time waits on nothing"
+    );
+    assert_eq!(
+        get(&waits, Some(counts(&rows, Some(time(1_000))))),
+        counted,
+        "a count that exists stands"
+    );
+
+    let filter = BuildFilter::default();
+    let all = Some(counts(&rows, Some(time(1_000))));
+    let (listed, _) = builds.list(&filter, time(9_000), None, usize::MAX, all);
+    for row in listed {
+        let expected = if row.invocation_id == "waits" { 2 } else { 0 };
+        assert_eq!(row.waiting.unwrap().queued, expected, "{}", row.name);
+    }
+    let (unvouched, _) = builds.list(&filter, time(9_000), None, usize::MAX, None);
+    assert!(unvouched.iter().all(|row| row.waiting.is_none()));
+}
+
+#[test]
+fn a_build_that_waits_is_active_whatever_the_time_since_its_last_call() {
+    let config = BuildsConfig::default();
+    let mut builds = Builds::new(&config);
+    let waits = origin("alice", "waits").unwrap();
+    let gone = origin("alice", "gone").unwrap();
+    let unseen = origin("alice", "unseen").unwrap();
+    builds.observe(time(1), &call(&waits, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(1), &call(&gone, Rpc::Execute, CallOutcome::Ok));
+    let long_after = u64::try_from(config.idle_after.get().as_millis()).unwrap() * 10;
+    let rows = sorted(vec![waiting_row(&waits, 1, 0), waiting_row(&unseen, 1, 0)]);
+
+    builds.keep_active(time(long_after), &rows);
+
+    let get = |o: &Origin| builds.get(o.build.id(), time(long_after), None);
+    let row = get(&waits).unwrap();
+    assert_eq!(row.state, BuildState::Active);
+    assert_eq!(row.last_active_time, time(long_after));
+    assert_eq!(get(&gone).unwrap().state, BuildState::Idle);
+    assert!(get(&unseen).is_none(), "a sample creates no build");
+    let mut recent = vec![];
+    builds.fill_recent(time(long_after / 2), time(long_after), None, &mut recent);
+    assert_eq!(
+        recent
+            .iter()
+            .map(|row| row.invocation_id.as_str())
+            .collect::<Vec<_>>(),
+        ["waits"],
+        "only the build that waits is inside the window"
+    );
+}
+
+fn keep_two() -> BuildsConfig {
+    BuildsConfig {
+        max_live: NonZeroUsize::MIN.saturating_add(1),
+        ..BuildsConfig::default()
+    }
+}
+
+#[test]
+fn a_full_store_evicts_the_builds_that_wait_after_the_idle_ones() {
+    let mut builds = Builds::new(&keep_two());
+    let waits = origin("alice", "waits").unwrap();
+    let other = origin("alice", "other").unwrap();
+    let newcomer = origin("alice", "newcomer").unwrap();
+    builds.observe(time(1), &call(&waits, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(2), &call(&other, Rpc::Execute, CallOutcome::Ok));
+    builds.keep_active(time(3), &[waiting_row(&waits, 1, 0)]);
+
+    builds.observe(time(4), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
+
+    let present = |builds: &Builds, o: &Origin| builds.get(o.build.id(), time(5), None).is_some();
+    assert!(
+        present(&builds, &waits),
+        "the oldest build waits, so it stays"
+    );
+    assert!(
+        !present(&builds, &other),
+        "the build that waits on nothing goes"
+    );
+    assert!(present(&builds, &newcomer));
+}
+
+#[test]
+fn when_every_build_waits_the_least_recently_active_goes() {
+    let mut builds = Builds::new(&keep_two());
+    let first = origin("alice", "first").unwrap();
+    let second = origin("alice", "second").unwrap();
+    let newcomer = origin("alice", "newcomer").unwrap();
+    builds.observe(time(1), &call(&first, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(2), &call(&second, Rpc::Execute, CallOutcome::Ok));
+    builds.keep_active(time(3), &[waiting_row(&first, 1, 0)]);
+    builds.keep_active(time(4), &[waiting_row(&second, 0, 1)]);
+
+    builds.observe(time(5), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
+
+    assert!(builds.get(first.build.id(), time(6), None).is_none());
+    assert!(builds.get(second.build.id(), time(6), None).is_some());
 }

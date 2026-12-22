@@ -2234,7 +2234,6 @@ impl Sim {
             ListingLimits {
                 running: 2,
                 queued: 3,
-                waiters: 4,
             },
             &mut self.view,
         );
@@ -2297,7 +2296,6 @@ impl Sim {
             ListingLimits {
                 running: usize::MAX,
                 queued: usize::MAX,
-                waiters: usize::MAX,
             },
             &mut self.view,
         );

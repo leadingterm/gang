@@ -28,6 +28,7 @@ use gang_types::{CaPin, Isa, NonZeroDuration, Url};
 use gang_wire::FleetEnvironment;
 use tokio::sync::oneshot;
 
+use crate::actions::Settling;
 use crate::api::{Api, ApiParts};
 use crate::authorizer::Authorizer;
 use crate::builds::BuildsCell;
@@ -257,6 +258,8 @@ struct LeadContext<'a, D: Deployment> {
     sink: &'a ObservationSink,
     cache: &'a D::Cache,
     leading: &'a Leading,
+    /// When the actions samples can say that a build waits on nothing.
+    settling: Settling,
     readiness: &'a Readiness,
     leadership: &'a Leadership<'a, D::Repository, D::Clock>,
     actions: &'a gang_config::ActionsConfig,
@@ -1363,6 +1366,7 @@ impl<D: Deployment> Server<D> {
             sink: &self.observation_sink,
             cache: &self.cache,
             leading: &leading,
+            settling: Settling::new(&leading, self.stop_timeout, self.client_action_timeout),
             readiness: &readiness,
             leadership: &leadership,
             control_settings: self.control_settings,
@@ -1552,7 +1556,14 @@ async fn dashboard_tasks<D: Deployment>(context: &LeadContext<'_, D>) -> Infalli
     };
     let clock = &*context.core.host.clock;
     tokio::select! {
-        never = dashboard.refresher(context.scheduler, clock).run() => never,
+        never = dashboard
+            .refresher(
+                context.scheduler,
+                clock,
+                context.builds,
+                context.settling.clone(),
+            )
+            .run() => never,
         never = dashboard.forward_principals(&context.core.host.revoked_principals) => never,
         never = dashboard.sample_usage(context.cache, clock, context.leading) => never,
     }

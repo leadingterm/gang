@@ -10,7 +10,7 @@ use std::time::Duration;
 use gang_clock::{Timestamp, millis_of};
 use serde::{Deserialize, Serialize};
 
-use crate::{Build, Event, Isa};
+use crate::{Build, Event, Isa, Waiting};
 
 wire_enum! {
     /// Scheduling priority tier.
@@ -1231,52 +1231,53 @@ pub struct Truncated {
     pub queued: u32,
 }
 
-/// What a sample of the actions says about whether a build has an action executing.
+/// What a state frame says a build waits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Executing {
-    /// A running action lists the build among its waiters.
-    Yes,
-    /// The sample is fresh and complete, and no running action lists the build.
-    No,
-    /// The sample is stale or incomplete, so it cannot show that the build is absent.
+pub enum BuildStatus {
+    /// A running action has a stream of the build attached.
+    Executing,
+    /// No running action has, and a queued action has: the build waits for capacity.
+    Queued,
+    /// No stream of the build was attached to a queued or running action at the sample time,
+    /// and Gang saw nothing from the build for as long as the scheduler keeps an action for a
+    /// client to return. This is not proof of a hang: a build that analyses, or runs local
+    /// actions, for longer reads the same, so a consumer needs its own evidence that the build
+    /// makes no progress.
+    Neither,
+    /// The frame cannot say: it has no actions sample, the sample is stale, the build has no row
+    /// or its row carries no count.
     Unknown,
 }
 
-impl Actions {
-    /// Whether `build` (`builds/{id}`) has an action executing at `now` on the server's clock,
-    /// by the rule documented under "Running actions and the builds that wait on them".
+impl State {
+    /// What `build` (`builds/{id}`) waits on at `now`, by the rule documented under "What a build
+    /// waits on". `Neither` holds as of the actions sample, so it is as old as
+    /// `actions.sampleTime`.
+    ///
+    /// `now` is on the server's clock. A client that reads `GET /v1/state` once passes the
+    /// state's own `update_time`; one that follows the stream passes its own clock, and one that
+    /// runs behind sees a stale frame as fresh for as long as it is behind.
     #[must_use]
-    pub fn executing(&self, build: &str, now: Timestamp) -> Executing {
-        if now.saturating_duration_since(self.sample_time) > self.stale_after {
-            return Executing::Unknown;
+    pub fn build_status(&self, build: &str, now: Timestamp) -> BuildStatus {
+        let Some(actions) = &self.actions else {
+            return BuildStatus::Unknown;
+        };
+        if now.saturating_duration_since(actions.sample_time) > actions.stale_after {
+            return BuildStatus::Unknown;
         }
-        if self.running.iter().any(|row| {
-            row.waiters
-                .as_ref()
-                .is_some_and(|waiters| waiters.iter().any(|waiter| waiter == build))
-        }) {
-            return Executing::Yes;
-        }
-        let incomplete = self.truncated.running > 0
-            || self
-                .running
-                .iter()
-                .any(|row| row.waiters.is_none() || row.waiters_truncated > 0);
-        if incomplete {
-            Executing::Unknown
-        } else {
-            Executing::No
+        let Ok(index) = self
+            .builds
+            .binary_search_by(|row| row.name.as_str().cmp(build))
+        else {
+            return BuildStatus::Unknown;
+        };
+        match self.builds[index].waiting {
+            None => BuildStatus::Unknown,
+            Some(Waiting { running, .. }) if running > 0 => BuildStatus::Executing,
+            Some(Waiting { queued, .. }) if queued > 0 => BuildStatus::Queued,
+            Some(_) => BuildStatus::Neither,
         }
     }
-}
-
-/// Whether `count` is zero, for fields that are absent when nothing was left out.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde passes the field by reference"
-)]
-const fn is_zero(count: &u32) -> bool {
-    *count == 0
 }
 
 /// An action that is running on a worker, named `actions/{op}`.
@@ -1306,17 +1307,6 @@ pub struct RunningAction {
     #[serde(with = "crate::time")]
     #[ts(type = "Timestamp")]
     pub start_time: Timestamp,
-    /// The builds with a client stream attached to the action right now, `builds/{id}` in name
-    /// order: the first submitter while it still waits, and every build that joined the
-    /// execution. An empty list says that nobody waits; absent means that the server does not
-    /// report waiters (v0.4.12 and older), so a consumer cannot conclude that no build waits.
-    /// At most `max_listed_waiters` are listed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiters: Option<Vec<String>>,
-    /// How many waiting builds `waiters` leaves out; absent when none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    #[ts(as = "Option<u32>", optional)]
-    pub waiters_truncated: u32,
     /// The action's priority.
     pub priority: i32,
     /// Resources reserved for this action, when reported by the scheduler.

@@ -38,7 +38,6 @@ impl Leading {
     }
 
     /// The wall time this controller began leading, once it leads.
-    #[cfg(test)]
     pub(crate) fn start(&self) -> Option<Timestamp> {
         self.0.start.get().copied()
     }

@@ -2,18 +2,21 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
-use gang_clock::{TestClock, Timestamp};
+use gang_clock::{Clock, TestClock, Timestamp};
 use gang_config::{BuildsConfig, EndpointTrust};
 use gang_spi::{
     ApiService, Authenticated, Call, CallOutcome, Observation, ObservationSink, Origin, Rpc,
     Scheme, Transferred,
 };
+use gang_state::Counting;
 use gang_tls::RevocationSet;
-use gang_types::{BuildKey, InvocationId, Permission, PermissionSet};
+use gang_types::{BuildKey, InvocationId, NonZeroDuration, Permission, PermissionSet};
 use gang_wire::{Build, ErrorReason, ListBuildsResponse};
 
-use crate::api::{Api, ApiParts};
+use crate::actions::ActionsCache;
+use crate::api::{Api, ApiDashboard, ApiParts};
 use crate::api_test_support::violated_fields;
 use crate::authorizer::Authorizer;
 use crate::builds::BuildsCell;
@@ -25,7 +28,7 @@ use crate::test_support::{ApiReply, api_request, identity, read, role_for, tls_s
 use crate::test_support_deployment::TlsDeployment;
 use crate::test_support_session_harness::{Harness, HarnessOptions};
 
-fn observation(invocation: &str) -> Observation {
+pub(crate) fn observation(invocation: &str) -> Observation {
     Observation::Call(Call {
         origin: Origin {
             build: BuildKey {
@@ -44,6 +47,15 @@ fn observation(invocation: &str) -> Observation {
 }
 
 fn fixture(permission: Permission) -> (Api<TlsDeployment>, BuildsCell) {
+    let (api, builds, _clock) = fixture_with(permission, None);
+    (api, builds)
+}
+
+/// The API over a dashboard whose actions sample is `actions`, which counts for `stale_after`.
+fn fixture_with(
+    permission: Permission,
+    actions: Option<(ActionsCache, Duration)>,
+) -> (Api<TlsDeployment>, BuildsCell, Arc<TestClock>) {
     let harness = Harness::token(HarnessOptions::default());
     let settings = tls_settings();
     let info = wire_server(
@@ -76,13 +88,18 @@ fn fixture(permission: Permission) -> (Api<TlsDeployment>, BuildsCell) {
             &settings.rate_limit,
             Arc::clone(&harness.clock),
         )),
-        dashboard: None,
+        dashboard: actions.map(|(actions, actions_stale_after)| ApiDashboard {
+            hub: crate::control_tests::hub(),
+            heartbeat: NonZeroDuration::from_secs(10),
+            actions,
+            actions_stale_after,
+        }),
         builds: builds.clone(),
         operations: crate::operation::empty_lookup(),
         login_provider: None,
         device: None,
     });
-    (api, builds)
+    (api, builds, Arc::clone(&harness.clock))
 }
 
 async fn get(api: &Api<TlsDeployment>, path: &str) -> ApiReply {
@@ -219,12 +236,16 @@ async fn recorder_folds_observations_queued_before_it_runs() {
     tokio::pin!(recorder);
     sink.record(obs);
     assert!(futures::poll!(&mut recorder).is_pending());
-    assert!(builds.read(|builds| builds.get(id, now)).is_some());
+    assert!(builds.read(|builds| builds.get(id, now, None)).is_some());
     let active = observation("leader");
     let active_id = active.origin().build.id();
     sink.record(active);
     assert!(futures::poll!(&mut recorder).is_pending());
-    assert!(builds.read(|builds| builds.get(active_id, now)).is_some());
+    assert!(
+        builds
+            .read(|builds| builds.get(active_id, now, None))
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -245,7 +266,7 @@ async fn the_recorder_folds_observations_and_losses() {
         () = tokio::task::yield_now() => {},
     }
     let build = builds
-        .read(|builds| builds.get(id, now))
+        .read(|builds| builds.get(id, now, None))
         .expect("recorded build");
     assert_eq!(build.unrecorded, 1);
     assert_eq!(build.usage.cache.hits, 1);
@@ -264,7 +285,7 @@ async fn recorder_drains_losses_without_another_observation() {
     tokio::pin!(recorder);
     assert!(futures::poll!(&mut recorder).is_pending());
     let first = builds
-        .read(|builds| builds.get(id, now))
+        .read(|builds| builds.get(id, now, None))
         .expect("first observation folded");
     assert_eq!(first.usage.cache.hits, 1);
     assert_eq!(first.unrecorded, 0);
@@ -272,7 +293,7 @@ async fn recorder_drains_losses_without_another_observation() {
     sink.record(obs);
     assert!(futures::poll!(&mut recorder).is_pending());
     let build = builds
-        .read(|builds| builds.get(id, now))
+        .read(|builds| builds.get(id, now, None))
         .expect("recorded build");
     assert_eq!(build.unrecorded, 1);
     assert_eq!(build.usage.cache.hits, 2);
@@ -322,4 +343,127 @@ fn receiving_observations_does_not_allocate() {
         let observation = delivery.into_observation().expect("expected observation");
         assert_eq!(observation.origin().build, expected);
     }
+}
+
+/// A sample taken at `at` in which `waiting` waits on `queued` queued and `running` running
+/// actions.
+fn sample(
+    at: Timestamp,
+    waiting: &Observation,
+    queued: u32,
+    running: u32,
+) -> gang_state::ActionsSample {
+    gang_state::ActionsSample {
+        at,
+        view: gang_spi::ActionsView {
+            waiting: vec![gang_spi::BuildWaiting {
+                build: waiting.origin().build.id(),
+                queued,
+                running,
+            }],
+            ..gang_spi::ActionsView::default()
+        },
+        counting: Counting::Withdrawn,
+    }
+}
+
+/// The `waiting` of every listed build, by invocation id.
+async fn waiting_by_invocation(
+    api: &Api<TlsDeployment>,
+) -> Vec<(String, Option<gang_wire::Waiting>)> {
+    let listed: ListBuildsResponse = get(api, "/v1/builds").await.ok();
+    let mut rows: Vec<_> = listed
+        .builds
+        .into_iter()
+        .map(|build| (build.invocation_id, build.waiting))
+        .collect();
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    rows
+}
+
+async fn full_waiting(
+    api: &Api<TlsDeployment>,
+    id: gang_types::BuildId,
+) -> Option<gang_wire::Waiting> {
+    get(api, &format!("/v1/builds/{id}"))
+        .await
+        .ok::<Build>()
+        .waiting
+}
+
+#[tokio::test]
+async fn builds_carry_the_counts_of_the_latest_sample_only_while_they_stand() {
+    let actions = ActionsCache::default();
+    let stale_after = Duration::from_secs(30);
+    let (api, builds, clock) =
+        fixture_with(Permission::BuildsRead, Some((actions.clone(), stale_after)));
+    let (waits, idle) = (observation("waits"), observation("idle"));
+    builds.observe(clock.wall(), &waits);
+    builds.observe(clock.wall(), &idle);
+    let waiting = |queued, running| Some(gang_wire::Waiting { queued, running });
+    let take_sample = |counting| {
+        let mut scratch = sample(clock.wall(), &waits, 2, 1);
+        actions.install(&mut scratch, clock.wall(), counting);
+    };
+    let unknown = [("idle".to_owned(), None), ("waits".to_owned(), None)];
+
+    // Nothing has been sampled yet: no count is claimed.
+    assert_eq!(waiting_by_invocation(&api).await, unknown);
+
+    // A complete sample: the build that waits has its counts, the other a measured zero, in the
+    // list and in the full view.
+    take_sample(Counting::Standing {
+        idle_before: Some(clock.wall()),
+    });
+    assert_eq!(
+        waiting_by_invocation(&api).await,
+        [
+            ("idle".to_owned(), waiting(0, 0)),
+            ("waits".to_owned(), waiting(2, 1))
+        ]
+    );
+    assert_eq!(
+        full_waiting(&api, waits.origin().build.id()).await,
+        waiting(2, 1)
+    );
+    assert_eq!(
+        full_waiting(&api, idle.origin().build.id()).await,
+        waiting(0, 0)
+    );
+
+    // A controller that has not settled counts only the build that waits.
+    take_sample(Counting::Standing { idle_before: None });
+    assert_eq!(
+        waiting_by_invocation(&api).await,
+        [
+            ("idle".to_owned(), None),
+            ("waits".to_owned(), waiting(2, 1))
+        ]
+    );
+    assert_eq!(full_waiting(&api, idle.origin().build.id()).await, None);
+
+    // A failed read withdraws the old counts, however fresh the sample.
+    actions.withdraw_counts();
+    assert_eq!(waiting_by_invocation(&api).await, unknown);
+    assert_eq!(full_waiting(&api, waits.origin().build.id()).await, None);
+
+    // A complete sample stands for `stale_after` and no longer.
+    take_sample(Counting::Standing {
+        idle_before: Some(clock.wall()),
+    });
+    clock.advance(stale_after);
+    assert_eq!(waiting_by_invocation(&api).await[1].1, waiting(2, 1));
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(waiting_by_invocation(&api).await, unknown);
+    assert_eq!(full_waiting(&api, waits.origin().build.id()).await, None);
+}
+
+#[tokio::test]
+async fn a_server_without_a_dashboard_claims_no_counts() {
+    let (api, builds, clock) = fixture_with(Permission::BuildsRead, None);
+    builds.observe(clock.wall(), &observation("one"));
+    assert_eq!(
+        waiting_by_invocation(&api).await,
+        [("one".to_owned(), None)]
+    );
 }

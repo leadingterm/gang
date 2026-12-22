@@ -30,6 +30,15 @@ impl BuildsCell {
         read(&self.0.lock())
     }
 
+    /// Marks the builds that wait in the actions sample taken at `at` active at `at`.
+    pub(crate) fn keep_active(
+        &self,
+        at: gang_clock::Timestamp,
+        waiting: &[gang_spi::BuildWaiting],
+    ) {
+        self.0.lock().keep_active(at, waiting);
+    }
+
     /// Folds a fixture observation at an explicit time.
     #[cfg(test)]
     pub(crate) fn observe(&self, at: gang_clock::Timestamp, observation: &gang_spi::Observation) {

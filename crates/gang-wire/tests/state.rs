@@ -493,130 +493,106 @@ fn launch_failed_and_withdrawn_changes_round_trip_exact_json() -> Result<(), Box
 }
 
 #[test]
-fn running_action_waiters_round_trip_absent_and_present() -> Result<(), Box<dyn Error>> {
-    use gang_wire::RunningAction;
+fn build_waiting_round_trips_absent_and_zero() -> Result<(), Box<dyn Error>> {
+    use gang_wire::{Build, Waiting};
 
-    // A server that does not report waiters (v0.4.12 and older) sends neither field.
-    let mut running = RunningAction::default();
-    let unreported = serde_json::to_value(&running)?;
-    assert!(unreported.get("waiters").is_none());
-    assert!(unreported.get("waitersTruncated").is_none());
+    // A server that cannot vouch for the counts sends no key, and the key reads back as unknown.
+    let mut build = Build::default();
+    let unknown = serde_json::to_value(&build)?;
+    assert!(unknown.get("waiting").is_none());
+    assert_eq!(serde_json::from_value::<Build>(unknown)?.waiting, None);
+
+    // A measured zero is sent, so it stays apart from unknown.
+    build.waiting = Some(Waiting::default());
+    let zero = serde_json::to_value(&build)?;
     assert_eq!(
-        serde_json::from_value::<RunningAction>(unreported)?.waiters,
-        None
+        zero["waiting"],
+        serde_json::json!({"queued": 0, "running": 0})
     );
-
-    // A server that reports them and has no waiter sends an empty array, not nothing.
-    running.waiters = Some(Vec::new());
-    let nobody = serde_json::to_value(&running)?;
-    assert_eq!(nobody["waiters"], serde_json::json!([]));
-    assert_eq!(serde_json::from_value::<RunningAction>(nobody)?, running);
-
-    running.waiters = Some(vec!["builds/a".to_owned(), "builds/b".to_owned()]);
-    running.waiters_truncated = 3;
-    let json = serde_json::to_value(&running)?;
-    assert_eq!(json["waiters"], serde_json::json!(["builds/a", "builds/b"]));
-    assert_eq!(json["waitersTruncated"], 3);
-    assert_eq!(serde_json::from_value::<RunningAction>(json)?, running);
+    assert_eq!(serde_json::from_value::<Build>(zero)?, build);
     Ok(())
 }
 
-/// The rule of `docs/API.md`, "Running actions and the builds that wait on them".
+/// The rule of `docs/API.md`, "What a build waits on".
 #[test]
-fn a_build_is_executing_only_when_a_fresh_sample_names_it_and_unknown_when_it_cannot_say() {
-    use gang_wire::{Actions, Executing, QueuedAction, RunningAction, Truncated};
+fn a_build_status_is_unknown_unless_a_fresh_sample_and_the_build_row_vouch_for_it() {
+    use gang_wire::{Actions, Build, BuildStatus, State, Waiting};
 
     let at = |millis| gang_clock::Timestamp::from_unix_millis(millis);
-    let actions = |waiters: &[&str], waiters_truncated, truncated_running| Actions {
-        sample_time: at(10_000),
-        stale_after: std::time::Duration::from_secs(5),
-        running: vec![RunningAction {
-            build: "builds/first".to_owned(),
-            waiters: Some(waiters.iter().map(|waiter| (*waiter).to_owned()).collect()),
-            waiters_truncated,
-            ..RunningAction::default()
-        }],
-        queued: vec![QueuedAction {
-            build: "builds/queued".to_owned(),
-            ..QueuedAction::default()
-        }],
-        truncated: Truncated {
-            running: truncated_running,
-            queued: 0,
-        },
+    let build = |name: &str, waiting: Option<Waiting>| Build {
+        name: name.to_owned(),
+        waiting,
+        ..Build::default()
+    };
+    let state = State {
+        actions: Some(Actions {
+            sample_time: at(10_000),
+            stale_after: std::time::Duration::from_secs(5),
+            ..Actions::default()
+        }),
+        builds: vec![
+            build(
+                "builds/a-idle",
+                Some(Waiting {
+                    queued: 0,
+                    running: 0,
+                }),
+            ),
+            build(
+                "builds/b-queued",
+                Some(Waiting {
+                    queued: 2,
+                    running: 0,
+                }),
+            ),
+            build(
+                "builds/c-running",
+                Some(Waiting {
+                    queued: 0,
+                    running: 1,
+                }),
+            ),
+            build(
+                "builds/d-both",
+                Some(Waiting {
+                    queued: 3,
+                    running: 1,
+                }),
+            ),
+            build("builds/e-unvouched", None),
+        ],
+        ..State::default()
     };
     let fresh = at(12_000);
-    let stale = at(15_001);
 
-    let complete = actions(&["builds/joiner"], 0, 0);
-    assert_eq!(complete.executing("builds/joiner", fresh), Executing::Yes);
+    for (name, expected) in [
+        ("builds/a-idle", BuildStatus::Neither),
+        ("builds/b-queued", BuildStatus::Queued),
+        ("builds/c-running", BuildStatus::Executing),
+        ("builds/d-both", BuildStatus::Executing),
+        ("builds/e-unvouched", BuildStatus::Unknown),
+        ("builds/f-absent", BuildStatus::Unknown),
+    ] {
+        assert_eq!(state.build_status(name, fresh), expected, "{name}");
+    }
+
     assert_eq!(
-        complete.executing("builds/first", fresh),
-        Executing::No,
-        "the first submitter that left is only an attribution, not a waiter"
-    );
-    assert_eq!(complete.executing("builds/other", fresh), Executing::No);
-    assert_eq!(
-        complete.executing("builds/queued", fresh),
-        Executing::No,
-        "a queued action is not executing"
-    );
-    assert_eq!(
-        complete.executing("builds/joiner", at(15_000)),
-        Executing::Yes,
+        state.build_status("builds/b-queued", at(15_000)),
+        BuildStatus::Queued,
         "a sample exactly staleAfter old is fresh"
     );
     assert_eq!(
-        complete.executing("builds/joiner", stale),
-        Executing::Unknown
+        state.build_status("builds/a-idle", at(15_001)),
+        BuildStatus::Unknown,
+        "a stale sample cannot show that a build waits on nothing"
     );
 
-    let row_cut = actions(&["builds/joiner"], 2, 0);
-    assert_eq!(row_cut.executing("builds/joiner", fresh), Executing::Yes);
-    assert_eq!(row_cut.executing("builds/other", fresh), Executing::Unknown);
-
-    let list_cut = actions(&["builds/joiner"], 0, 1);
-    assert_eq!(list_cut.executing("builds/joiner", fresh), Executing::Yes);
-    assert_eq!(
-        list_cut.executing("builds/other", fresh),
-        Executing::Unknown
-    );
-
-    // An empty list is a report that nobody waits: on a fresh, complete sample no build executes.
-    let nobody = actions(&[], 0, 0);
-    assert_eq!(nobody.executing("builds/first", fresh), Executing::No);
-
-    // A running row without the field comes from a server that does not report waiters (v0.4.12
-    // and older): it cannot show that a build is absent. A build another row lists still executes.
-    let unreported = Actions {
-        running: vec![
-            RunningAction::default(),
-            RunningAction {
-                waiters: Some(vec!["builds/joiner".to_owned()]),
-                ..RunningAction::default()
-            },
-        ],
-        ..actions(&[], 0, 0)
+    let no_sample = State {
+        actions: None,
+        ..state
     };
     assert_eq!(
-        unreported.executing("builds/other", fresh),
-        Executing::Unknown
+        no_sample.build_status("builds/b-queued", fresh),
+        BuildStatus::Unknown
     );
-    assert_eq!(unreported.executing("builds/joiner", fresh), Executing::Yes);
-    let old_server = Actions {
-        running: vec![RunningAction::default()],
-        ..actions(&[], 0, 0)
-    };
-    assert_eq!(
-        old_server.executing("builds/first", fresh),
-        Executing::Unknown,
-        "every build is unknown, not absent, against a server that reports no waiters"
-    );
-
-    // Nothing running is the same answer from every version.
-    let idle = Actions {
-        running: Vec::new(),
-        ..actions(&[], 0, 0)
-    };
-    assert_eq!(idle.executing("builds/first", fresh), Executing::No);
 }

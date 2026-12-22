@@ -201,6 +201,14 @@ usage: Usage,
  */
 unrecorded: number, 
 /**
+ * What the build's client streams wait on, as of the latest actions sample (`actions.sampleTime`
+ * in a state frame). Absent when the server cannot vouch for it: no sample yet, a failed or
+ * stale sample, or a build without a count that was active within the time the scheduler
+ * keeps an action for a client to return. Absent says nothing; a zero count says that no
+ * stream was attached and the build was quiet for that time.
+ */
+waiting?: Waiting, 
+/**
  * Usage by mnemonic, present in the full view.
  */
 mnemonics?: Array<MnemonicUsage>, 
@@ -1137,18 +1145,6 @@ mnemonic: string,
  */
 startTime: Timestamp, 
 /**
- * The builds with a client stream attached to the action right now, `builds/{id}` in name
- * order: the first submitter while it still waits, and every build that joined the
- * execution. An empty list says that nobody waits; absent means that the server does not
- * report waiters (v0.4.12 and older), so a consumer cannot conclude that no build waits.
- * At most `max_listed_waiters` are listed.
- */
-waiters?: Array<string>, 
-/**
- * How many waiting builds `waiters` leaves out; absent when none.
- */
-waitersTruncated?: number, 
-/**
  * The action's priority.
  */
 priority: number, 
@@ -1571,6 +1567,16 @@ executions: Executions,
  * Sums of action phase times.
  */
 actionTime: ActionTime, };
+
+export type Waiting = { 
+/**
+ * Queued actions, waiting for capacity.
+ */
+queued: number, 
+/**
+ * Running actions, including one uploading its outputs.
+ */
+running: number, };
 
 export type Worker = { 
 /**
