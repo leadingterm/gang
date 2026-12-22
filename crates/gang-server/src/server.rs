@@ -18,9 +18,9 @@ use gang_reconciler::{PassTime, SourceProfiles};
 use gang_spi::{
     AuthenticationPort, CacheStorePort, ClientCertificates, ControllerConnections, ControllerDrain,
     ControllerHostIdentity, ControllerId, ControllerIdentityPort, ControllerReady, ControllerSpec,
-    ControllerStores, CredentialLifecyclePort, Lease, Listening, ObservationSink, Observations,
-    PortError, ProvisionerPort, RevocationEpoch, SchedulerPort, SchedulerSnapshot, Scheme,
-    ServerEndpoints, StateRepositoryPort, WorkerAdmission, checkpoint_cache,
+    ControllerStores, CredentialLifecyclePort, Lease, LeaseEpoch, Listening, ObservationSink,
+    Observations, PortError, ProvisionerPort, RevocationEpoch, SchedulerPort, SchedulerSnapshot,
+    Scheme, ServerEndpoints, StateRepositoryPort, WorkerAdmission, checkpoint_cache,
 };
 use gang_state::CacheBaseline;
 use gang_tls::{Alpn, ClientAuth, RevocationSet};
@@ -393,6 +393,7 @@ async fn activate_and_serve<D: Deployment>(
                 shutdown.clone(),
                 promotion_deadline,
                 baseline,
+                lease.epoch,
             );
             let periodic = flush_history_periodically(context, lease, profiles, store, records);
             let cache_checkpoint = cache_checkpoint_periodically(context);
@@ -691,6 +692,7 @@ async fn lead_work<D: Deployment>(
     stop: impl Future<Output = ()>,
     promotion_deadline: gang_clock::Tick,
     mut baseline: Option<CacheBaseline>,
+    epoch: LeaseEpoch,
 ) -> Result<(), ServerError> {
     context
         .core
@@ -707,6 +709,7 @@ async fn lead_work<D: Deployment>(
                 }
                 context.leading.set(context.core.host.clock.wall());
                 context.readiness.lead();
+                tracing::info!(epoch = epoch.get(), "controller promoted to leader");
                 Ok::<_, ServerError>(())
             },
         )

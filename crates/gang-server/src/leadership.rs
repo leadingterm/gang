@@ -2,6 +2,7 @@
 //! validity of the fence that controls what the leader may still change.
 
 use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -77,6 +78,8 @@ pub(crate) struct Leadership<'a, L, C> {
     jitter: RandomState,
     renewal_misses: Counter<u64>,
     renewal_miss_streak: Gauge<u64>,
+    /// Whether this term's yield request has been reported; the request is seen on every renewal.
+    yield_reported: AtomicBool,
 }
 
 impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
@@ -102,6 +105,7 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
             renewal_miss_streak: meter
                 .u64_gauge("gang.leadership.renewal_miss_streak")
                 .build(),
+            yield_reported: AtomicBool::new(false),
         }
     }
 
@@ -192,6 +196,8 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
                 Ok(Ok(Acquisition::Acquired(lease))) => {
                     self.keeper.bind_epoch(lease.epoch);
                     self.confirm(started);
+                    self.yield_reported.store(false, Ordering::Release);
+                    tracing::info!(epoch = lease.epoch.get(), "leader lease acquired");
                     return Ok(lease);
                 }
                 Ok(Ok(
@@ -242,6 +248,7 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
                 Ok((at, Renewal::YieldRequested(renewed))) => {
                     *lease = renewed;
                     self.confirm(at);
+                    self.report_yield(lease);
                     if streak != 0 {
                         self.renewal_miss_streak.record(0, &[]);
                         tracing::info!("leader lease renewal recovered");
@@ -289,9 +296,16 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
             })
             .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => tracing::info!(epoch = lease.epoch.get(), "leader lease released"),
             Ok(Err(error)) => tracing::warn!(%error, "cannot release the leader lease"),
             Err(error) => tracing::warn!(%error, "timed out releasing the leader lease"),
+        }
+    }
+
+    /// Reports a successor's yield request once per term: every later renewal sees it again.
+    fn report_yield(&self, lease: &Lease) {
+        if !self.yield_reported.swap(true, Ordering::AcqRel) {
+            tracing::info!(epoch = lease.epoch.get(), "leader lease yield requested");
         }
     }
 
