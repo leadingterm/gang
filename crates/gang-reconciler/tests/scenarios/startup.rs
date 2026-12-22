@@ -337,6 +337,126 @@ fn a_provisioner_that_removes_never_registered_members_owns_their_failed_starts(
     Ok(())
 }
 
+/// Runs passes until the fleet is probing: its hold lapsed and it may buy one instance.
+fn run_until_probing(sim: &mut Sim) -> TestResult {
+    for _ in 0..10_000 {
+        sim.step()?;
+        if sim.h.passes[X86]
+            .startup
+            .as_ref()
+            .is_some_and(|hold| !hold.holding())
+        {
+            return Ok(());
+        }
+    }
+    Err("the fleet never probed".into())
+}
+
+#[test]
+fn a_sole_candidate_that_is_probing_buys_one_instance_and_its_work_waits() -> TestResult {
+    let mut sim = Sim::new()?;
+    sim.queue(DEMAND)?;
+    sim.run_until_bought(2)?;
+    run_until_probing(&mut sim)?;
+    assert_eq!(sim.bought.len(), 3, "{:?}", sim.bought);
+    assert_eq!(sim.size(2), 1, "exactly the probe: {:?}", sim.bought);
+    let outlook = sim.h.outlook(X86)?;
+    assert_eq!(
+        outlook.queued, DEMAND,
+        "the work stays charged to the only fleet that can run it: {outlook:?}"
+    );
+    sim.run_for(GRACE / 2)?;
+    assert_eq!(sim.bought.len(), 3, "{:?}", sim.bought);
+    Ok(())
+}
+
+/// Two fleets that accept the same work; the first never starts a worker, the second does.
+struct Pair {
+    h: Harness,
+    purchases: Vec<(usize, usize)>,
+}
+
+impl Pair {
+    fn new() -> TestResult<Self> {
+        let mut first = fleet("gang-x86", 12, 16)?;
+        let mut second = fleet("gang-x86-second", 12, 16)?;
+        first.boot_grace = GRACE;
+        second.boot_grace = GRACE;
+        let mut h = Harness::with_scaling(vec![first, second], settings(50)?);
+        h.settle_term()?;
+        let whole_instance = ActionResources {
+            cpu_millicores: 16_000,
+            ..ActionResources::default()
+        };
+        h.queue_candidates_sized(
+            gang_types::FleetSet::try_from_indices([0, 1])?,
+            DEMAND as usize,
+            whole_instance,
+        );
+        Ok(Self {
+            h,
+            purchases: Vec::new(),
+        })
+    }
+
+    /// One pass: what each fleet bought is launched, and the second fleet's workers register.
+    fn step(&mut self) -> TestResult {
+        let round = self.purchases.len();
+        for step in self.h.run() {
+            if let gang_reconciler::Action::ScaleOut { from, to, .. } = step.action {
+                for index in from..to {
+                    let name = format!("fleet-{}-{round}-{index}", step.fleet);
+                    self.h.launch(
+                        step.fleet,
+                        &name,
+                        InstanceLifecycle::InService,
+                        Duration::ZERO,
+                    )?;
+                    if step.fleet == 1 {
+                        self.h.connect(1, &name)?;
+                    }
+                }
+                self.purchases.push((step.fleet, (to - from) as usize));
+            }
+        }
+        self.h.advance(TICK);
+        Ok(())
+    }
+
+    fn first_is_probing(&self) -> bool {
+        self.h.passes[0]
+            .startup
+            .as_ref()
+            .is_some_and(|hold| !hold.holding())
+    }
+}
+
+#[test]
+fn a_probing_fleet_gets_the_probe_and_the_other_fleet_the_rest() -> TestResult {
+    let mut pair = Pair::new()?;
+    for _ in 0..10_000 {
+        pair.step()?;
+        if pair.first_is_probing() {
+            break;
+        }
+    }
+    assert!(pair.first_is_probing(), "{:?}", pair.purchases);
+    let (first, second) = (pair.h.outlook(0)?, pair.h.outlook(1)?);
+    assert_eq!(
+        (first.queued, second.queued),
+        (1, DEMAND - 1),
+        "the probing fleet is charged what it may buy, the other fleet the rest"
+    );
+    let probe = pair.purchases.last().copied();
+    assert_eq!(
+        probe,
+        Some((0, 1)),
+        "exactly the probe: {:?}",
+        pair.purchases
+    );
+    Ok(())
+}
+
 #[test]
 fn a_stale_generation_does_not_prove_the_current_one() -> TestResult {
     let mut sim = Sim::new()?;
