@@ -33,6 +33,8 @@ const SMALL_USE: u64 = 1_100;
 const LONGEST_SMALL_MS: u64 = 100_000;
 /// `[actions.headroom] wait`: how long an action that cannot start queues before it takes a hold.
 const WAIT_MS: u64 = 30_000;
+/// What a singleton hold can yield to lower tiers in one credit round: Interactive 3 and Background 1.
+const YIELD_ROUND: usize = 4;
 const MEDIUM_AT_MS: u64 = 130_000;
 const LOAD_EVERY_MS: u64 = 2_000;
 
@@ -487,13 +489,20 @@ fn assert_closed(arm: &Arm) {
 /// two drains.
 #[test]
 fn an_interactive_head_starts_within_a_wait_and_the_drains_of_its_position() {
-    let (arm, _, interactive) = scenario("arm", 4, false, 1);
+    let (arm, gate, interactive) = scenario("arm", 4, false, 1);
     assert_closed(&arm);
     let bound = 2 * WAIT_MS + 2 * LONGEST_SMALL_MS;
     let wait = arm.wait_ms(interactive);
     assert!(
         wait.is_some_and(|ms| ms <= bound),
         "the 5-core Interactive action waited {wait:?} ms against {bound}"
+    );
+    // The Gate head holds from its own wait (it has credit here), so it has the same bound as an
+    // Interactive head. No bound is claimed for a Gate head that has no credit to start a hold.
+    let gate_wait = arm.wait_ms(gate);
+    assert!(
+        gate_wait.is_some_and(|ms| ms <= bound),
+        "the 6-core Gate action waited {gate_wait:?} ms against {bound}"
     );
 }
 
@@ -562,5 +571,35 @@ fn on_twelve_workers_a_gate_stream_does_not_refill_old_holds() {
     assert!(
         wait.is_some_and(|ms| ms <= bound),
         "the 5-core Interactive action waited {wait:?} ms against {bound}"
+    );
+}
+
+/// A fleet of one worker keeps its yield: a Gate head's hold that has spent its tier credit lets
+/// lower tiers with credit through, one credit round of them (Interactive 3, Background 1), however
+/// old the hold is. A Background stream runs alongside, and the saturated worker rarely lets it
+/// through (none does here), so this asserts the ceiling; the yield itself is covered by the
+/// `singleton_hold_*` unit tests. The Gate head still starts within two waves and the drain of what
+/// ran on the worker.
+#[test]
+fn on_one_worker_a_gate_hold_yields_only_one_round_of_lower_tier_work() {
+    let mut arm = Arm::new(1, true);
+    let mut gate = None;
+    arm.run_until(MEDIUM_AT_MS + 600_000, |arm, now| {
+        if now == MEDIUM_AT_MS {
+            gate = Some(arm.submit(medium_request("gate-6core", 200, 6_000), 4_000, 60_000));
+        }
+    });
+    let gate = gate.expect("gate");
+    arm.report("one-worker-yield", &[("gate_6core_ms", gate)]);
+    let yielded = arm.intrusions.len();
+    assert!(
+        yielded <= YIELD_ROUND,
+        "{yielded} lower-tier actions started on the old hold, more than one credit round of {YIELD_ROUND}"
+    );
+    let bound = 2 * WAIT_MS + 2 * LONGEST_SMALL_MS;
+    let wait = arm.wait_ms(gate);
+    assert!(
+        wait.is_some_and(|ms| ms <= bound),
+        "the 6-core Gate action waited {wait:?} ms against {bound}"
     );
 }
