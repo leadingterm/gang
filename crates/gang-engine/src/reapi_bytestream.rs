@@ -739,6 +739,9 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         })
     }
 
+    /// Stores a blob whose whole wire form is in `first`, with one write to the store and no
+    /// session: nothing is staged, so there is nothing to resume, find or remove. A resumable
+    /// upload of the same name that is already staged is left to expire with its session.
     async fn direct_upload(
         &self,
         first: WriteRequest,
@@ -746,7 +749,19 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         key: &UploadKey,
         session: Digest,
     ) -> Result<WriteResponse, Status> {
-        let mut progress = self.upload_progress(session, key, 0).await?;
+        let mut progress = UploadProgress {
+            session,
+            decoded_offset: 0,
+            staged_offset: 0,
+            session_touched: false,
+            buffer: UploadBuffer::default(),
+            initial_offset: 0,
+            wire_offset: 0,
+            decoder: upload_decoder(key.compression, key.digest.size(), &self.budget)
+                .map_err(|error| map_port_error(&error))?,
+            decoder_permit: None,
+            decoder_work_permit: None,
+        };
         let wire_len = first.data.len();
         let data = first.data;
         let result = async {
@@ -784,11 +799,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
                 .map_err(|error| map_port_error(&error))
         }
         .await;
-        self.discard_invalid(&progress, result).await?;
-        self.sessions
-            .remove(progress.session)
-            .await
-            .map_err(|error| map_port_error(&error))?;
+        result?;
         Ok(WriteResponse {
             committed_size: i64::try_from(wire_len)
                 .map_err(|_| Status::out_of_range("chunk length overflow"))?,
@@ -895,7 +906,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         key: &UploadKey,
         session: Digest,
     ) -> Result<WriteResponse, Status> {
-        if first.write_offset == 0 && first.finish_write {
+        if is_direct(&first) {
             return self.direct_upload(first, stream, key, session).await;
         }
         let expected_name = first.resource_name.clone();
@@ -975,17 +986,37 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         result
     }
 
+    /// The response of a write whose blob the store holds, found with a request to the store when
+    /// its cache does not know.
     async fn completed_write(&self, key: &UploadKey) -> Result<Option<WriteResponse>, Status> {
-        Ok(self
-            .committed_status(key.digest)
-            .await?
-            .map(|status| WriteResponse {
-                committed_size: match key.compression {
-                    Compression::Identity => status.committed_size,
-                    Compression::Zstd => -1,
-                },
-            }))
+        if self.committed_status(key.digest).await?.is_none() {
+            return Ok(None);
+        }
+        complete_write(key).map(Some)
     }
+
+    /// The response of a write whose blob the store knows it holds without any request.
+    fn known_write(&self, key: &UploadKey) -> Result<Option<WriteResponse>, Status> {
+        if !self.store.knows_present(&key.digest) {
+            return Ok(None);
+        }
+        complete_write(key).map(Some)
+    }
+}
+
+fn complete_write(key: &UploadKey) -> Result<WriteResponse, Status> {
+    Ok(WriteResponse {
+        committed_size: match key.compression {
+            Compression::Identity => i64::try_from(key.digest.size())
+                .map_err(|_| Status::out_of_range("blob size exceeds upload offset range"))?,
+            Compression::Zstd => -1,
+        },
+    })
+}
+
+/// Whether the whole upload is in its first message, which then needs no resumption.
+fn is_direct(first: &WriteRequest) -> bool {
+    first.write_offset == 0 && first.finish_write
 }
 
 #[derive(Default)]
@@ -1499,7 +1530,15 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C,
             .acquire()
             .await
             .map_err(|_| Status::unavailable("upload writers stopped"))?;
-        if let Some(response) = self.completed_write(&key).await? {
+        // A resumable upload asks the store, which can mean a request. An upload that arrives
+        // whole asks only what the store already knows: a blob it does not know is cheaper to
+        // write than to look up.
+        let finished = if is_direct(&first) {
+            self.known_write(&key)?
+        } else {
+            self.completed_write(&key).await?
+        };
+        if let Some(response) = finished {
             return Ok(Response::new(response));
         }
         let result = self
@@ -2459,7 +2498,9 @@ mod tests {
         for (offset, expected) in [
             (-1, Code::InvalidArgument),
             (13, Code::InvalidArgument),
-            (0, Code::Aborted),
+            // Offset 0 with `finish_write` is a whole upload, which takes no session, so the tail
+            // sent as one is judged as a blob and found short.
+            (0, Code::InvalidArgument),
             (stale.committed_size, Code::Aborted),
         ] {
             let error = client
@@ -2828,10 +2869,16 @@ mod tests {
     struct CountedStore {
         inner: BudgetedStore,
         finds: AtomicU64,
+        writes: AtomicU64,
         fail_write: AtomicBool,
     }
 
     impl ContentStore for CountedStore {
+        /// Knows what it holds, as a store with an existence cache does, and nothing more.
+        fn knows_present(&self, digest: &Digest) -> bool {
+            self.inner.inner.contains(*digest)
+        }
+
         async fn find_missing(
             &self,
             digests: &[Digest],
@@ -2850,6 +2897,7 @@ mod tests {
         }
 
         async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
             if self.fail_write.swap(false, Ordering::Relaxed) {
                 return Err(PortError::unavailable(std::io::Error::other(
                     "transient CAS failure",
@@ -2900,6 +2948,7 @@ mod tests {
                     replay_tail: AtomicU64::new(0),
                 },
                 finds: AtomicU64::new(0),
+                writes: AtomicU64::new(0),
                 fail_write: AtomicBool::new(fail_write),
             });
             let sessions = Arc::new(CountedSessions::default());
@@ -3033,10 +3082,13 @@ mod tests {
                         .await
                         .expect("unstaged upload");
                     upload.assert_stored(&payload);
+                    // A whole upload takes no session; one in several frames takes a session
+                    // that it opens, never fills, and removes.
+                    let sessions = u64::from(chunk_size < wire.len());
                     assert_eq!(upload.sessions.loads.load(Ordering::Relaxed), 0);
-                    assert_eq!(upload.sessions.appends.load(Ordering::Relaxed), 1);
+                    assert_eq!(upload.sessions.appends.load(Ordering::Relaxed), sessions);
                     assert_eq!(upload.sessions.staged_bytes.load(Ordering::Relaxed), 0);
-                    assert_eq!(upload.sessions.removes.load(Ordering::Relaxed), 1);
+                    assert_eq!(upload.sessions.removes.load(Ordering::Relaxed), sessions);
                 }
             }
         })
@@ -3044,8 +3096,230 @@ mod tests {
         .expect("unstaged upload deadline");
     }
 
+    /// One 16 KiB blob, named for `compression`, with its wire form.
+    fn whole_upload(label: &str, compression: Compression) -> (Bytes, String, Bytes) {
+        let payload = upload_payload(16 * 1024, 23);
+        let name = ResourceName::upload("", label, compression, Digest::from_bytes(&payload))
+            .expect("name")
+            .to_string();
+        let wire = upload_bytes(compression, payload.clone());
+        (payload, name, wire)
+    }
+
     #[tokio::test]
-    async fn unstaged_publication_failure_keeps_a_zero_offset_session() {
+    async fn a_whole_upload_is_one_store_write_and_touches_no_session() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for compression in [Compression::Identity, Compression::Zstd] {
+                let upload = CountedUpload::new(1024 * 1024, false).await;
+                let (payload, name, wire) = whole_upload("whole", compression);
+                let mut client = ByteStreamClient::new(upload.channel.clone());
+                let response = client
+                    .write(stream::iter(upload_requests(&name, &wire, wire.len(), 0)))
+                    .await
+                    .expect("whole upload")
+                    .into_inner();
+                assert_eq!(
+                    response.committed_size,
+                    i64::try_from(wire.len()).expect("length")
+                );
+                upload.assert_stored(&payload);
+                assert_eq!(upload.store.finds.load(Ordering::Relaxed), 0);
+                assert_eq!(upload.store.writes.load(Ordering::Relaxed), 1);
+                assert_eq!(upload.sessions.loads.load(Ordering::Relaxed), 0);
+                assert_eq!(upload.sessions.appends.load(Ordering::Relaxed), 0);
+                assert_eq!(upload.sessions.removes.load(Ordering::Relaxed), 0);
+
+                let status = client
+                    .query_write_status(QueryWriteStatusRequest {
+                        resource_name: name.clone(),
+                    })
+                    .await
+                    .expect("status after a whole upload")
+                    .into_inner();
+                assert!(status.complete);
+                assert_eq!(
+                    status.committed_size,
+                    i64::try_from(payload.len()).expect("length")
+                );
+            }
+        })
+        .await
+        .expect("whole upload deadline");
+    }
+
+    #[tokio::test]
+    async fn a_whole_upload_of_a_blob_the_store_knows_writes_nothing() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for compression in [Compression::Identity, Compression::Zstd] {
+                let upload = CountedUpload::new(1024 * 1024, false).await;
+                let (payload, name, wire) = whole_upload("known", compression);
+                let mut client = ByteStreamClient::new(upload.channel.clone());
+                client
+                    .write(stream::iter(upload_requests(&name, &wire, wire.len(), 0)))
+                    .await
+                    .expect("first upload");
+                let again = client
+                    .write(stream::iter(upload_requests(&name, &wire, wire.len(), 0)))
+                    .await
+                    .expect("known blob")
+                    .into_inner();
+                let expected = match compression {
+                    Compression::Identity => i64::try_from(payload.len()).expect("length"),
+                    Compression::Zstd => -1,
+                };
+                assert_eq!(again.committed_size, expected);
+                assert_eq!(upload.store.finds.load(Ordering::Relaxed), 0);
+                assert_eq!(upload.store.writes.load(Ordering::Relaxed), 1);
+                assert_eq!(upload.sessions.appends.load(Ordering::Relaxed), 0);
+            }
+        })
+        .await
+        .expect("known blob deadline");
+    }
+
+    #[tokio::test]
+    async fn a_whole_upload_ignores_a_staged_prefix_of_the_same_name() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let upload = CountedUpload::new(1024 * 1024, false).await;
+            let (payload, name, wire) = whole_upload("leftover", Compression::Identity);
+            let session = Digest::from_bytes(name.as_bytes());
+            upload
+                .sessions
+                .inner
+                .append(session, 0, payload.slice(..1024))
+                .await
+                .expect("stage a prefix");
+            ByteStreamClient::new(upload.channel.clone())
+                .write(stream::iter(upload_requests(&name, &wire, wire.len(), 0)))
+                .await
+                .expect("whole upload over a staged prefix");
+            upload.assert_stored(&payload);
+            // Nothing removes the prefix: it ends with the session's lifetime, and no later
+            // request can use it, because the blob is complete.
+            assert_eq!(upload.sessions.removes.load(Ordering::Relaxed), 0);
+            let leftover = upload
+                .sessions
+                .inner
+                .load(session, NonZeroUsize::MIN)
+                .await
+                .expect("load")
+                .expect("the staged prefix is still there");
+            assert_eq!(leftover.size, 1024);
+            let status = ByteStreamClient::new(upload.channel.clone())
+                .query_write_status(QueryWriteStatusRequest {
+                    resource_name: name,
+                })
+                .await
+                .expect("status")
+                .into_inner();
+            assert!(status.complete);
+        })
+        .await
+        .expect("leftover prefix deadline");
+    }
+
+    #[tokio::test]
+    async fn a_resumable_upload_survives_a_whole_upload_of_the_same_name() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let upload = CountedUpload::new(1024 * 1024, false).await;
+            let (payload, name, wire) = whole_upload("both", Compression::Identity);
+            let half = wire.len() / 2;
+            let (frames, receiver) = tokio::sync::mpsc::channel(2);
+            let resumable = tokio::spawn({
+                let channel = upload.channel.clone();
+                async move {
+                    ByteStreamClient::new(channel)
+                        .write(stream::unfold(receiver, |mut receiver| async move {
+                            receiver.recv().await.map(|frame| (frame, receiver))
+                        }))
+                        .await
+                }
+            });
+            frames
+                .send(WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: 0,
+                    finish_write: false,
+                    data: wire.slice(..half),
+                })
+                .await
+                .expect("first half");
+            while upload.sessions.appends.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            ByteStreamClient::new(upload.channel.clone())
+                .write(stream::iter(upload_requests(&name, &wire, wire.len(), 0)))
+                .await
+                .expect("whole upload beside a resumable one");
+            frames
+                .send(WriteRequest {
+                    resource_name: String::new(),
+                    write_offset: i64::try_from(half).expect("offset"),
+                    finish_write: true,
+                    data: wire.slice(half..),
+                })
+                .await
+                .expect("second half");
+            drop(frames);
+            resumable
+                .await
+                .expect("resumable task")
+                .expect("the resumable upload still finishes");
+            upload.assert_stored(&payload);
+            let session = Digest::from_bytes(name.as_bytes());
+            assert!(
+                upload
+                    .sessions
+                    .inner
+                    .load(session, NonZeroUsize::MIN)
+                    .await
+                    .expect("load")
+                    .is_none(),
+                "the resumable upload removed its own session"
+            );
+        })
+        .await
+        .expect("both uploads deadline");
+    }
+
+    #[tokio::test]
+    async fn a_whole_upload_with_the_wrong_digest_stores_nothing_and_touches_no_session() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for compression in [Compression::Identity, Compression::Zstd] {
+                let upload = CountedUpload::new(1024 * 1024, false).await;
+                let (payload, _, _) = whole_upload("wrong", compression);
+                let mut other = payload.to_vec();
+                other[0] ^= 1;
+                let wire = upload_bytes(compression, Bytes::from(other));
+                let name =
+                    ResourceName::upload("", "wrong", compression, Digest::from_bytes(&payload))
+                        .expect("name")
+                        .to_string();
+                let error = ByteStreamClient::new(upload.channel.clone())
+                    .write(stream::iter(upload_requests(&name, &wire, wire.len(), 0)))
+                    .await
+                    .expect_err("wrong digest");
+                assert!(
+                    matches!(error.code(), Code::InvalidArgument | Code::DataLoss),
+                    "{error:?}"
+                );
+                assert!(
+                    !upload
+                        .store
+                        .inner
+                        .inner
+                        .contains(Digest::from_bytes(&payload))
+                );
+                assert_eq!(upload.sessions.appends.load(Ordering::Relaxed), 0);
+                assert_eq!(upload.budget.available(), upload.budget.capacity());
+            }
+        })
+        .await
+        .expect("wrong digest deadline");
+    }
+
+    #[tokio::test]
+    async fn unstaged_publication_failure_leaves_the_upload_at_zero() {
         tokio::time::timeout(Duration::from_secs(10), async {
             for compression in [Compression::Identity, Compression::Zstd] {
                 for single_frame in [true, false] {
@@ -3068,6 +3342,12 @@ mod tests {
                         .expect_err("first publication fails");
                     assert_eq!(error.code(), Code::Unavailable);
                     assert_eq!(upload.sessions.staged_bytes.load(Ordering::Relaxed), 0);
+                    // Frames open a session at zero; a whole upload never has one. Either way the
+                    // upload reads as not started.
+                    assert_eq!(
+                        upload.sessions.appends.load(Ordering::Relaxed),
+                        u64::from(!single_frame)
+                    );
                     assert_eq!(upload.budget.available(), upload.budget.capacity());
                     let status = client
                         .query_write_status(QueryWriteStatusRequest {
@@ -3091,7 +3371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valid_stale_zero_offset_upload_preserves_the_advanced_prefix() {
+    async fn a_stale_zero_offset_upload_preserves_the_advanced_prefix() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let upload = CountedUpload::new(1024 * 1024, false).await;
             let payload = Bytes::from_static(b"valid-complete-stale-upload");
@@ -3110,31 +3390,26 @@ mod tests {
                 }]))
                 .await
                 .expect("seed prefix");
-            for frame_size in [payload.len(), 3] {
-                let error = client
-                    .write(stream::iter(upload_requests(
-                        &name, &payload, frame_size, 0,
-                    )))
-                    .await
-                    .expect_err("stale complete upload");
-                assert_eq!(error.code(), Code::Aborted);
-                let prefix = upload
-                    .sessions
-                    .inner
-                    .load(
-                        session,
-                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
-                    )
-                    .await
-                    .expect("load")
-                    .expect("prefix preserved");
-                assert_eq!(prefix.size, 5);
-                assert_eq!(
-                    prefix.collect().await.expect("prefix data"),
-                    payload.slice(..5)
-                );
-                assert_eq!(upload.store.inner.inner.get_bytes(digest), None);
-            }
+            // In several frames it is a resumption from zero, which the advanced prefix refuses.
+            let error = client
+                .write(stream::iter(upload_requests(&name, &payload, 3, 0)))
+                .await
+                .expect_err("stale framed upload");
+            assert_eq!(error.code(), Code::Aborted);
+            assert_prefix_preserved(&upload, session, &payload).await;
+            assert_eq!(upload.store.inner.inner.get_bytes(digest), None);
+            // In one frame it needs no prefix: it is stored, and the prefix is left alone.
+            client
+                .write(stream::iter(upload_requests(
+                    &name,
+                    &payload,
+                    payload.len(),
+                    0,
+                )))
+                .await
+                .expect("a whole upload does not depend on the staged prefix");
+            assert_prefix_preserved(&upload, session, &payload).await;
+            upload.assert_stored(&payload);
             client
                 .write(stream::iter(upload_requests(
                     &name,
@@ -3143,11 +3418,29 @@ mod tests {
                     5,
                 )))
                 .await
-                .expect("resume advanced prefix");
+                .expect("resuming a complete blob answers complete");
             upload.assert_stored(&payload);
         })
         .await
         .expect("stale zero deadline");
+    }
+
+    async fn assert_prefix_preserved(upload: &CountedUpload, session: Digest, payload: &Bytes) {
+        let prefix = upload
+            .sessions
+            .inner
+            .load(
+                session,
+                NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+            )
+            .await
+            .expect("load")
+            .expect("prefix preserved");
+        assert_eq!(prefix.size, 5);
+        assert_eq!(
+            prefix.collect().await.expect("prefix data"),
+            payload.slice(..5)
+        );
     }
 
     #[tokio::test]
