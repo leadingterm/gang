@@ -82,6 +82,13 @@ const FAST_CAS_BUDGET: u64 = GIB;
 const ENTRYPOINT_HELPER: ChildTest = ChildTest::new("entrypoint_helper");
 /// The environment variable that makes `entrypoint_helper` do its work.
 const ENTRYPOINT_ENV: &str = "GANG_TEST_ENTRYPOINT";
+/// Memory the bubblewrap helper holds, in bytes.
+#[cfg(target_os = "linux")]
+const BWRAP_HELPER_MEMORY: usize = 330 * 1024 * 1024;
+/// Memory the bubblewrap action reserves, in KiB: its 20% soft ceiling, 307.2 MiB, is below the
+/// helper's footprint, and a live usage report, which needs 100% growth, 512 MiB, is far above it.
+#[cfg(target_os = "linux")]
+const BWRAP_RESERVED_KB: u64 = 262_144;
 /// The address at which an action waits for permission to continue.
 const HOLD_ENV: &str = "GANG_TEST_HOLD";
 /// Reports `addr|tag` when an action starts, for observing dispatch order.
@@ -4269,11 +4276,47 @@ fn closable_accepted(
         .boxed()
 }
 
+/// Runs an action that holds its public response stream open, hands the controller off while it
+/// does, and returns the drain once the action has finished.
+async fn hand_off_while_a_stream_is_open(
+    plugin: &Engine,
+    channel: &Channel,
+    waiting_for: &Cell<&'static str>,
+) -> Result<gang_spi::ControllerDrain, Box<dyn Error>> {
+    let hold_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let hold_address = hold_listener.local_addr()?.to_string();
+    let held = build_action_with(&[("ISA", "x86-64")], &[(HOLD_ENV, &hold_address)])?;
+    let execution = tokio::spawn({
+        let channel = channel.clone();
+        async move {
+            execute_with_metadata(&channel, held)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    waiting_for.set("the action to hold");
+    let (release, _) = hold_listener.accept().await?;
+
+    // A public response stream that began before the handoff is still open, so the drain cannot be
+    // complete.
+    let mut drain = gang_spi::ControllerDrain::default();
+    plugin.hand_off(&mut drain).await?;
+    assert!(
+        !drain.complete,
+        "the drain completed with a public stream open"
+    );
+    drop(release);
+    waiting_for.set("the action's response");
+    execution.await??;
+    Ok(drain)
+}
+
 /// After cooperative drain and `run_controller` exit, `learned_history()` still flushes the
 /// retained observations while `snapshot()` returns `Unavailable` (§10.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let waiting_for = Cell::new("the controller to serve");
+    Box::pin(within_flow_timeout(&waiting_for, async {
         let scratch = tempfile::tempdir()?;
         let public_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let worker_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -4348,16 +4391,22 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
         );
 
         let channel = public_channel(public_port).await?;
-        execute_with_metadata(&channel, build_action(&[("ISA", "x86-64")])?).await?;
+        let mut drain = hand_off_while_a_stream_is_open(&plugin, &channel, &waiting_for).await?;
         drop(channel);
 
+        waiting_for.set("the worker to stop");
         let _ = worker_stop_tx.send(());
         worker_task.await??;
-        let mut drain = gang_spi::ControllerDrain::default();
-        plugin.hand_off(&mut drain).await?;
-        assert!(drain.complete);
+        // The server notices that the last stream has ended after the client sees its response, so
+        // a drain that is not yet complete is asked again, as the server's own hand-off loop does.
+        waiting_for.set("the handoff to complete");
+        while !drain.complete {
+            plugin.hand_off(&mut drain).await?;
+            tokio::task::yield_now().await;
+        }
         let _ = public_close_tx.send(());
         let _ = worker_close_tx.send(());
+        waiting_for.set("the controller to exit");
         controller.await??;
 
         assert!(matches!(
@@ -4369,9 +4418,9 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
         let mut records = Vec::new();
         plugin.learned_history(now, &mut records).await?;
         assert!(!records.is_empty(), "post-drain learned_history() empty");
-        Ok::<(), Box<dyn Error>>(())
-    })
-    .await?
+        Ok(())
+    }))
+    .await
 }
 
 /// Child helper for [`bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups`].
@@ -4405,7 +4454,7 @@ fn bwrap_memory_helper() -> TestResult {
         session.as_raw_nonzero()
     )?;
     stream.flush()?;
-    let mut memory = vec![0x3C_u8; 96 * 1024 * 1024];
+    let mut memory = vec![0x3C_u8; BWRAP_HELPER_MEMORY];
     for page in memory.chunks_mut(4096) {
         page[0] = 0x5A;
     }
@@ -4519,7 +4568,7 @@ fn build_bwrap_memory_action(rootfs_id: &str, address: &str) -> Result<TestActio
             },
             platform::Property {
                 name: "memory_kb".into(),
-                value: "65536".into(),
+                value: BWRAP_RESERVED_KB.to_string(),
             },
             platform::Property {
                 name: gang_types::property::ACTION_ENVIRONMENT.into(),
@@ -4616,7 +4665,8 @@ where
 async fn bwrap_memory_escalation(
     actions: gang_config::ActionsConfig,
 ) -> Result<u64, Box<dyn Error>> {
-    tokio::time::timeout(Duration::from_mins(1), async {
+    let waiting_for = Cell::new("the worker to register");
+    within_flow_timeout(&waiting_for, async {
         let scratch = tempfile::tempdir()?;
         let (paths, entrypoint, rootfs_id, fleet) = prepare_bwrap_memory_fixture(scratch.path())?;
         let mut harness = Harness::start_configured(
@@ -4651,10 +4701,12 @@ async fn bwrap_memory_escalation(
         let execution = run_action(&channel, &action.digest);
         tokio::pin!(execution);
 
+        waiting_for.set("attempt 1 to report its process");
         let (mut first, first_res, first_pid, first_session) =
             accept_bwrap_attempt(&listener, &mut execution, "attempt 1").await?;
-        assert_eq!(first_res, "65536");
+        assert_eq!(first_res, BWRAP_RESERVED_KB.to_string());
         assert_ne!(first_session, first_pid);
+        waiting_for.set("attempt 1 to be killed");
         let mut byte = [0];
         let closed = tokio::select! {
             read = first.read(&mut byte) => read,
@@ -4674,6 +4726,7 @@ async fn bwrap_memory_escalation(
             }
         }
 
+        waiting_for.set("the escalated retry to report its process");
         let (second, second_res, second_pid, second_session) =
             accept_bwrap_attempt(&listener, &mut execution, "escalated retry").await?;
         assert_ne!(second_session, second_pid);
@@ -4681,6 +4734,7 @@ async fn bwrap_memory_escalation(
         tokio::time::sleep(Duration::from_millis(150)).await;
         drop(second);
 
+        waiting_for.set("the retried action's response");
         let response = execution.await?;
         let result = response
             .result
@@ -4689,7 +4743,7 @@ async fn bwrap_memory_escalation(
         assert_eq!(output_digest(&result)?, Some(&digest_of(HELLO)?));
         Ok::<u64, Box<dyn Error>>(second_res.parse()?)
     })
-    .await?
+    .await
 }
 
 /// Soft enforcement sampled every 50 ms, with the memory kill escalating by `escalation_percent`
@@ -4700,6 +4754,13 @@ fn bwrap_memory_actions(
     headroom_percent: u16,
 ) -> Result<gang_config::ActionsConfig, Box<dyn Error>> {
     Ok(gang_config::ActionsConfig {
+        // A live usage report raises the reservation the kill is judged against, and the multiplier
+        // is applied to that. Reporting only after 100% growth keeps the reservation the assigned
+        // one: the helper stays far below twice it.
+        cpu: gang_config::CpuTuning {
+            inflight_report_delta_percent: gang_types::Percent::from_percent(100),
+            ..Default::default()
+        },
         memory: gang_config::MemoryTuning {
             enforcement: gang_config::MemoryEnforcement::Soft,
             sample_interval: NonZeroDuration::from_millis(50),
@@ -4716,18 +4777,18 @@ fn bwrap_memory_actions(
 /// measured through `report.pid`, and the retry runs at the escalated tier.
 ///
 /// The multiplier is 400%, so it sets the escalated reservation whatever the host measured: a peak
-/// of up to 200 MiB, 100 MiB more than the helper holds on a bare host and 70 MiB more than on a
-/// CI runner, still has its 120% headroom below 256 MiB.
+/// of up to 853 MiB, 500 MiB more than the helper holds, still has its 120% headroom below the
+/// 1 GiB the multiplier gives.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -> TestResult {
     let escalated = bwrap_memory_escalation(bwrap_memory_actions(400, 20)?).await?;
-    assert_eq!(escalated, 4 * 65_536);
+    assert_eq!(escalated, 4 * BWRAP_RESERVED_KB);
     Ok(())
 }
 
 /// The kill sets the retry's reservation to the measured peak plus headroom when that exceeds the
-/// multiplier. A 100% headroom puts the measured peak, which is at least the 64 MiB reservation
+/// multiplier. A 100% headroom puts the measured peak, which is at least the 256 MiB reservation
 /// plus its 20% soft ceiling for the kill to happen, above the doubling on any host.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4735,7 +4796,7 @@ async fn bwrap_memory_kill_escalates_to_the_measured_peak_when_it_exceeds_the_mu
 -> TestResult {
     let escalated = bwrap_memory_escalation(bwrap_memory_actions(200, 100)?).await?;
     assert!(
-        escalated > 2 * 65_536,
+        escalated > 2 * BWRAP_RESERVED_KB,
         "the retry ran at {escalated} KiB, not above the doubling"
     );
     Ok(())

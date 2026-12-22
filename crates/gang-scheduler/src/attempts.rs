@@ -3509,6 +3509,44 @@ mod tests {
         assert_eq!(entry.max_memory_kb(), 6 * GIB_KB + 1);
     }
 
+    #[test]
+    fn an_escalation_multiplies_the_reservation_the_attempt_held_when_it_was_killed() {
+        let mut env = setup_env();
+        let (op, profile) = sample_test_op(&mut env);
+        let aid = start_attempt(&mut env, op, (1, 2));
+        // A keepalive reported a 5 GiB working set past the 4 GiB assigned, and the ledger followed.
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        let reported = AttemptUsageUpdate {
+            attempt_id: aid.clone(),
+            cpu_millicores: 0,
+            memory: Bytes::gib(5),
+        };
+        env.attempts
+            .ratchet_inflight(env.worker, &reported, &mut env.workers, Some(&key));
+        // The kill that followed measured the same 5 GiB.
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(5)),
+            ..normal_usage()
+        };
+        let outcome = execute_attempt(
+            &mut env,
+            (&aid, &profile),
+            4,
+            usage,
+            Termination::Killed(KillCause::MemoryPressure),
+        );
+        // The default multiplier doubles what the attempt held, 5 GiB, not what it was assigned,
+        // 4 GiB; the 5 GiB peak with its 20% headroom is only 6 GiB.
+        assert!(
+            matches!(
+                outcome,
+                ExecutedOutcome::EscalatedRequeue { next_reservation, .. }
+                    if next_reservation.memory == Bytes::gib(10)
+            ),
+            "{outcome:?}"
+        );
+    }
+
     /// One running attempt as the oracle sees it: its worker, the key it reports against and
     /// what it reported.
     struct Reported {
