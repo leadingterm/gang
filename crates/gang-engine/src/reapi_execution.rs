@@ -972,11 +972,12 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
         &self,
         request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::WaitExecutionStream>, Status> {
+        let caller_meta = extract_caller_metadata(&request);
         let req = request.into_inner();
         let op_name = parse_operation_name(&req.name)?;
         let Some(watch) = self
             .controller
-            .watch(op_name.clone())
+            .watch(op_name.clone(), caller_meta.origin)
             .await
             .map_err(|_| Status::unavailable("controller is shutting down"))?
         else {
@@ -1012,7 +1013,7 @@ impl Operations for OperationsService {
         let op_name = parse_operation_name(&req.name)?;
         let Some(mut watch) = self
             .controller
-            .watch(op_name.clone())
+            .watch(op_name.clone(), None)
             .await
             .map_err(|_| Status::unavailable("controller is shutting down"))?
         else {
@@ -1043,7 +1044,7 @@ impl Operations for OperationsService {
         let op_name = parse_operation_name(&req.name)?;
         let Some(watch) = self
             .controller
-            .watch(op_name.clone())
+            .watch(op_name.clone(), None)
             .await
             .map_err(|_| Status::unavailable("controller is shutting down"))?
         else {
@@ -1418,7 +1419,7 @@ mod tests {
         // Client-lane FIFO makes this a barrier for the dropped Execute subscription.
         let watch = h
             .controller
-            .watch(name.parse().expect("name"))
+            .watch(name.parse().expect("name"), None)
             .await
             .expect("watch")
             .expect("operation");

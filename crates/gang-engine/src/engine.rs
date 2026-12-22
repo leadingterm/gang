@@ -1758,7 +1758,8 @@ mod tests {
                 .actions(
                     ListingLimits {
                         running: 4,
-                        queued: 4
+                        queued: 4,
+                        waiters: 4,
                     },
                     &mut actions
                 )

@@ -1139,10 +1139,10 @@ impl Sim {
         self.effects.clear();
         match self.rng.range(3) {
             0 => {
-                let _ = self.scheduler.watch(now, &name);
+                let _ = self.scheduler.watch(now, &name, None);
             }
             1 => {
-                self.scheduler.unwatch(now, key, &mut self.effects);
+                self.scheduler.unwatch(now, key, None, &mut self.effects);
             }
             _ => {
                 self.metrics.cancels += 1;
@@ -2218,20 +2218,21 @@ impl Sim {
     }
 
     pub(crate) fn check_listing_parity(&mut self, _context: &str) {
-        let expected_executing = self.count_executing();
+        let expected_running = self.count_listed_running();
         let total_queued = self.scheduler.queue().len();
 
         self.scheduler.actions(
             ListingLimits {
                 running: 2,
                 queued: 3,
+                waiters: 4,
             },
             &mut self.view,
         );
-        assert_eq!(self.view.running.len(), expected_executing.min(2));
+        assert_eq!(self.view.running.len(), expected_running.min(2));
         assert_eq!(
             self.view.running.len() + usize::try_from(self.view.truncated_running).expect("fits"),
-            expected_executing
+            expected_running
         );
         assert_eq!(self.view.queued.len(), total_queued.min(3));
         assert_eq!(
@@ -2278,21 +2279,22 @@ impl Sim {
         );
 
         if self.step.is_multiple_of(10) {
-            self.check_full_listing(expected_executing, total_queued);
+            self.check_full_listing(expected_running, total_queued);
         }
     }
 
-    pub(crate) fn check_full_listing(&mut self, expected_executing: usize, total_queued: usize) {
+    pub(crate) fn check_full_listing(&mut self, expected_running: usize, total_queued: usize) {
         self.scheduler.actions(
             ListingLimits {
                 running: usize::MAX,
                 queued: usize::MAX,
+                waiters: usize::MAX,
             },
             &mut self.view,
         );
         assert_eq!(self.view.truncated_running, 0);
         assert_eq!(self.view.truncated_queued, 0);
-        assert_eq!(self.view.running.len(), expected_executing);
+        assert_eq!(self.view.running.len(), expected_running);
         assert_eq!(self.view.queued.len(), total_queued);
         for pair in self.view.running.windows(2) {
             assert!(pair[0].info.op <= pair[1].info.op);
@@ -2311,6 +2313,23 @@ impl Sim {
             assert_eq!(listed.info.op, op.name.as_str());
             assert_eq!(listed.info.priority, op.priority);
         }
+    }
+
+    /// The actions the listing reports as running: every active operation on a worker, including
+    /// the ones whose process exited and whose outputs are uploading.
+    pub(crate) fn count_listed_running(&self) -> usize {
+        self.scheduler
+            .attempts()
+            .active_operations()
+            .filter(|&(op_key, att_key)| {
+                self.scheduler.attempts().get(att_key).is_some()
+                    && self
+                        .scheduler
+                        .operations()
+                        .get(op_key)
+                        .is_some_and(|op| op.stage == OperationStage::Running)
+            })
+            .count()
     }
 
     pub(crate) fn count_executing(&self) -> usize {

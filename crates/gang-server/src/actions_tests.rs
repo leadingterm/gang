@@ -14,6 +14,7 @@ const INTERVAL: Duration = REFRESH.get();
 const LIMITS: ListingLimits = ListingLimits {
     running: 10,
     queued: 10,
+    waiters: 10,
 };
 
 fn queued(op: &str) -> QueuedActionView {

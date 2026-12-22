@@ -102,6 +102,8 @@ fn running(
         },
         worker: worker_on(&instance_id(index)?)?,
         started: ts(started),
+        waiters: Vec::new(),
+        truncated_waiters: 0,
     })
 }
 

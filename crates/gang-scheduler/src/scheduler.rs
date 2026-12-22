@@ -18,8 +18,8 @@ use gang_spi::{
     SchedulerSnapshot, WorkerCacheStats,
 };
 use gang_types::{
-    ActionEnvironment, ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName,
-    FleetSet, InstanceId, OperationName,
+    ActionEnvironment, ActionResources, AttemptId, BuildId, Bytes, FleetCatalog, FleetCountError,
+    FleetName, FleetSet, InstanceId, OperationName,
 };
 use thiserror::Error;
 
@@ -839,7 +839,11 @@ impl Scheduler {
                     operation: key,
                     event: OperationUpdate::Queued,
                 });
-                if self.operations.get(key).is_some_and(|op| op.watchers == 0) {
+                if self
+                    .operations
+                    .get(key)
+                    .is_some_and(|op| op.watchers.is_empty())
+                {
                     self.arm_client_less(now, key, out);
                 }
                 self.try_place_operation(key, now, out);
@@ -855,7 +859,11 @@ impl Scheduler {
                 if let Some(audit) = gate_audit {
                     out.push(Effect::AuditGateTier(audit));
                 }
-                if self.operations.get(key).is_some_and(|op| op.watchers > 0) {
+                if self
+                    .operations
+                    .get(key)
+                    .is_some_and(|op| !op.watchers.is_empty())
+                {
                     self.timers.disarm(TimerSubject::ClientLess(key));
                 }
                 // A promotion voids the reason the operation last waited, and may let it place.
@@ -872,16 +880,28 @@ impl Scheduler {
         self.operations.forget_terminal(operation, &mut self.queue);
     }
 
-    /// Attaches a watcher to `operation`, disarming any pending client-less timeout.
-    pub fn watch(&mut self, _now: Now, operation: &OperationName) -> Option<OperationKey> {
-        let key = self.operations.watch_by_name(operation)?;
+    /// Attaches a watcher of `build` to `operation`, disarming any pending client-less timeout.
+    pub fn watch(
+        &mut self,
+        _now: Now,
+        operation: &OperationName,
+        build: Option<BuildId>,
+    ) -> Option<OperationKey> {
+        let key = self.operations.watch_by_name(operation, build)?;
         self.timers.disarm(TimerSubject::ClientLess(key));
         Some(key)
     }
 
-    /// Detaches a watcher from `key`, arming `client_action_timeout` if watchers drop to zero.
-    pub fn unwatch(&mut self, now: Now, key: OperationKey, out: &mut Effects) {
-        let Some(result) = self.operations.unwatch(key, now.tick) else {
+    /// Detaches a watcher of `build` from `key`, arming `client_action_timeout` if watchers drop
+    /// to zero.
+    pub fn unwatch(
+        &mut self,
+        now: Now,
+        key: OperationKey,
+        build: Option<BuildId>,
+        out: &mut Effects,
+    ) {
+        let Some(result) = self.operations.unwatch(key, build, now.tick) else {
             return;
         };
         if result.became_client_less {
@@ -3599,6 +3619,11 @@ mod tests {
         assert_eq!(dispatchable(&scheduler, &workers[12..]), 0);
     }
 
+    /// The build every [`exec_req`] request belongs to.
+    fn build() -> BuildId {
+        "12rsfjsg79g6h7f3".parse::<BuildId>().expect("build")
+    }
+
     fn exec_req(name: &str, digest_seed: &[u8], priority: i32) -> AdmissionRequest {
         AdmissionRequest {
             name: OperationName::try_new(name).expect("op"),
@@ -3616,7 +3641,7 @@ mod tests {
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("local:alice"),
-            build: Some("12rsfjsg79g6h7f3".parse::<BuildId>().expect("build")),
+            build: Some(build()),
             target: Some(TargetLabel::try_new("//app:bin").expect("target")),
             mnemonic: Some(Mnemonic::try_new("Rustc").expect("mnemonic")),
             priority,
@@ -7828,6 +7853,248 @@ mod tests {
         assert_eq!(sched.queue().len(), 0);
     }
 
+    fn other_build() -> BuildId {
+        "zzzzzzzzzzzzzzzz".parse::<BuildId>().expect("build")
+    }
+
+    /// A running operation of `build()` that `other_build()` joined, on a worker with room for it.
+    fn running_with_joiner(sched: &mut Scheduler, out: &mut Effects) {
+        let cat_worker = worker_reg("small", "i-1", 1, 16_000, 8, 100);
+        sched.register(now(1), cat_worker, out).expect("register");
+        sched
+            .execute(now(2), exec_req("operations/a", b"same", 100), out)
+            .expect("first submitter");
+        assert!(extract_assign(out).is_some(), "the action started");
+        let mut joiner = exec_req("operations/a-join", b"same", 100);
+        joiner.build = Some(other_build());
+        sched.execute(now(3), joiner, out).expect("joiner");
+    }
+
+    fn running_waiters(sched: &Scheduler, waiters: usize) -> (Vec<BuildId>, u32) {
+        let mut view = ActionsView::default();
+        sched.actions(
+            ListingLimits {
+                running: 10,
+                queued: 10,
+                waiters,
+            },
+            &mut view,
+        );
+        assert_eq!(view.running.len(), 1, "one execution runs");
+        (
+            view.running[0].waiters.clone(),
+            view.running[0].truncated_waiters,
+        )
+    }
+
+    #[test]
+    fn a_joined_build_waits_on_the_running_action_until_it_detaches() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        running_with_joiner(&mut sched, &mut out);
+
+        let (waiters, truncated) = running_waiters(&sched, 4);
+        assert_eq!(waiters, [build(), other_build()]);
+        assert_eq!(truncated, 0);
+
+        let key = sched
+            .operations()
+            .lookup_name(&OperationName::try_new("operations/a").expect("op"))
+            .expect("operation");
+        sched.unwatch(now(4), key, Some(other_build()), &mut out);
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert_eq!(waiters, [build()], "a joiner that left no longer waits");
+
+        sched.unwatch(now(5), key, Some(build()), &mut out);
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert!(waiters.is_empty(), "nobody waits once every stream left");
+    }
+
+    #[test]
+    fn a_running_action_is_listed_only_while_its_worker_is_heard_within_the_worker_timeout() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut sched = make_scheduler(&cat, policy);
+        let mut out = Effects::new();
+        let worker = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("register");
+        let op = sched
+            .execute(now(2), exec_req("operations/a", b"a", 100), &mut out)
+            .expect("execute");
+        let (_, _, attempt, _) = extract_assign(&out).expect("assigned");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt,
+            },
+            &mut out,
+        );
+
+        let listed = |sched: &Scheduler| {
+            let mut view = ActionsView::default();
+            sched.actions(
+                ListingLimits {
+                    running: 10,
+                    queued: 10,
+                    waiters: 4,
+                },
+                &mut view,
+            );
+            (view.running.len(), view.queued.len())
+        };
+        assert_eq!(listed(&sched), (1, 0));
+
+        // A keepalive at t=10 s moves the deadline to t=20 s: nothing happens at t=15 s.
+        sched.on_worker(
+            now(10),
+            worker,
+            WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                load: None,
+                inflight: Vec::new(),
+            },
+            &mut out,
+        );
+        out.clear();
+        sched.on_timer(now(15), &mut out);
+        assert_eq!(
+            listed(&sched),
+            (1, 0),
+            "a worker heard at t=10 s is live at t=15 s"
+        );
+
+        // Silent since t=10 s, the worker is dropped at t=20 s and its action waits again.
+        sched.on_timer(now(20), &mut out);
+        assert_eq!(
+            listed(&sched),
+            (0, 1),
+            "a silent worker's action is requeued, not listed as running"
+        );
+        assert_eq!(
+            sched.operations().get(op).expect("op").stage,
+            OperationStage::Queued
+        );
+    }
+
+    #[test]
+    fn an_action_uploading_its_outputs_is_still_running_with_its_waiters() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let worker = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("register");
+        sched
+            .execute(now(2), exec_req("operations/a", b"a", 100), &mut out)
+            .expect("execute");
+        let (_, _, attempt, _) = extract_assign(&out).expect("assigned");
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt.clone(),
+            },
+            &mut out,
+        );
+        sched.on_worker(
+            now(4),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: attempt.clone(),
+                usage: AttemptUsage::default(),
+                termination: Termination::Exited,
+                side_channel_memory_failure: false,
+            }),
+            &mut out,
+        );
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert_eq!(
+            waiters,
+            [build()],
+            "the process exited but the build still waits for the outputs"
+        );
+
+        sched.on_worker(
+            now(5),
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id: attempt,
+                status: CompletionStatus::Ok,
+                execution_timestamps: Some((now(3).wall, now(4).wall)),
+            }),
+            &mut out,
+        );
+        let mut view = ActionsView::default();
+        sched.actions(
+            ListingLimits {
+                running: 10,
+                queued: 10,
+                waiters: 4,
+            },
+            &mut view,
+        );
+        assert!(view.running.is_empty(), "a completed action is not running");
+    }
+
+    #[test]
+    fn waiters_beyond_the_bound_are_counted_not_listed() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        running_with_joiner(&mut sched, &mut out);
+
+        let (waiters, truncated) = running_waiters(&sched, 1);
+        assert_eq!(waiters, [build()], "the first builds in order stay");
+        assert_eq!(truncated, 1);
+        let (waiters, truncated) = running_waiters(&sched, 0);
+        assert!(waiters.is_empty());
+        assert_eq!(truncated, 2);
+    }
+
+    #[test]
+    fn a_retried_stream_of_one_build_waits_once_and_leaves_with_its_last_stream() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        running_with_joiner(&mut sched, &mut out);
+        let name = OperationName::try_new("operations/a").expect("op");
+
+        // Bazel's WaitExecution after a dropped Execute stream: a second stream of the same build.
+        let key = sched
+            .watch(now(4), &name, Some(other_build()))
+            .expect("attached to the live operation");
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert_eq!(
+            waiters,
+            [build(), other_build()],
+            "two streams of one build are one waiter"
+        );
+
+        sched.unwatch(now(5), key, Some(other_build()), &mut out);
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert_eq!(
+            waiters,
+            [build(), other_build()],
+            "the build still has a stream"
+        );
+        sched.unwatch(now(6), key, Some(other_build()), &mut out);
+        let (waiters, _) = running_waiters(&sched, 4);
+        assert_eq!(waiters, [build()]);
+    }
+
     #[test]
     fn dedup_promotes_queued_op_before_worker_registers() {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
@@ -7858,6 +8125,7 @@ mod tests {
             ListingLimits {
                 running: 10,
                 queued: 10,
+                waiters: 10,
             },
             &mut view,
         );
@@ -8194,7 +8462,7 @@ mod tests {
             WorkerEvent::Accept { attempt_id: att2 },
             &mut out,
         );
-        sched.unwatch(now(9), op, &mut out);
+        sched.unwatch(now(9), op, Some(build()), &mut out);
 
         // Worker goes silent past t=18s -> worker_timeout closes worker & requeues op.
         out.clear();
@@ -8616,7 +8884,7 @@ mod tests {
                 &mut out,
             )
             .expect("execute");
-        sched.unwatch(now(3), op, &mut out);
+        sched.unwatch(now(3), op, Some(build()), &mut out);
 
         out.clear();
         sched.on_timer(now(8), &mut out);
@@ -8738,8 +9006,8 @@ mod tests {
             .expect("queued");
         assert!(extract_assign(&out).is_some());
         out.clear();
-        sched.unwatch(now(3), running, &mut out);
-        sched.unwatch(now(3), queued, &mut out);
+        sched.unwatch(now(3), running, Some(build()), &mut out);
+        sched.unwatch(now(3), queued, Some(build()), &mut out);
         let armed: Vec<_> = out
             .iter()
             .filter_map(|effect| match effect {

@@ -15,7 +15,7 @@ use gang_scheduler::{
     WorkerRegistration,
 };
 use gang_spi::{
-    ActionsView, ControllerDrain, FleetSupply, LearnedHistory, ListingLimits, PortError,
+    ActionsView, ControllerDrain, FleetSupply, LearnedHistory, ListingLimits, Origin, PortError,
     RetirementSupport, SchedulerSnapshot, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
@@ -342,7 +342,8 @@ impl ControllerHandle {
             .map_err(ControllerExecuteError::Execute)
     }
 
-    /// Attaches a watcher to an existing operation by canonical name.
+    /// Attaches a watcher to an existing operation by canonical name. A watcher with an `origin`
+    /// counts as a waiter of its build until it detaches.
     ///
     /// # Errors
     ///
@@ -350,11 +351,13 @@ impl ControllerHandle {
     pub async fn watch(
         &self,
         operation: OperationName,
+        origin: Option<Origin>,
     ) -> Result<Option<OperationWatch>, ControllerClosed> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.client_tx
             .send(ClientMsg::Watch {
                 operation,
+                origin,
                 reply: reply_tx,
             })
             .await
@@ -2918,6 +2921,95 @@ mod tests {
         assert_eq!(only_line("wl", "client_less_armed")["timeout_ms"], "15000");
 
         handle.cancel(key).await.expect("cancel");
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    /// An Execute from `invocation`, whose request names the build its origin derives, as the
+    /// REAPI service does.
+    fn execute_as_build(invocation: &str, name: &str, seed: &[u8]) -> ExecuteSpec {
+        let mut spec = execute_from_client(invocation, name, seed, 100);
+        spec.request.build = spec.origin.as_ref().map(|origin| origin.build.id());
+        spec
+    }
+
+    async fn waiting_builds(handle: &ControllerHandle) -> Vec<BuildId> {
+        let mut view = ActionsView::default();
+        handle
+            .actions(
+                ListingLimits {
+                    running: 8,
+                    queued: 8,
+                    waiters: 8,
+                },
+                &mut view,
+            )
+            .await
+            .expect("actions");
+        assert_eq!(view.running.len(), 1, "one execution runs");
+        assert_eq!(view.running[0].truncated_waiters, 0);
+        view.running[0].waiters.clone()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_running_action_lists_the_builds_that_submitted_or_joined_it_while_they_wait() {
+        let (handle, task, _clock) = controller_with_policy(patient_policy());
+        let mut worker = handle
+            .register_worker(worker_reg("i-wait", 7))
+            .await
+            .expect("register");
+        let first_spec = execute_as_build("wt-a", "operations/wt-first", b"wt");
+        let first_build = first_spec.request.build.expect("build");
+        let first = handle.execute(first_spec).await.expect("execute");
+        let second_spec = execute_as_build("wt-b", "operations/wt-second", b"wt");
+        let second_build = second_spec.request.build.expect("build");
+        let second = handle.execute(second_spec).await.expect("joins");
+        assert_eq!(first.key(), second.key());
+        let assign = next_assign(&mut worker).await;
+        let attempt: AttemptId = assign.attempt.parse().expect("attempt id");
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt,
+                },
+            )
+            .await
+            .expect("accept");
+        client_lane_barrier(&handle).await;
+
+        let mut both = vec![first_build, second_build];
+        both.sort();
+        assert_eq!(waiting_builds(&handle).await, both);
+
+        drop(second);
+        client_lane_barrier(&handle).await;
+        assert_eq!(
+            waiting_builds(&handle).await,
+            [first_build],
+            "a joiner that disconnected no longer waits"
+        );
+
+        // Bazel retries a dropped stream with WaitExecution, carrying the same build.
+        let origin = execute_as_build("wt-a", "operations/unused", b"unused")
+            .origin
+            .expect("origin");
+        let retry = handle
+            .watch(first.name().clone(), Some(origin))
+            .await
+            .expect("controller")
+            .expect("live operation");
+        drop(first);
+        client_lane_barrier(&handle).await;
+        assert_eq!(
+            waiting_builds(&handle).await,
+            [first_build],
+            "the retried stream keeps the build waiting, once"
+        );
+        drop(retry);
+        client_lane_barrier(&handle).await;
+        assert!(waiting_builds(&handle).await.is_empty());
+
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
     }

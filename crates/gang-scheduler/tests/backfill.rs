@@ -301,6 +301,7 @@ fn easy_pending_state_identifies_the_holder_and_counts_the_decision() {
         ListingLimits {
             running: 0,
             queued: 2,
+            waiters: 0,
         },
         &mut sim.view,
     );

@@ -153,6 +153,7 @@ impl Dashboard {
             ListingLimits {
                 running: self.config.max_listed_running,
                 queued: self.config.max_listed_queued,
+                waiters: self.config.max_listed_waiters,
             },
             self.config.detail_interval,
         )

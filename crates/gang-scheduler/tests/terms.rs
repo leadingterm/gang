@@ -265,7 +265,7 @@ fn regression_redundant_unwatch_does_not_delay_client_less_expiry() {
     // Halfway through client_action_timeout, a redundant unwatch must NOT push the deadline back.
     sim.advance_clock(6_000, false);
     sim.effects.clear();
-    sim.scheduler.unwatch(sim.now(), op, &mut sim.effects);
+    sim.scheduler.unwatch(sim.now(), op, None, &mut sim.effects);
     assert_eq!(sim.scheduler.next_deadline(), Some(original_deadline));
 
     sim.advance_to_tick(original_deadline);

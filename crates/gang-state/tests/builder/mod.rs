@@ -20,8 +20,8 @@ use gang_spi::{
 use gang_state::{ActionsSample, Builder, Inputs, PassStatus, diff};
 use gang_testkit::{TestResult, worker_on};
 use gang_types::{
-    ActionResources, Bytes, FleetCatalog, FleetName, FleetProperties, FleetSet, InstanceId,
-    InstanceLifecycle, WorkerId, property,
+    ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties, FleetSet,
+    InstanceId, InstanceLifecycle, WorkerId, property,
 };
 use gang_wire::name;
 use gang_wire::{Pass, PassState, SkipReason, State};
@@ -99,6 +99,8 @@ fn running_action(info: ActionInfo, worker: &WorkerId, started: Timestamp) -> Ru
         info,
         worker: worker.clone(),
         started,
+        waiters: Vec::new(),
+        truncated_waiters: 0,
     }
 }
 
@@ -259,6 +261,8 @@ fn running_on(worker: &WorkerId, op: &str, started: u64) -> RunningActionView {
         },
         worker: worker.clone(),
         started: ts(started),
+        waiters: Vec::new(),
+        truncated_waiters: 0,
     }
 }
 
@@ -1402,6 +1406,111 @@ fn actions_follow_sample_and_drop_vanished_workers() -> TestResult {
             queued: 4,
         }
     );
+    Ok(())
+}
+
+/// A world of one fleet and one connected worker.
+fn one_worker_world() -> Result<(World, WorkerId), Box<dyn Error>> {
+    let mut world = World::default();
+    world.policies = vec![policy("alpha", 100, 4)?];
+    world.properties = world
+        .policies
+        .iter()
+        .map(|policy| properties(policy, Vec::new()))
+        .collect();
+    world.supplies = vec![FleetSupply::default()];
+    world.outlook = vec![FleetOutlook::default()];
+    let worker = worker_on(&instance_id(1)?)?;
+    world.snapshot.workers = vec![worker_state(
+        &worker,
+        "alpha",
+        1,
+        false,
+        NonZeroU32::new(8),
+    )?];
+    Ok((world, worker))
+}
+
+/// Round-trips `first` to `second` through the SSE snapshot and delta frames a viewer reads.
+fn over_sse(first: &State, second: &State) -> Result<State, Box<dyn Error>> {
+    use gang_wire::{Frame, FrameRef};
+    let delta = diff(first, second).ok_or("the frames differ, so a delta exists")?;
+    let bytes = [
+        gang_state::sse::encode(FrameRef::Snapshot(first))?,
+        gang_state::sse::encode(FrameRef::Delta(&delta))?,
+    ]
+    .concat();
+    let frames = gang_state::sse::Decoder::new().push(&bytes)?;
+    let [Frame::Snapshot(mut rebuilt), Frame::Delta(change)] =
+        <[Frame; 2]>::try_from(frames).map_err(|_| "expected snapshot and delta")?
+    else {
+        return Err("wrong frame types".into());
+    };
+    gang_state::apply(&mut rebuilt, &change)?;
+    Ok(rebuilt)
+}
+
+#[test]
+fn running_actions_list_the_builds_that_wait_and_the_rows_round_trip_over_sse() -> TestResult {
+    let (mut world, worker) = one_worker_world()?;
+    let (submitter, joiner, queued_only) = (
+        "12rsfjsg79g6h7f3".parse::<BuildId>()?,
+        "5g6h7f312rsfjsg7".parse::<BuildId>()?,
+        "zzzzzzzzzzzzzzzz".parse::<BuildId>()?,
+    );
+    let name_of = |id: BuildId| format!("builds/{id}");
+    let mut running = running_on(&worker, "op-a", 900);
+    running.info.build = Some(submitter);
+    running.waiters = vec![submitter, joiner];
+    let mut sample = sample_at(1_000, vec![running]);
+    let mut waiting = action_info("op-q", "d/q", "//t:q", "Link", 0);
+    waiting.build = Some(queued_only);
+    let mut candidates = FleetSet::default();
+    candidates.insert(0);
+    sample
+        .view
+        .queued
+        .push(queued_action(waiting, ts(900), candidates));
+    world.actions = Some(sample);
+    let mut builder = Builder::new(config(), gang_state::CacheBaseline::default());
+    let first = fill(&mut builder, &blank(), 1, &world, 1_000, ok(0))?;
+
+    let actions = first.actions.as_ref().ok_or("actions")?;
+    let row = &actions.running[0];
+    assert_eq!(row.waiters, [name_of(submitter), name_of(joiner)]);
+    assert_eq!(
+        row.build,
+        name_of(submitter),
+        "build stays the first submitter"
+    );
+    assert_eq!(row.waiters_truncated, 0);
+    assert!(
+        actions.queued[0].build == name_of(queued_only),
+        "a queued row names its submitter only"
+    );
+
+    // The joiner leaves, one waiter is left out by the bound and the running list is cut.
+    let mut cut = running_on(&worker, "op-a", 900);
+    cut.info.build = Some(submitter);
+    cut.waiters = vec![submitter];
+    cut.truncated_waiters = 1;
+    let mut sample = sample_at(3_000, vec![cut]);
+    sample.view.truncated_running = 2;
+    world.actions = Some(sample);
+    let second = fill(&mut builder, &first, 2, &world, 3_000, ok(0))?;
+    let actions = second.actions.as_ref().ok_or("actions")?;
+    assert_eq!(actions.running[0].waiters, [name_of(submitter)]);
+    assert_eq!(actions.running[0].waiters_truncated, 1);
+    assert_eq!(actions.truncated.running, 2);
+    assert_eq!(over_sse(&first, &second)?, second);
+
+    // Nobody waits any more: both fields leave the row again.
+    world.actions = Some(sample_at(4_000, vec![running_on(&worker, "op-a", 900)]));
+    let third = fill(&mut builder, &second, 3, &world, 4_000, ok(0))?;
+    let row = &third.actions.as_ref().ok_or("actions")?.running[0];
+    assert!(row.waiters.is_empty());
+    assert_eq!(row.waiters_truncated, 0);
+    assert_eq!(over_sse(&second, &third)?, third);
     Ok(())
 }
 
