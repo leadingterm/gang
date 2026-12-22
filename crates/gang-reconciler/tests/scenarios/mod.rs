@@ -17,7 +17,7 @@ use gang_types::{
     ActionResources, FleetSet, InstanceId, InstanceLifecycle, Isa, ScalingCause, WorkerId,
 };
 
-use crate::support::{ARM, Harness, X86, policy, policy_named};
+use crate::support::{ARM, Harness, X86, policy, policy_named, x86_resources};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 fn next_generation() -> std::collections::BTreeMap<String, gang_spi::LaunchTemplateVersion> {
@@ -66,6 +66,357 @@ fn draining_member_at_cap_does_not_generate_phantom_scale_out() -> TestResult {
         }
         harness.advance(secs(2));
     }
+    Ok(())
+}
+
+/// Twelve stale machines at the cap of twelve with the rollout's one surge machine requested and
+/// refused, as the provider reports it: the failure stands while the request is unmet.
+fn refused_surge() -> TestResult<Harness> {
+    refused_surge_above(12)
+}
+
+/// [`refused_surge`] for a fleet that must keep `minimum` instances.
+fn refused_surge_above(minimum: u32) -> TestResult<Harness> {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(minimum, NonZeroU32::new(12).ok_or("invalid cap")?)?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for index in 0..12 {
+        let name = format!("old-{index}");
+        serve(&mut harness, &name, secs(60))?;
+        harness.set_running(&name, 1)?;
+    }
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    harness.set_desired_capacity(X86, 12);
+    harness.supply_mut(X86)?.requested = Some(12);
+    harness.queue(X86, 12)?;
+    harness.supply_mut(X86)?.target_generation = Some(next_generation());
+    Ok(harness)
+}
+
+/// Runs a pass the way the provider answers it: the newest launch attempt is reported failed
+/// exactly while the request exceeds the instances that exist.
+fn run_with_provider_refusal(harness: &mut Harness) -> TestResult<Vec<PlanStep>> {
+    let supply = harness.supply_mut(X86)?;
+    let live = u32::try_from(supply.instances.len()).unwrap_or(u32::MAX);
+    supply.launch_failure = (supply.desired > live).then(|| gang_spi::LaunchFailure {
+        reason: "Spot capacity".into(),
+    });
+    let steps = harness.run();
+    harness.advance(secs(4));
+    Ok(steps)
+}
+
+#[test]
+fn a_refused_surge_request_stays_up_for_the_whole_wait() -> TestResult {
+    let mut harness = refused_surge()?;
+    let mut scale_outs = 0;
+    for _ in 0..12 {
+        for step in run_with_provider_refusal(&mut harness)? {
+            match step.action {
+                Action::ScaleOut {
+                    need: NeedCause::VersionSkew,
+                    ..
+                } => scale_outs += 1,
+                Action::Withdraw { .. } | Action::ScaleOut { .. } => {
+                    return Err(format!("the refused surge was churned: {step:?}").into());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(scale_outs, 1, "one purchase, not one per retry");
+    assert_eq!(harness.supply(X86)?.desired, 13);
+    Ok(())
+}
+
+#[test]
+fn a_down_spot_groups_abandoned_request_is_still_withdrawn_during_a_surge_wait() -> TestResult {
+    let mut harness = refused_surge()?;
+    run_with_provider_refusal(&mut harness)?;
+    harness.supply_mut(X86)?.abandoned = 1;
+    let steps = run_with_provider_refusal(&mut harness)?;
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Withdraw { from: 14, to: 13 })),
+        "{steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_surge_wait_neither_blocks_replacement_purchases_nor_exceeds_the_cap_and_surge() -> TestResult {
+    let mut harness = refused_surge()?;
+    run_with_provider_refusal(&mut harness)?;
+    // A Spot interruption cordons a machine while the surge is still unmet.
+    harness.set_draining("old-0", true)?;
+    harness.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::SpotInterruption);
+    for _ in 0..6 {
+        run_with_provider_refusal(&mut harness)?;
+        assert!(
+            harness.supply(X86)?.desired <= 13,
+            "the request {} exceeds the cap and its one surge",
+            harness.supply(X86)?.desired
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_surge_request_left_over_when_the_rollout_ends_is_withdrawn() -> TestResult {
+    let mut harness = refused_surge()?;
+    run_with_provider_refusal(&mut harness)?;
+    assert_eq!(harness.supply(X86)?.desired, 13);
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Current;
+    }
+    let steps = run_with_provider_refusal(&mut harness)?;
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Withdraw { from: 13, to: 12 })),
+        "{steps:?}"
+    );
+    assert_eq!(harness.supply(X86)?.desired, 12);
+    Ok(())
+}
+
+#[test]
+fn a_surge_request_survives_a_new_launch_template_while_it_is_unmet() -> TestResult {
+    let mut harness = refused_surge()?;
+    run_with_provider_refusal(&mut harness)?;
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Current;
+    }
+    harness.supply_mut(X86)?.target_generation = Some(next_generation());
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    for _ in 0..4 {
+        for step in run_with_provider_refusal(&mut harness)? {
+            assert!(
+                !matches!(
+                    step.action,
+                    Action::Withdraw { .. } | Action::ScaleOut { .. }
+                ),
+                "a new template restarts the rollout, which still wants its surge: {step:?}"
+            );
+        }
+    }
+    assert_eq!(harness.supply(X86)?.desired, 13);
+    Ok(())
+}
+
+/// `live` stale machines, all busy, below the cap of twelve, with the demand to keep them.
+fn stale_fleet(live: usize) -> TestResult<Harness> {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(12).ok_or("invalid cap")?)?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for index in 0..live {
+        let name = format!("old-{index}");
+        serve(&mut harness, &name, secs(60))?;
+        harness.set_running(&name, 1)?;
+    }
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    harness.supply_mut(X86)?.requested = Some(harness.supply(X86)?.desired);
+    harness.queue(X86, live)?;
+    harness.supply_mut(X86)?.target_generation = Some(next_generation());
+    Ok(harness)
+}
+
+/// The request the rollout of `harness` buys on its first pass.
+fn first_surge(harness: &mut Harness) -> TestResult<u32> {
+    let from = harness.supply(X86)?.desired;
+    run_with_provider_refusal(harness)?;
+    Ok(harness.supply(X86)?.desired - from)
+}
+
+#[test]
+fn idle_machines_are_still_drained_while_the_surge_is_refused() -> TestResult {
+    let mut harness = refused_surge_above(0)?;
+    let idle_timeout = harness.passes[X86].policy.idle_timeout;
+    run_with_provider_refusal(&mut harness)?;
+    assert_eq!(harness.supply(X86)?.desired, 13);
+    // The work ends: every machine is idle and nothing is queued.
+    harness.snapshot.queued.clear();
+    for index in 0..12 {
+        harness.set_running(&format!("old-{index}"), 0)?;
+    }
+    harness.advance(idle_timeout + secs(1));
+    let mut drained = 0;
+    for _ in 0..40 {
+        for step in run_with_provider_refusal(&mut harness)? {
+            match step.action {
+                Action::StartDrain { .. } => drained += 1,
+                Action::ScaleOut { .. } => {
+                    return Err(format!("the refused surge was bought again: {step:?}").into());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(drained > 0, "idle machines were never drained");
+    Ok(())
+}
+
+#[test]
+fn only_the_rollouts_own_surge_survives_when_a_refused_purchase_loses_its_demand() -> TestResult {
+    let mut harness = stale_fleet(6)?;
+    let surge = first_surge(&mut harness)?;
+    assert!(surge > 0, "the rollout buys a surge");
+    // Three more machines were requested for demand and are refused, then the demand ends.
+    let requested = harness.supply(X86)?.desired + 3;
+    harness.set_desired_capacity(X86, requested);
+    harness.supply_mut(X86)?.requested = Some(requested);
+    let steps = run_with_provider_refusal(&mut harness)?;
+    assert!(
+        steps.iter().any(|step| matches!(
+            step.action,
+            Action::Withdraw { from, to } if from == requested && to == 6 + surge
+        )),
+        "{steps:?}"
+    );
+    for _ in 0..8 {
+        for step in run_with_provider_refusal(&mut harness)? {
+            assert!(
+                !matches!(
+                    step.action,
+                    Action::Withdraw { .. } | Action::ScaleOut { .. }
+                ),
+                "the request is live + surge and stays there: {step:?}"
+            );
+        }
+    }
+    assert_eq!(harness.supply(X86)?.desired, 6 + surge);
+    Ok(())
+}
+
+#[test]
+fn a_startup_hold_withdraws_an_unmet_surge_request() -> TestResult {
+    let mut harness = refused_surge()?;
+    // The first pass buys the surge and notes the target generation the strikes count for.
+    harness.run();
+    assert_eq!(harness.supply(X86)?.desired, 13);
+    // Two attempts that never served hold the fleet: the provider is not refusing, the new
+    // instances start and never serve, so the request must not stay up.
+    let mut steps = Vec::new();
+    for index in 0..2 {
+        harness.advance(secs(61));
+        harness.reconciler.failed_start(
+            X86,
+            gang_reconciler::FailedStart {
+                instance: gang_types::InstanceId::try_new(format!("never-{index}"))?,
+                instance_type: None,
+                launched_at: harness.clock.wall(),
+                generation: InstanceGeneration::Current,
+                cause: gang_reconciler::StartupCause::NeverRegistered,
+            },
+        );
+        steps = harness.run();
+    }
+    assert!(
+        harness.passes[X86].startup.is_some(),
+        "two strikes hold the fleet"
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Withdraw { from: 13, to: 12 })),
+        "{steps:?}"
+    );
+    Ok(())
+}
+
+/// Queues `count` actions that each need a whole instance.
+fn queue_instances(harness: &mut Harness, count: usize) -> TestResult {
+    let cpu = u64::from(harness.passes[X86].policy.vcpus_per_instance.get()) * 1_000;
+    harness.queue_sized(X86, count, x86_resources(cpu))
+}
+
+/// Passes until one of them buys for demand, as the provider keeps refusing.
+fn passes_to_demand_purchase(harness: &mut Harness, limit: u32) -> TestResult<Option<u32>> {
+    for pass in 1..=limit {
+        let steps = run_with_provider_refusal(harness)?;
+        if steps.iter().any(|step| {
+            matches!(
+                step.action,
+                Action::ScaleOut {
+                    need: NeedCause::Demand,
+                    ..
+                }
+            )
+        }) {
+            return Ok(Some(pass));
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn demand_is_bought_below_the_cap_while_a_surge_is_refused() -> TestResult {
+    let mut harness = stale_fleet(6)?;
+    let surge = first_surge(&mut harness)?;
+    assert!(surge > 0, "the rollout buys a surge");
+    run_with_provider_refusal(&mut harness)?;
+    // Work arrives that the six live machines cannot host.
+    queue_instances(&mut harness, 10)?;
+    assert_eq!(
+        passes_to_demand_purchase(&mut harness, 3)?,
+        Some(1),
+        "the demand purchase waits for the surge"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_long_queue_at_the_cap_keeps_the_refused_surge_requested_once() -> TestResult {
+    let mut harness = refused_surge()?;
+    queue_instances(&mut harness, 30)?;
+    let mut scale_outs = 0;
+    for _ in 0..12 {
+        for step in run_with_provider_refusal(&mut harness)? {
+            match step.action {
+                Action::ScaleOut { .. } => scale_outs += 1,
+                Action::Withdraw { .. } => {
+                    return Err(format!("the refused surge was churned: {step:?}").into());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(scale_outs, 1, "one purchase, not one per retry");
+    assert_eq!(harness.supply(X86)?.desired, 13);
+    Ok(())
+}
+
+#[test]
+fn a_refused_demand_purchase_stays_requested_while_the_demand_stands() -> TestResult {
+    let mut harness = stale_fleet(6)?;
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Current;
+    }
+    queue_instances(&mut harness, 10)?;
+    assert_eq!(passes_to_demand_purchase(&mut harness, 3)?, Some(1));
+    let requested = harness.supply(X86)?.desired;
+    assert!(requested > 6, "the demand was bought");
+    for _ in 0..8 {
+        for step in run_with_provider_refusal(&mut harness)? {
+            assert!(
+                !matches!(
+                    step.action,
+                    Action::Withdraw { .. } | Action::ScaleOut { .. }
+                ),
+                "a refused demand purchase goes up and down: {step:?}"
+            );
+        }
+    }
+    assert_eq!(harness.supply(X86)?.desired, requested);
     Ok(())
 }
 

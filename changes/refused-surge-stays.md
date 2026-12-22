@@ -1,0 +1,2 @@
+### Fixed
+- A rollout whose surge launch the provider refuses no longer buys and withdraws the surge every 4 s. The surge stays requested while the provider refuses it, the provider keeps retrying, and the audit log records one scale-out for the whole wait instead of a scale-out, launch failure and withdrawal per pass. Idle drains and the withdrawal of other unmet requests continue during the wait.
