@@ -3639,6 +3639,7 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
+        let _spawn = gang_testkit::fork_gate::spawner();
         let dir = tempfile::tempdir()?;
         let ready = dir.path().join("shared.ready");
         let exe = std::env::current_exe()?;
@@ -3702,6 +3703,7 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
+        let _spawn = gang_testkit::fork_gate::spawner();
         let dir = tempfile::tempdir()?;
         let ready = dir.path().join("session.ready");
         let exe = std::env::current_exe()?;

@@ -424,18 +424,21 @@ mod tests {
             ReapPolicy::default(),
         ));
         let broker_admission = transfers.admit().unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "vfs_attempt::tests::supervised_child",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let child = {
+            let _spawn = gang_testkit::fork_gate::spawner();
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "vfs_attempt::tests::supervised_child",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
         let mut supervisor = SupervisorChild {
             child: Some(child),
             admission: Some(broker_admission.clone()),

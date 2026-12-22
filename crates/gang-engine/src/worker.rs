@@ -3053,6 +3053,20 @@ pub(crate) mod tests {
         Err("worker inbound stream ended unexpectedly".into())
     }
 
+    /// Runs `future` on a runtime while no test forks a child: the worker locks it takes and drops
+    /// must not outlive their worker in a child's copy of the descriptor (`fork_gate`).
+    fn run_locking<F>(future: F) -> TestResult
+    where
+        F: Future<Output = TestResult>,
+    {
+        let _lock_user = gang_testkit::fork_gate::lock_user();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        runtime.block_on(future)
+    }
+
     fn run_gated<F>(future: F) -> TestResult
     where
         F: Future<Output = TestResult>,
@@ -4059,9 +4073,10 @@ pub(crate) mod tests {
         .await?
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn closing_worker_drains_cancelled_tree_build_and_its_graveyard_work() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    #[test]
+    fn closing_worker_drains_cancelled_tree_build_and_its_graveyard_work() -> TestResult {
+        run_locking(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
             let tmp = TempDir::new()?;
             let mut spec = test_spec(&tmp.path().canonicalize()?, WorkerLifetime::LongLived, true)?;
             spec.worker.tree_cache_min_files = NonZeroUsize::MIN;
@@ -4109,51 +4124,54 @@ pub(crate) mod tests {
             Ok(())
         })
         .await?
+        })
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn corrupt_generation_consumes_worker_and_releases_cache_lock() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let tmp = TempDir::new()?;
-            let root = tmp.path().canonicalize()?;
-            let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
-            let action_pool = cordoning_action_pool(&root)?;
-            spec.memory_pool = Some(action_pool.clone());
-            let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
+    #[test]
+    fn corrupt_generation_consumes_worker_and_releases_cache_lock() -> TestResult {
+        run_locking(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let tmp = TempDir::new()?;
+                let root = tmp.path().canonicalize()?;
+                let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+                let action_pool = cordoning_action_pool(&root)?;
+                spec.memory_pool = Some(action_pool.clone());
+                let worker = Worker::open(spec.clone(), SystemClock::new(), None).await?;
 
-            // Poison the graveyard's cgroup cleanup state so the generation exits with corruption.
-            let busy_scope = action_pool.cgroup.join("stuck-scope");
-            fs::create_dir(&busy_scope)?;
-            fs::write(busy_scope.join("cgroup.kill"), "1")?;
-            fs::write(busy_scope.join("occupant"), "still-present")?;
-            {
-                let retirement = worker
-                    .graveyard
-                    .begin_cgroup_retirement(&action_pool, busy_scope.clone());
-                let _ = retirement.finish(&SystemClock::new()).await;
-            }
-            worker.graveyard.drain().await;
-            assert!(worker.graveyard.cgroup_cordon_required());
+                // Poison the graveyard's cgroup cleanup state so the generation exits with corruption.
+                let busy_scope = action_pool.cgroup.join("stuck-scope");
+                fs::create_dir(&busy_scope)?;
+                fs::write(busy_scope.join("cgroup.kill"), "1")?;
+                fs::write(busy_scope.join("occupant"), "still-present")?;
+                {
+                    let retirement = worker
+                        .graveyard
+                        .begin_cgroup_retirement(&action_pool, busy_scope.clone());
+                    let _ = retirement.finish(&SystemClock::new()).await;
+                }
+                worker.graveyard.drain().await;
+                assert!(worker.graveyard.cgroup_cordon_required());
 
-            let stores = WorkerStores::Direct {
-                content: Arc::new(MemoryContentStore::new()),
-                actions: Arc::new(MemoryActionStore::new()),
-            };
-            let error = worker
-                .run(stores, std::future::pending, std::future::pending())
-                .await
-                .err()
-                .ok_or("corrupt generation returned a reusable Worker")?;
-            assert!(matches!(error, WorkerError::CgroupCleanupExhausted));
+                let stores = WorkerStores::Direct {
+                    content: Arc::new(MemoryContentStore::new()),
+                    actions: Arc::new(MemoryActionStore::new()),
+                };
+                let error = worker
+                    .run(stores, std::future::pending, std::future::pending())
+                    .await
+                    .err()
+                    .ok_or("corrupt generation returned a reusable Worker")?;
+                assert!(matches!(error, WorkerError::CgroupCleanupExhausted));
 
-            // Because `run` consumed, closed, and dropped the failed Worker, a fresh Worker can
-            // open the cache directory immediately (and the old Worker cannot reach another run).
-            let fresh = Worker::open(spec, SystemClock::new(), None).await?;
-            fresh.close().await;
-            gang_os::fs::remove_dir_optional(tmp.path())?;
-            Ok(())
+                // Because `run` consumed, closed, and dropped the failed Worker, a fresh Worker can
+                // open the cache directory immediately (and the old Worker cannot reach another run).
+                let fresh = Worker::open(spec, SystemClock::new(), None).await?;
+                fresh.close().await;
+                gang_os::fs::remove_dir_optional(tmp.path())?;
+                Ok(())
+            })
+            .await?
         })
-        .await?
     }
 
     async fn run_one_action_generation(
@@ -4278,96 +4296,101 @@ pub(crate) mod tests {
         })
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn refused_second_open_preserves_live_work_graveyard_and_trees() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let tmp = TempDir::new()?;
-            let root = tmp.path().canonicalize()?;
-            let spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
-            let prelocked = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
-                .ok_or("first lock should succeed")?;
-            let worker = Worker::open(spec.clone(), SystemClock::new(), Some(prelocked)).await?;
+    #[test]
+    fn refused_second_open_preserves_live_work_graveyard_and_trees() -> TestResult {
+        run_locking(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let tmp = TempDir::new()?;
+                let root = tmp.path().canonicalize()?;
+                let spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
+                let prelocked = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
+                    .ok_or("first lock should succeed")?;
+                let worker =
+                    Worker::open(spec.clone(), SystemClock::new(), Some(prelocked)).await?;
 
-            // Plant sentinels in every mutable directory that `Worker::open` sweeps or resets.
-            let work_sentinel = spec.work_directory.join("live-attempt");
-            fs::write(&work_sentinel, b"active-work")?;
-            let graveyard_sentinel = worker.graveyard.dir().join("live-graveyard-entry");
-            fs::write(&graveyard_sentinel, b"active-graveyard")?;
-            let trees_dir = spec.trees_directory.as_ref().ok_or("trees directory")?;
-            let trees_sentinel = trees_dir.join("live-tree-entry");
-            fs::write(&trees_sentinel, b"active-tree")?;
+                // Plant sentinels in every mutable directory that `Worker::open` sweeps or resets.
+                let work_sentinel = spec.work_directory.join("live-attempt");
+                fs::write(&work_sentinel, b"active-work")?;
+                let graveyard_sentinel = worker.graveyard.dir().join("live-graveyard-entry");
+                fs::write(&graveyard_sentinel, b"active-graveyard")?;
+                let trees_dir = spec.trees_directory.as_ref().ok_or("trees directory")?;
+                let trees_sentinel = trees_dir.join("live-tree-entry");
+                fs::write(&trees_sentinel, b"active-tree")?;
 
-            // A second `Worker::open` must fail on the cache lock before touching any directory.
-            let err = Worker::open(spec.clone(), SystemClock::new(), None)
-                .await
-                .err()
-                .ok_or("second Worker::open must be refused while first holds the lock")?;
-            assert!(matches!(
-                err,
-                WorkerError::Cache(PortError::Rejected {
-                    reason: Rejection::CacheDirectoryLocked,
-                    ..
-                })
-            ));
-            assert!(gang_types::Fix::fix(&err).is_some());
-            assert_eq!(fs::read(&work_sentinel)?, b"active-work");
-            assert_eq!(fs::read(&graveyard_sentinel)?, b"active-graveyard");
-            assert_eq!(fs::read(&trees_sentinel)?, b"active-tree");
+                // A second `Worker::open` must fail on the cache lock before touching any directory.
+                let err = Worker::open(spec.clone(), SystemClock::new(), None)
+                    .await
+                    .err()
+                    .ok_or("second Worker::open must be refused while first holds the lock")?;
+                assert!(matches!(
+                    err,
+                    WorkerError::Cache(PortError::Rejected {
+                        reason: Rejection::CacheDirectoryLocked,
+                        ..
+                    })
+                ));
+                assert!(gang_types::Fix::fix(&err).is_some());
+                assert_eq!(fs::read(&work_sentinel)?, b"active-work");
+                assert_eq!(fs::read(&graveyard_sentinel)?, b"active-graveyard");
+                assert_eq!(fs::read(&trees_sentinel)?, b"active-tree");
 
-            worker.close().await;
+                worker.close().await;
 
-            // Once the live worker closes, a fresh `Worker::open` succeeds immediately.
-            let reopened = Worker::open(spec, SystemClock::new(), None).await?;
-            reopened.close().await;
-            gang_os::fs::remove_dir_optional(tmp.path())?;
-            Ok(())
+                // Once the live worker closes, a fresh `Worker::open` succeeds immediately.
+                let reopened = Worker::open(spec, SystemClock::new(), None).await?;
+                reopened.close().await;
+                gang_os::fs::remove_dir_optional(tmp.path())?;
+                Ok(())
+            })
+            .await?
         })
-        .await?
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn open_accepts_equivalent_lock_path_and_rejects_mismatched_or_replaced_lock()
-    -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let tmp = TempDir::new()?;
-            let root = tmp.path().canonicalize()?;
-            let spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
-            fs::create_dir_all(&spec.fast_cas_directory)?;
+    #[test]
+    fn open_accepts_equivalent_lock_path_and_rejects_mismatched_or_replaced_lock() -> TestResult {
+        run_locking(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let tmp = TempDir::new()?;
+                let root = tmp.path().canonicalize()?;
+                let spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+                fs::create_dir_all(&spec.fast_cas_directory)?;
 
-            // An equivalent path (symlink) to the same directory inode is accepted.
-            let cas_alias = root.join("fast-cas-alias");
-            std::os::unix::fs::symlink(&spec.fast_cas_directory, &cas_alias)?;
-            let alias_lock = gang_os::DirectoryLock::try_exclusive(&cas_alias)?
-                .ok_or("alias lock should succeed")?;
-            let worker = Worker::open(spec.clone(), SystemClock::new(), Some(alias_lock)).await?;
-            worker.close().await;
+                // An equivalent path (symlink) to the same directory inode is accepted.
+                let cas_alias = root.join("fast-cas-alias");
+                std::os::unix::fs::symlink(&spec.fast_cas_directory, &cas_alias)?;
+                let alias_lock = gang_os::DirectoryLock::try_exclusive(&cas_alias)?
+                    .ok_or("alias lock should succeed")?;
+                let worker =
+                    Worker::open(spec.clone(), SystemClock::new(), Some(alias_lock)).await?;
+                worker.close().await;
 
-            // A lock held on a different directory is rejected as invalid configuration.
-            let other_cas = root.join("other-fast-cas");
-            let other_lock = gang_os::DirectoryLock::try_exclusive(&other_cas)?
-                .ok_or("other lock should succeed")?;
-            let mismatch = Worker::open(spec.clone(), SystemClock::new(), Some(other_lock))
-                .await
-                .err()
-                .ok_or("lock on a different directory must be rejected")?;
-            assert!(matches!(mismatch, WorkerError::Config(_)));
+                // A lock held on a different directory is rejected as invalid configuration.
+                let other_cas = root.join("other-fast-cas");
+                let other_lock = gang_os::DirectoryLock::try_exclusive(&other_cas)?
+                    .ok_or("other lock should succeed")?;
+                let mismatch = Worker::open(spec.clone(), SystemClock::new(), Some(other_lock))
+                    .await
+                    .err()
+                    .ok_or("lock on a different directory must be rejected")?;
+                assert!(matches!(mismatch, WorkerError::Config(_)));
 
-            // A lock whose directory was replaced after locking is also rejected.
-            let stale_lock = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
-                .ok_or("initial lock should succeed")?;
-            let moved_cas = root.join("fast-cas-moved");
-            fs::rename(&spec.fast_cas_directory, &moved_cas)?;
-            fs::create_dir_all(&spec.fast_cas_directory)?;
-            let replaced = Worker::open(spec, SystemClock::new(), Some(stale_lock))
-                .await
-                .err()
-                .ok_or("replaced directory inode must be rejected")?;
-            assert!(matches!(replaced, WorkerError::Config(_)));
+                // A lock whose directory was replaced after locking is also rejected.
+                let stale_lock = gang_os::DirectoryLock::try_exclusive(&spec.fast_cas_directory)?
+                    .ok_or("initial lock should succeed")?;
+                let moved_cas = root.join("fast-cas-moved");
+                fs::rename(&spec.fast_cas_directory, &moved_cas)?;
+                fs::create_dir_all(&spec.fast_cas_directory)?;
+                let replaced = Worker::open(spec, SystemClock::new(), Some(stale_lock))
+                    .await
+                    .err()
+                    .ok_or("replaced directory inode must be rejected")?;
+                assert!(matches!(replaced, WorkerError::Config(_)));
 
-            gang_os::fs::remove_dir_optional(tmp.path())?;
-            Ok(())
+                gang_os::fs::remove_dir_optional(tmp.path())?;
+                Ok(())
+            })
+            .await?
         })
-        .await?
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

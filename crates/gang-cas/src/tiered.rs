@@ -1479,6 +1479,7 @@ mod tests {
 
     #[test]
     fn legacy_writer_and_startup_share_the_verified_shard_mode() -> TestResult {
+        let _spawn = gang_testkit::fork_gate::spawner();
         RESTRICTIVE_UMASK_CHILD.assert_completed(&RESTRICTIVE_UMASK_CHILD.command()?.output()?);
         Ok(())
     }
