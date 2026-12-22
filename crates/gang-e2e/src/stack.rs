@@ -137,6 +137,7 @@ pub(crate) fn sample_parameters(
         requested_sandbox: Sandbox::Noop,
         noop_environment: crate::template::NOOP_ENVIRONMENT.to_owned(),
         glibc_tool: invocation.action_tools.glibc_tool.clone(),
+        repository_cache: invocation.settings.repository_cache.clone(),
     }
 }
 

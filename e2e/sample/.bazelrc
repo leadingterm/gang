@@ -2,4 +2,4 @@
 # repository commits the output of `gang bazelrc --server <endpoint>` and sets `gang get` as its credential helper.
 common --enable_bzlmod
 common --noenable_workspace
-common --lockfile_mode=off
+common --lockfile_mode=error

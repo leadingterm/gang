@@ -75,6 +75,9 @@ pub struct SampleParameters {
     pub noop_environment: String,
     /// The dynamically linked glibc program staged as [`GLIBC_TOOL_FILE`]; `None` where the platform has no bwrap.
     pub glibc_tool: Option<PathBuf>,
+    /// The Bazel repository cache that holds every module the sample's lock selects. The staged `.bazelrc` names it, so the
+    /// Bazel that `gang setup` and `gang doctor` run in the workspace resolves modules from it too.
+    pub repository_cache: Option<PathBuf>,
 }
 
 /// Copies the sample workspace at `source` to `destination` and writes its parameters.
@@ -102,6 +105,18 @@ pub fn stage(source: &Path, destination: &Path, parameters: &SampleParameters) -
         E2eError::io("staging the action environment repository rule"),
     )?;
     stage_action_environment_probe(destination)?;
+    if let Some(cache) = &parameters.repository_cache {
+        use std::io::Write;
+
+        let rc_path = destination.join(".bazelrc");
+        let mut rc = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&rc_path)
+            .map_err(E2eError::io(format!("opening {}", rc_path.display())))?;
+        writeln!(rc, "common --repository_cache={}", cache.display())
+            .map_err(E2eError::io(format!("writing {}", rc_path.display())))?;
+    }
     if let Some(tool) = &parameters.glibc_tool {
         let staged = destination.join(GLIBC_TOOL_FILE);
         fs::copy(tool, &staged).map_err(E2eError::io(format!(
