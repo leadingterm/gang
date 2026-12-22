@@ -126,8 +126,24 @@ runs:
         [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
         mv -T -- "$combined" "$BAZEL_CACHE_SNAPSHOT"
         echo 'has-snapshot=true' >> "$GITHUB_OUTPUT"
-    - name: Retire caches that no job can restore
+    - name: Check the promotion is current
+      id: current
       if: steps.prepare.outputs.has-snapshot == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+        if [[ $head == "$GITHUB_SHA" ]]; then
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo 'current=false' >> "$GITHUB_OUTPUT"
+        echo "::notice::Cache promotion superseded: main moved to $head"
+        echo "Bazel snapshot superseded: main moved from $GITHUB_SHA to $head; the published baseline is unchanged" >> "$GITHUB_STEP_SUMMARY"
+    - name: Retire caches that no job can restore
+      if: steps.current.outputs.current == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -136,14 +152,13 @@ runs:
       run: bash tools/ci-cache-retention.sh purge "$GITHUB_REF" "$BAZEL_CACHE_PREFIX" "$BAZEL_DISK_CACHE_KEY" "$SNAPSHOT_BUDGET" | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Admit cache replacement
       id: admit
-      if: steps.prepare.outputs.has-snapshot == 'true'
+      if: steps.current.outputs.current == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
       run: |
-        test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
         bash tools/ci-cache-retention.sh admit "$GITHUB_REF" "$BAZEL_CACHE_PREFIX" "$BAZEL_DISK_CACHE_KEY" "$SNAPSHOT_BUDGET" | tee -a "$GITHUB_STEP_SUMMARY"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: steps.admit.outcome == 'success'

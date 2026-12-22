@@ -270,6 +270,31 @@ SNAPSHOT_BUDGET=120000 bash -euo pipefail "$body"
 [[ -f $BAZEL_CACHE_SNAPSHOT/$archive_dir/file ]]
 [[ ! -e $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$key5 ]]
 
+# A promotion that main has overtaken ends green with one summary line and publishes nothing.
+current_body="$scratch/current.sh"
+yq -er '.runs.steps[] | select(.name == "Check the promotion is current") | .run' \
+  "$repo/.github/actions/save-bazel-cache/action.yml" >"$current_body"
+mkdir -p "$scratch/fake-gh"
+cat >"$scratch/fake-gh/gh" <<'SH'
+#!/usr/bin/env bash
+[[ $1 == api && $2 == repos/example/gang/git/ref/heads/main ]] || exit 2
+printf '%s\n' "$FAKE_MAIN_HEAD"
+SH
+chmod +x "$scratch/fake-gh/gh"
+promotion_current() {
+  : >"$GITHUB_OUTPUT"
+  : >"$GITHUB_STEP_SUMMARY"
+  PATH="$scratch/fake-gh:$PATH" GH_REPO=example/gang GITHUB_SHA=aaaa FAKE_MAIN_HEAD=$1 \
+    bash -euo pipefail "$current_body" >"$scratch/current.log"
+}
+setup_case "$scratch/current-case"
+promotion_current aaaa
+[[ $(<"$GITHUB_OUTPUT") == 'current=true' && ! -s $GITHUB_STEP_SUMMARY ]]
+promotion_current bbbb
+[[ $(<"$GITHUB_OUTPUT") == 'current=false' ]]
+grep -qx 'Bazel snapshot superseded: main moved from aaaa to bbbb; the published baseline is unchanged' "$GITHUB_STEP_SUMMARY"
+grep -qx '::notice::Cache promotion superseded: main moved to bbbb' "$scratch/current.log"
+
 refused="$scratch/refused"
 mkdir -p "$refused/download"
 cp -pR "$scratch/working-set/." "$refused/download/"
