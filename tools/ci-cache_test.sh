@@ -384,10 +384,10 @@ check 'the result and its blob are kept' test -f "$kind/disk/ac/00/$key3" -a -f 
 
 shared="$scratch/limit-shared"
 cp -pR "$contested" "$shared"
-uses 7 "$archive_dir/file" 1 "disk/cas/00/$key2" 1 "disk/ac/00/$key3" >"$scratch/shared-uses"
+uses 7 "$archive_dir/file" 1 "disk/ac/00/$key3" >"$scratch/shared-uses"
 check 'limit with use counts fits the budget' "$cache" limit --uses "$scratch/shared-uses" "$shared" "$contested_budget"
 check 'an archive seven jobs used is kept' test -f "$shared/$archive_dir/file"
-check 'the result one job used is evicted' test ! -e "$shared/disk/ac/00/$key3" -o ! -e "$shared/disk/cas/00/$key2"
+check 'the result one job used is evicted with its blob' test ! -e "$shared/disk/ac/00/$key3" -a ! -e "$shared/disk/cas/00/$key2"
 
 free="$scratch/limit-free"
 cp -pR "$contested" "$free"
@@ -395,6 +395,31 @@ rm "$free/disk/ac/00/$key3"
 check 'a blob no result needs fits the budget' "$cache" limit "$free" "$contested_budget"
 check 'the blob no result needs is evicted' test ! -e "$free/disk/cas/00/$key2"
 check 'the archive is kept' test -f "$free/$archive_dir/file"
+
+# A result whose blob is gone is a miss to Bazel, however long it took: it goes first, and no
+# result is left naming a blob that is not there.
+head -c 2000000 /dev/urandom >"$scratch/blob-second"
+dead="$scratch/limit-dead"
+cp -pR "$contested" "$dead"
+cached_result 120 "$key4" "$key5" "$dead" "$scratch/blob-second"
+rm "$dead/disk/cas/00/$key4"
+dead_budget=$(( $(compressed_size "$dead") - 20 ))
+check 'a stage with a dead result fits' "$cache" limit "$dead" "$dead_budget"
+check 'the dead result is evicted' test ! -e "$dead/disk/ac/00/$key5"
+check 'the live result and its blob are kept' test -f "$dead/disk/ac/00/$key3" -a -f "$dead/disk/cas/00/$key2"
+check 'the archive is kept' test -f "$dead/$archive_dir/file"
+
+whole="$scratch/limit-whole"
+for n in 1 2 3 4 5 6; do
+  head -c 300000 /dev/urandom >"$scratch/blob-$n"
+  cached_result "$n" "$(printf '%064x' $((0x500 + n)))" "$(printf '%064x' $((0x600 + n)))" "$whole" "$scratch/blob-$n"
+done
+cached_result 3 "$(printf '%064x' 0x503)" "$(printf '%064x' 0x700)" "$whole" "$scratch/blob-3"
+whole_budget=$(( $(compressed_size "$whole") * 6 / 10 ))
+check 'a stage of results sharing a blob fits' "$cache" limit "$whole" "$whole_budget"
+check 'no result names a blob that is gone' test -z "$(python3 -I "$script_dir/ci_cache_order.py" --dangling "$whole" | tr '\0' '\n')"
+check 'some results survive the limit' test "$(find "$whole/disk/ac" -type f | wc -l)" -gt 0
+check 'some results were evicted by the limit' test "$(find "$whole/disk/ac" -type f | wc -l)" -lt 7
 
 reject 'limit rejects a missing use counts file' "$cache" limit --uses "$scratch/absent-uses" "$shared" "$contested_budget"
 printf '%s\0' "$archive_dir/file" >"$scratch/uncounted-uses"
