@@ -30,6 +30,12 @@ reject() {
   fi
 }
 
+# Incompressible bytes that are the same on every run: the compressed sizes the budgets below are derived from, and the
+# margins between them, are then a property of the test and not of a random source. Each label is a distinct stream.
+random_bytes() { # size, label
+  python3 -I -c 'import random, sys; sys.stdout.buffer.write(random.Random(sys.argv[2]).randbytes(int(sys.argv[1])))' "$1" "$2"
+}
+
 key1=$(printf '%064x' 1)
 key2=$(printf '%064x' 2)
 key3=$(printf '%064x' 3)
@@ -342,7 +348,7 @@ for n in 0 1 2; do
 done
 for n in 0 1 2 3 4 5; do
   mkdir -p "$(archive_path "$n")"
-  head -c 65536 /dev/urandom >"$(archive_path "$n")/file"
+  random_bytes 65536 "exact-archive-$n" >"$(archive_path "$n")/file"
   touch -t "202401010000.0$n" "$(archive_path "$n")/file"
 done
 exact_budget=$(( $(compressed_size "$exact") - 3 * 65536 + 1000 ))
@@ -359,8 +365,8 @@ check 'exact limit fits compressed budget' test "$(compressed_size "$exact")" -l
 # Eviction is one order over every unit, whatever its kind: the jobs that used a unit, times the
 # seconds its loss costs, per compressed byte. A result of one second holding 2 MB is worth about
 # 0.5 s/MB; an archive refetches at 13 MB/s, so about 0.08 s/MB for each job that used it.
-head -c 2000000 /dev/urandom >"$scratch/blob-two-mb"
-head -c 2000000 /dev/urandom >"$scratch/archive-two-mb"
+random_bytes 2000000 blob-two-mb >"$scratch/blob-two-mb"
+random_bytes 2000000 archive-two-mb >"$scratch/archive-two-mb"
 archive_dir="repository/content_addressable/sha256/$key1"
 contested="$scratch/limit-contested"
 cached_result 1 "$key2" "$key3" "$contested" "$scratch/blob-two-mb"
@@ -397,13 +403,25 @@ check 'the blob no result needs is evicted' test ! -e "$free/disk/cas/00/$key2"
 check 'the archive is kept' test -f "$free/$archive_dir/file"
 
 # A result whose blob is gone is a miss to Bazel, however long it took: it goes first, and no
-# result is left naming a blob that is not there.
-head -c 2000000 /dev/urandom >"$scratch/blob-second"
+# result is left naming a blob that is not there. A result file is small, so the dead one names
+# 400 outputs whose hashes, being digests, do not compress: its compressed weight is some
+# kilobytes, far over the few bytes by which the tar headers and mtimes move a measurement.
+dead_result() { # seconds, result key, stage: a result naming 400 blobs that are not stored
+  mkdir -p "$3/disk/ac/00"
+  {
+    for n in $(seq 1 400); do
+      printf '\x12\x49\x0a\x01x\x12\x44\x0a\x40%s\x10\x01' "$(printf 'dead-output-%s' "$n" | sha256sum | cut -d' ' -f1)"
+    done
+    printf '\x4a\x08\x3a\x02\x08\x01\x42\x02\x08'
+    printf '%b' "\\x$(printf '%02x' "$(($1 + 1))")"
+  } >"$3/disk/ac/00/$2"
+}
 dead="$scratch/limit-dead"
 cp -pR "$contested" "$dead"
-cached_result 120 "$key4" "$key5" "$dead" "$scratch/blob-second"
-rm "$dead/disk/cas/00/$key4"
-dead_budget=$(( $(compressed_size "$dead") - 20 ))
+dead_result 120 "$key5" "$dead"
+dead_weight=$(( $(compressed_size "$dead") - $(compressed_size "$contested") ))
+check 'the dead result weighs kilobytes of the stage' test "$dead_weight" -gt 8000
+dead_budget=$(( $(compressed_size "$contested") + dead_weight / 2 ))
 check 'a stage with a dead result fits' "$cache" limit "$dead" "$dead_budget"
 check 'the dead result is evicted' test ! -e "$dead/disk/ac/00/$key5"
 check 'the live result and its blob are kept' test -f "$dead/disk/ac/00/$key3" -a -f "$dead/disk/cas/00/$key2"
@@ -411,7 +429,7 @@ check 'the archive is kept' test -f "$dead/$archive_dir/file"
 
 whole="$scratch/limit-whole"
 for n in 1 2 3 4 5 6; do
-  head -c 300000 /dev/urandom >"$scratch/blob-$n"
+  random_bytes 300000 "whole-blob-$n" >"$scratch/blob-$n"
   cached_result "$n" "$(printf '%064x' $((0x500 + n)))" "$(printf '%064x' $((0x600 + n)))" "$whole" "$scratch/blob-$n"
 done
 cached_result 3 "$(printf '%064x' 0x503)" "$(printf '%064x' 0x700)" "$whole" "$scratch/blob-3"
