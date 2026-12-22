@@ -47,7 +47,7 @@ pub mod time;
 
 pub use build::{
     ActionTime, Build, BuildState, CacheCounts, Executions, ListBuildsResponse, MissedTarget,
-    MnemonicUsage, SlowAction, Timeline, TimelineBucket, Usage,
+    MnemonicUsage, SlowAction, Timeline, TimelineBucket, Usage, Waiting,
 };
 pub use certificate::{Certificate, CreateCertificateRequest};
 pub use device::{
@@ -88,12 +88,12 @@ pub use session::{
     AuthenticateRequest, AuthenticateResponse, CookieNames, Credential, Session, SessionLogin,
 };
 pub use state::{
-    Actions, BucketUsage, Cache, CacheReads, CacheStore, Connections, CpuAdmissionSignal, Demand,
-    Executing, Fleet, FleetInstanceSample, FleetRollout, FleetWorkerCache, HeadroomHold,
-    InfrastructurePhase, InfrastructureReason, InfrastructureStatus, Instance, InstanceCounts,
-    InstanceSize, LaunchFailure, LaunchTemplateVersion, LaunchWarning, Lifecycle, Named, Pass,
-    PassState, PendingReason, Phase, PhaseSpan, Policy, PriorityTier, Queue, QueuedAction, Recent,
-    Reservation, RolloutStall, RolloutStallReason, RunningAction, Sample, SkipReason, StartupCause,
-    StartupHold, State, StoreUsage, Truncated, Worker, WorkerCache, WorkerCounts,
-    WorkerCpuAdmission,
+    Actions, BucketUsage, BuildStatus, Cache, CacheReads, CacheStore, Connections,
+    CpuAdmissionSignal, Demand, Fleet, FleetInstanceSample, FleetRollout, FleetWorkerCache,
+    HeadroomHold, InfrastructurePhase, InfrastructureReason, InfrastructureStatus, Instance,
+    InstanceCounts, InstanceSize, LaunchFailure, LaunchTemplateVersion, LaunchWarning, Lifecycle,
+    Named, Pass, PassState, PendingReason, Phase, PhaseSpan, Policy, PriorityTier, Queue,
+    QueuedAction, Recent, Reservation, RolloutStall, RolloutStallReason, RunningAction, Sample,
+    SkipReason, StartupCause, StartupHold, State, StoreUsage, Truncated, Worker, WorkerCache,
+    WorkerCounts, WorkerCpuAdmission,
 };

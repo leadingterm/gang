@@ -13,7 +13,7 @@ use gang_spi::{
 };
 use gang_state::{Builder, BuilderConfig, CacheBaseline};
 
-use crate::actions::{ActionsCache, ActionsRefresher};
+use crate::actions::{ActionsCache, ActionsRefresher, Settling};
 use crate::api::ApiDashboard;
 use crate::builds::BuildsCell;
 use crate::cache_usage::CacheUsage;
@@ -102,6 +102,8 @@ impl Dashboard {
         ApiDashboard {
             hub: self.hub.clone(),
             heartbeat: self.config.heartbeat,
+            actions: self.cache.clone(),
+            actions_stale_after: self.config.actions_stale_after(),
         }
     }
 
@@ -139,12 +141,17 @@ impl Dashboard {
             .await
     }
 
-    /// The refresher that stores the scheduler's actions in the cache at the detail interval.
+    /// The refresher that stores the scheduler's actions in the cache at the detail interval and
+    /// tells `builds` which builds wait. Its samples count the builds' streams once `leading` has
+    /// led for `settle`.
     #[must_use]
     pub(crate) fn refresher<'a, S: SchedulerPort, C: Clock>(
         &self,
         scheduler: &'a S,
         clock: &'a C,
+        builds: &BuildsCell,
+        leading: &Leading,
+        settle: Duration,
     ) -> ActionsRefresher<'a, S, C> {
         ActionsRefresher::new(
             scheduler,
@@ -153,9 +160,13 @@ impl Dashboard {
             ListingLimits {
                 running: self.config.max_listed_running,
                 queued: self.config.max_listed_queued,
-                waiters: self.config.max_listed_waiters,
             },
             self.config.detail_interval,
+            Settling {
+                leading: leading.clone(),
+                period: settle,
+            },
+            builds.clone(),
         )
     }
 

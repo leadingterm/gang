@@ -10,14 +10,15 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use gang_clock::{Clock, Timestamp};
-use gang_insight::BuildFilter;
+use gang_insight::{BuildFilter, Builds};
 use gang_spi::{
     ApiRequestBody, ApiResponseBody, ApiService, Authenticated, AuthenticationPort,
     CertificateIssue, CredentialLifecyclePort, ExpiringRecordPort, LeaderUnavailable, LoginPort,
-    PortError, ScalingEventSeq, StateRepositoryPort, TokenIssue,
+    PortError, ScalingEventSeq, StateRepositoryPort, TokenIssue, WaitingCounts,
 };
 use gang_types::{Identity, NonZeroDuration, Proof, ProviderName, RefreshToken};
 use gang_wire::name::{self, SESSION};
@@ -38,6 +39,7 @@ use serde::{
 };
 use serde_json::Value;
 
+use crate::actions::ActionsCache;
 use crate::api_error::{
     PortResultExt, gate_status, malformed_request, missing_permission, route_not_found, status_of,
 };
@@ -70,6 +72,10 @@ pub(crate) struct ApiDashboard {
     pub(crate) hub: StateHub,
     /// The interval between heartbeats while the state is quiet.
     pub(crate) heartbeat: NonZeroDuration,
+    /// The latest actions sample, which the builds' counts come from.
+    pub(crate) actions: ActionsCache,
+    /// How old that sample may be before its counts stop standing.
+    pub(crate) actions_stale_after: Duration,
 }
 
 /// The collaborators an [`Api`] serves requests with.
@@ -586,10 +592,9 @@ impl<K: Stack> Api<K> {
             })
             .transpose()?;
         let now = self.0.core.host.clock.wall();
-        let (builds, more) = self
-            .0
-            .builds
-            .read(|builds| builds.list(&filter, now, cursor, paging.limit.get()));
+        let (builds, more) = self.read_builds(now, |builds, waiting| {
+            builds.list(&filter, now, cursor, paging.limit.get(), waiting)
+        });
         let last = builds.last().map(|build| {
             format!(
                 "{}/{}",
@@ -613,10 +618,27 @@ impl<K: Stack> Api<K> {
                 [("build", name::of::<name::Builds>(&id))],
             )
         };
-        self.0
-            .builds
-            .read(|builds| builds.get(id, self.0.core.host.clock.wall()))
+        let now = self.0.core.host.clock.wall();
+        self.read_builds(now, |builds, waiting| builds.get(id, now, waiting))
             .ok_or_else(not_found)
+    }
+
+    /// Reads the builds with the counts the latest actions sample shows at `now`; none when the
+    /// server mounts no dashboard, or the sample cannot vouch for them. The sample is read first,
+    /// as the publisher does, so a frame and a view never wait on each other's locks.
+    fn read_builds<T>(
+        &self,
+        now: Timestamp,
+        read: impl FnOnce(&Builds, Option<WaitingCounts<'_>>) -> T,
+    ) -> T {
+        let Some(dashboard) = &self.0.dashboard else {
+            return self.0.builds.read(|builds| read(builds, None));
+        };
+        dashboard.actions.read(|sample| {
+            let waiting =
+                sample.and_then(|sample| sample.waiting(now, dashboard.actions_stale_after));
+            self.0.builds.read(|builds| read(builds, waiting))
+        })
     }
 
     async fn get_operation_attribution(

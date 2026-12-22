@@ -10,7 +10,7 @@ use gang_spi::{
     ActionInfo, ActionsView, EngineStore, FleetInstance, FleetSupply, QueuedActionView,
     RunningActionView, SchedulerSnapshot, StoreKind, Traffic,
 };
-use gang_state::{ActionsSample, Builder, Inputs, PassStatus};
+use gang_state::{ActionsSample, Builder, Counting, Inputs, PassStatus};
 use gang_testkit::{TestResult, worker_on};
 use gang_types::{
     ActionResources, Bytes, FleetCatalog, FleetProperties, FleetSet, InstanceLifecycle,
@@ -231,8 +231,6 @@ fn actions_sample() -> Result<ActionsSample, Box<dyn Error>> {
             },
             worker: worker_on(&instance_id(index)?)?,
             started: ts(5_000 + index),
-            waiters: vec!["12rsfjsg79g6h7f3".parse()?, "zzzzzzzzzzzzzzzz".parse()?],
-            truncated_waiters: 0,
         });
     }
     let mut queued = Vec::new();
@@ -255,12 +253,14 @@ fn actions_sample() -> Result<ActionsSample, Box<dyn Error>> {
         });
     }
     Ok(ActionsSample {
+        counting: Counting::Complete,
         at: ts(WALL_MILLIS),
         view: ActionsView {
             running,
             queued,
             truncated_running: 0,
             truncated_queued: 0,
+            waiting: Vec::new(),
         },
     })
 }

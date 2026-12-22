@@ -257,6 +257,8 @@ struct LeadContext<'a, D: Deployment> {
     sink: &'a ObservationSink,
     cache: &'a D::Cache,
     leading: &'a Leading,
+    /// Bounds how long the controller this one replaced may still serve streams.
+    stop_timeout: Duration,
     readiness: &'a Readiness,
     leadership: &'a Leadership<'a, D::Repository, D::Clock>,
     actions: &'a gang_config::ActionsConfig,
@@ -1360,6 +1362,7 @@ impl<D: Deployment> Server<D> {
             sink: &self.observation_sink,
             cache: &self.cache,
             leading: &leading,
+            stop_timeout: self.stop_timeout.get(),
             readiness: &readiness,
             leadership: &leadership,
             control_settings: self.control_settings,
@@ -1549,7 +1552,15 @@ async fn dashboard_tasks<D: Deployment>(context: &LeadContext<'_, D>) -> Infalli
     };
     let clock = &*context.core.host.clock;
     tokio::select! {
-        never = dashboard.refresher(context.scheduler, clock).run() => never,
+        never = dashboard
+            .refresher(
+                context.scheduler,
+                clock,
+                context.builds,
+                context.leading,
+                context.stop_timeout,
+            )
+            .run() => never,
         never = dashboard.forward_principals(&context.core.host.revoked_principals) => never,
         never = dashboard.sample_usage(context.cache, clock, context.leading) => never,
     }

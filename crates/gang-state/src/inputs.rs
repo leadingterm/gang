@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_reconciler::{FleetPass, HostedSnapshot};
-use gang_spi::{ActionsView, MeasuredUsage, Traffic};
+use gang_spi::{ActionsView, MeasuredUsage, Traffic, WaitingCounts};
 use gang_types::FleetCatalog;
 use gang_wire::SkipReason;
 
@@ -64,6 +64,38 @@ pub struct ActionsSample {
     pub at: Timestamp,
     /// The running and queued actions at that time.
     pub view: ActionsView,
+    /// How far the builds' counts in `view` stand.
+    pub counting: Counting,
+}
+
+/// How far the builds' counts of a sample can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counting {
+    /// None stands: a read of the scheduler failed after the sample was taken.
+    Withdrawn,
+    /// A build that waits has its count, which is a fact. A build without one may still have
+    /// streams on the controller this one replaced, so nothing says that it waits on nothing.
+    Attached,
+    /// Every build's count stands, a build without a row waiting on nothing.
+    Complete,
+}
+
+impl ActionsSample {
+    /// The builds' counts when `self` can show them at `now`: they are no older than
+    /// `stale_after` and not withdrawn. `None` says nothing about any build.
+    #[must_use]
+    pub fn waiting(&self, now: Timestamp, stale_after: Duration) -> Option<WaitingCounts<'_>> {
+        if now.saturating_duration_since(self.at) > stale_after {
+            return None;
+        }
+        match self.counting {
+            Counting::Withdrawn => None,
+            Counting::Attached | Counting::Complete => Some(WaitingCounts {
+                rows: &self.view.waiting,
+                complete: self.counting == Counting::Complete,
+            }),
+        }
+    }
 }
 
 /// Everything one scheduling pass contributes to the state.

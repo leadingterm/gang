@@ -649,8 +649,6 @@ pub struct ListingLimits {
     pub running: usize,
     /// The most pending actions to return.
     pub queued: usize,
-    /// The most waiting builds to name on each running action.
-    pub waiters: usize,
 }
 
 /// The actions the scheduler holds, as [`SchedulerPort::actions`] reports them.
@@ -665,6 +663,30 @@ pub struct ActionsView {
     pub truncated_running: u64,
     /// The queued actions left out by [`ListingLimits::queued`].
     pub truncated_queued: u64,
+    /// What every build with a client stream attached waits on, in build order. It counts all
+    /// the scheduler holds, whatever the limits left out of the lists above.
+    pub waiting: Vec<BuildWaiting>,
+}
+
+/// The builds' counts of a sample, as far as they stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitingCounts<'a> {
+    /// The builds that wait, in build order.
+    pub rows: &'a [BuildWaiting],
+    /// Whether a build without a row waits on nothing. When not, such a build may still have
+    /// streams that this sample cannot see.
+    pub complete: bool,
+}
+
+/// The actions one build has a client stream attached to: its own and those it joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildWaiting {
+    /// The build.
+    pub build: BuildId,
+    /// The queued actions the build waits on.
+    pub queued: u32,
+    /// The running actions the build waits on, including one uploading its outputs.
+    pub running: u32,
 }
 
 /// The part of an action that a running and a queued action share.
@@ -697,12 +719,6 @@ pub struct RunningActionView {
     pub worker: WorkerId,
     /// When the worker started the action.
     pub started: Timestamp,
-    /// The builds with a client stream attached to the action right now, in build order: the
-    /// first submitter while it still watches, and every build that joined the execution. At
-    /// most [`ListingLimits::waiters`] of them.
-    pub waiters: Vec<BuildId>,
-    /// The waiting builds left out of `waiters` by [`ListingLimits::waiters`].
-    pub truncated_waiters: u32,
 }
 
 /// Why an action remains pending.

@@ -3,12 +3,16 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gang_clock::{Clock, Interval, Timestamp};
 use gang_spi::{ActionsView, ListingLimits, PortError, SchedulerPort};
-use gang_state::ActionsSample;
+use gang_state::{ActionsSample, Counting};
 use gang_types::NonZeroDuration;
 use parking_lot::Mutex;
+
+use crate::builds::BuildsCell;
+use crate::leadership::Leading;
 
 /// The latest actions sample the refresher took. Clones share one sample.
 #[derive(Clone, Default)]
@@ -22,16 +26,50 @@ impl ActionsCache {
         f(self.0.lock().as_ref())
     }
 
-    /// Makes `scratch` the latest sample, taken at `at`, and leaves the previous sample in
-    /// `scratch` as the buffer for the next refresh. Allocates nothing.
-    fn install(&self, scratch: &mut ActionsSample, at: Timestamp) {
+    /// Makes `scratch` the latest sample, taken at `at` with the builds' counts standing as far
+    /// as `counting` says, and leaves the previous sample in `scratch` as the buffer for the
+    /// next refresh. Allocates nothing.
+    pub(crate) fn install(&self, scratch: &mut ActionsSample, at: Timestamp, counting: Counting) {
         scratch.at = at;
+        scratch.counting = counting;
         let mut slot = self.0.lock();
         let current = slot.get_or_insert_with(|| ActionsSample {
             at,
             view: ActionsView::default(),
+            counting,
         });
         std::mem::swap(current, scratch);
+    }
+
+    /// Withdraws the counts of the latest sample after a read that failed: the sample keeps its
+    /// listing, which carries its own time, but no build is said to wait on what it counted.
+    pub(crate) fn withdraw_counts(&self) {
+        if let Some(sample) = self.0.lock().as_mut() {
+            sample.counting = Counting::Withdrawn;
+        }
+    }
+}
+
+/// When a controller's sample can say that a build waits on nothing: once it has led for
+/// `period`. A build's streams may stay attached to the controller it replaced until that
+/// controller's drain ends, which `period` bounds, so before then an absent stream proves
+/// nothing, while a stream that is attached still proves that the build waits.
+pub(crate) struct Settling {
+    pub(crate) leading: Leading,
+    pub(crate) period: Duration,
+}
+
+impl Settling {
+    fn counting_at(&self, at: Timestamp) -> Counting {
+        let settled = self
+            .leading
+            .start()
+            .is_some_and(|start| at.saturating_duration_since(start) >= self.period);
+        if settled {
+            Counting::Complete
+        } else {
+            Counting::Attached
+        }
     }
 }
 
@@ -43,13 +81,16 @@ pub(crate) struct ActionsRefresher<'a, S, C> {
     cache: ActionsCache,
     limits: ListingLimits,
     interval: NonZeroDuration,
+    settling: Settling,
+    /// Told which builds wait after each successful refresh.
+    builds: BuildsCell,
     /// The buffers of the next refresh; after a swap they hold the previous sample.
     scratch: ActionsSample,
 }
 
 impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
     /// A refresher that asks `scheduler` for the actions within `limits` every `interval`, and
-    /// stores each answer in `cache`.
+    /// stores each answer in `cache`, counting the builds' streams once `settling` allows it.
     #[must_use]
     pub(crate) fn new(
         scheduler: &'a S,
@@ -57,6 +98,8 @@ impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
         cache: ActionsCache,
         limits: ListingLimits,
         interval: NonZeroDuration,
+        settling: Settling,
+        builds: BuildsCell,
     ) -> Self {
         Self {
             scheduler,
@@ -64,15 +107,18 @@ impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
             cache,
             limits,
             interval,
+            settling,
+            builds,
             scratch: ActionsSample {
                 at: clock.wall(),
                 view: ActionsView::default(),
+                counting: Counting::Attached,
             },
         }
     }
 
     /// Refreshes the cache at every tick, starting at once. A failed refresh keeps the previous
-    /// sample. Runs until dropped.
+    /// sample without its counts. Runs until dropped.
     pub(crate) async fn run(mut self) -> Infallible {
         let mut ticks = Interval::new(self.clock, self.clock.monotonic(), self.interval);
         loop {
@@ -87,11 +133,20 @@ impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
             .actions(self.limits, &mut self.scratch.view)
             .await
         {
-            Ok(()) => self.cache.install(&mut self.scratch, self.clock.wall()),
-            Err(error @ PortError::Unavailable(_)) => {
-                tracing::debug!(%error, "actions refresh skipped: scheduler not serving");
+            Ok(()) => {
+                let at = self.clock.wall();
+                self.builds.hold_waiting(&self.scratch.view.waiting);
+                self.cache
+                    .install(&mut self.scratch, at, self.settling.counting_at(at));
             }
-            Err(error) => tracing::warn!(%error, "actions refresh failed"),
+            Err(error) => {
+                self.cache.withdraw_counts();
+                if matches!(error, PortError::Unavailable(_)) {
+                    tracing::debug!(%error, "actions refresh skipped: scheduler not serving");
+                } else {
+                    tracing::warn!(%error, "actions refresh failed");
+                }
+            }
         }
     }
 }

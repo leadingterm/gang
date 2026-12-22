@@ -17,11 +17,11 @@ use gang_spi::{
     ActionInfo, ActionsView, EngineStore, FleetInstance, FleetSupply, MeasuredUsage,
     QueuedActionView, RunningActionView, SchedulerSnapshot, StoreKind, Traffic,
 };
-use gang_state::{ActionsSample, Builder, Inputs, PassStatus, diff};
+use gang_state::{ActionsSample, Builder, Counting, Inputs, PassStatus, diff};
 use gang_testkit::{TestResult, worker_on};
 use gang_types::{
-    ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties, FleetSet,
-    InstanceId, InstanceLifecycle, WorkerId, property,
+    ActionResources, Bytes, FleetCatalog, FleetName, FleetProperties, FleetSet, InstanceId,
+    InstanceLifecycle, WorkerId, property,
 };
 use gang_wire::name;
 use gang_wire::{Pass, PassState, SkipReason, State};
@@ -100,8 +100,6 @@ fn running_action(info: ActionInfo, worker: &WorkerId, started: Timestamp) -> Ru
         info,
         worker: worker.clone(),
         started,
-        waiters: Vec::new(),
-        truncated_waiters: 0,
     }
 }
 
@@ -262,8 +260,6 @@ fn running_on(worker: &WorkerId, op: &str, started: u64) -> RunningActionView {
         },
         worker: worker.clone(),
         started: ts(started),
-        waiters: Vec::new(),
-        truncated_waiters: 0,
     }
 }
 
@@ -271,12 +267,14 @@ fn running_on(worker: &WorkerId, op: &str, started: u64) -> RunningActionView {
 /// queued ones or truncation.
 fn sample_at(at: u64, running: Vec<RunningActionView>) -> ActionsSample {
     ActionsSample {
+        counting: Counting::Complete,
         at: ts(at),
         view: ActionsView {
             running,
             queued: Vec::new(),
             truncated_running: 0,
             truncated_queued: 0,
+            waiting: Vec::new(),
         },
     }
 }
@@ -1396,6 +1394,7 @@ fn actions_follow_sample_and_drop_vanished_workers() -> TestResult {
     candidates.insert(0);
     candidates.insert(1);
     world.actions = Some(ActionsSample {
+        counting: Counting::Complete,
         at: ts(4_000),
         view: ActionsView {
             running: vec![
@@ -1413,6 +1412,7 @@ fn actions_follow_sample_and_drop_vanished_workers() -> TestResult {
             )],
             truncated_running: 3,
             truncated_queued: 4,
+            waiting: Vec::new(),
         },
     });
 
@@ -1444,28 +1444,6 @@ fn actions_follow_sample_and_drop_vanished_workers() -> TestResult {
     Ok(())
 }
 
-/// A world of one fleet and one connected worker.
-fn one_worker_world() -> Result<(World, WorkerId), Box<dyn Error>> {
-    let mut world = World::default();
-    world.policies = vec![policy("alpha", 100, 4)?];
-    world.properties = world
-        .policies
-        .iter()
-        .map(|policy| properties(policy, Vec::new()))
-        .collect();
-    world.supplies = vec![FleetSupply::default()];
-    world.outlook = vec![FleetOutlook::default()];
-    let worker = worker_on(&instance_id(1)?)?;
-    world.snapshot.workers = vec![worker_state(
-        &worker,
-        "alpha",
-        1,
-        false,
-        NonZeroU32::new(8),
-    )?];
-    Ok((world, worker))
-}
-
 /// Round-trips `first` to `second` through the SSE snapshot and delta frames a viewer reads.
 fn over_sse(first: &State, second: &State) -> Result<State, Box<dyn Error>> {
     use gang_wire::{Frame, FrameRef};
@@ -1485,74 +1463,137 @@ fn over_sse(first: &State, second: &State) -> Result<State, Box<dyn Error>> {
     Ok(rebuilt)
 }
 
-#[test]
-fn running_actions_list_the_builds_that_wait_and_the_rows_round_trip_over_sse() -> TestResult {
-    let (mut world, worker) = one_worker_world()?;
-    let (submitter, joiner, queued_only) = (
-        "12rsfjsg79g6h7f3".parse::<BuildId>()?,
-        "5g6h7f312rsfjsg7".parse::<BuildId>()?,
-        "zzzzzzzzzzzzzzzz".parse::<BuildId>()?,
-    );
-    let name_of = |id: BuildId| format!("builds/{id}");
-    let mut running = running_on(&worker, "op-a", 900);
-    running.info.build = Some(submitter);
-    running.waiters = vec![submitter, joiner];
-    let mut sample = sample_at(1_000, vec![running]);
-    let mut waiting = action_info("op-q", "d/q", "//t:q", "Link", 0);
-    waiting.build = Some(queued_only);
-    let mut candidates = FleetSet::default();
-    candidates.insert(0);
+/// A sample taken at `at` milliseconds, listing nothing and counting `waiting`.
+fn counted_sample(at: u64, waiting: Vec<gang_spi::BuildWaiting>) -> ActionsSample {
+    let mut sample = sample_at(at, Vec::new());
+    sample.view.waiting = waiting;
     sample
-        .view
-        .queued
-        .push(queued_action(waiting, ts(900), candidates));
-    world.actions = Some(sample);
-    let mut builder = Builder::new(config(), gang_state::CacheBaseline::default());
-    let first = fill(&mut builder, &blank(), 1, &world, 1_000, ok(0))?;
+}
 
+fn build_row<'a>(state: &'a State, key: &gang_types::BuildKey) -> Option<&'a gang_wire::Build> {
+    let name = format!("builds/{}", key.id());
+    state.builds.iter().find(|build| build.name == name)
+}
+
+#[test]
+fn build_rows_carry_the_counts_of_the_sample_their_frame_lists() -> TestResult {
+    let mut settings = config();
+    settings.history_window = Duration::from_secs(10);
+    let mut builder = Builder::new(settings, gang_state::CacheBaseline::default());
+    let (waits, idle) = (build_key("waits")?, build_key("idle")?);
+    let mut builds = gang_insight::Builds::new(&gang_config::BuildsConfig::default());
+    builds.lose(ts(1_000), &waits, 1);
+    builds.lose(ts(19_000), &idle, 1);
+    let mut world = World {
+        builds: Some(builds),
+        ..World::default()
+    };
+    let waiting = |queued, running| gang_spi::BuildWaiting {
+        build: waits.id(),
+        queued,
+        running,
+    };
+
+    // The lists are cut to nothing and still the build waits on two queued and one running
+    // action: its counts come from the sample's table, never from the listed rows.
+    let mut sample = counted_sample(19_500, vec![waiting(2, 1)]);
+    sample.view.truncated_queued = 2;
+    world.actions = Some(sample);
+    let first = fill(&mut builder, &blank(), 1, &world, 20_000, ok(0))?;
+    let row = build_row(&first, &waits).ok_or("a waiting build keeps its row past the window")?;
+    assert_eq!(
+        row.waiting,
+        Some(gang_wire::Waiting {
+            queued: 2,
+            running: 1
+        })
+    );
+    assert_eq!(
+        build_row(&first, &idle).ok_or("idle row")?.waiting,
+        Some(gang_wire::Waiting::default()),
+        "a build the sample does not name was measured at zero"
+    );
     let actions = first.actions.as_ref().ok_or("actions")?;
-    let row = &actions.running[0];
-    assert_eq!(
-        row.waiters.as_deref(),
-        Some([name_of(submitter), name_of(joiner)].as_slice())
-    );
-    assert_eq!(
-        row.build,
-        name_of(submitter),
-        "build stays the first submitter"
-    );
-    assert_eq!(row.waiters_truncated, 0);
-    assert!(
-        actions.queued[0].build == name_of(queued_only),
-        "a queued row names its submitter only"
-    );
+    assert_eq!((actions.queued.len(), actions.truncated.queued), (0, 2));
 
-    // The joiner leaves, one waiter is left out by the bound and the running list is cut.
-    let mut cut = running_on(&worker, "op-a", 900);
-    cut.info.build = Some(submitter);
-    cut.waiters = vec![submitter];
-    cut.truncated_waiters = 1;
-    let mut sample = sample_at(3_000, vec![cut]);
-    sample.view.truncated_running = 2;
-    world.actions = Some(sample);
-    let second = fill(&mut builder, &first, 2, &world, 3_000, ok(0))?;
-    let actions = second.actions.as_ref().ok_or("actions")?;
+    // The next pass's sample says the build detached: its row goes with the window, whatever an
+    // earlier pass counted.
+    world.actions = Some(counted_sample(24_500, Vec::new()));
+    let second = fill(&mut builder, &first, 2, &world, 25_000, ok(0))?;
+    assert!(build_row(&second, &waits).is_none());
     assert_eq!(
-        actions.running[0].waiters.as_deref(),
-        Some([name_of(submitter)].as_slice())
+        build_row(&second, &idle).ok_or("idle row")?.waiting,
+        Some(gang_wire::Waiting::default())
     );
-    assert_eq!(actions.running[0].waiters_truncated, 1);
-    assert_eq!(actions.truncated.running, 2);
     assert_eq!(over_sse(&first, &second)?, second);
+    Ok(())
+}
 
-    // Nobody waits any more: the row reports an empty list, so a consumer can tell "nobody" from
-    // a server that reports nothing.
-    world.actions = Some(sample_at(4_000, vec![running_on(&worker, "op-a", 900)]));
-    let third = fill(&mut builder, &second, 3, &world, 4_000, ok(0))?;
-    let row = &third.actions.as_ref().ok_or("actions")?.running[0];
-    assert_eq!(row.waiters, Some(Vec::new()));
-    assert_eq!(row.waiters_truncated, 0);
-    assert_eq!(over_sse(&second, &third)?, third);
+#[test]
+fn a_frame_carries_only_the_counts_its_sample_can_vouch_for() -> TestResult {
+    let mut settings = config();
+    settings.history_window = Duration::from_secs(10);
+    let mut builder = Builder::new(settings, gang_state::CacheBaseline::default());
+    let (waits, idle) = (build_key("waits")?, build_key("idle")?);
+    let mut builds = gang_insight::Builds::new(&gang_config::BuildsConfig::default());
+    builds.lose(ts(19_000), &waits, 1);
+    builds.lose(ts(19_000), &idle, 1);
+    let mut world = World {
+        builds: Some(builds),
+        ..World::default()
+    };
+    let counts_of = |state: &State, key| -> Result<_, Box<dyn Error>> {
+        Ok(build_row(state, key).ok_or("row")?.waiting)
+    };
+    let sample = |at, counting| {
+        let mut sample = counted_sample(
+            at,
+            vec![gang_spi::BuildWaiting {
+                build: waits.id(),
+                queued: 1,
+                running: 0,
+            }],
+        );
+        sample.counting = counting;
+        sample
+    };
+    let one_queued = Some(gang_wire::Waiting {
+        queued: 1,
+        running: 0,
+    });
+
+    world.actions = Some(sample(24_000, Counting::Complete));
+    let complete = fill(&mut builder, &blank(), 1, &world, 25_000, ok(0))?;
+    assert_eq!(counts_of(&complete, &waits)?, one_queued);
+    assert_eq!(
+        counts_of(&complete, &idle)?,
+        Some(gang_wire::Waiting::default())
+    );
+
+    // The controller took over too recently to have every stream attached: a build that waits
+    // is counted, one that does not is unknown, and the listing stays.
+    world.actions = Some(sample(24_500, Counting::Attached));
+    let attached = fill(&mut builder, &complete, 2, &world, 25_000, ok(0))?;
+    assert_eq!(counts_of(&attached, &waits)?, one_queued);
+    assert_eq!(counts_of(&attached, &idle)?, None);
+    assert!(attached.actions.is_some());
+    assert_eq!(over_sse(&complete, &attached)?, attached);
+
+    // A read after the sample failed: nothing stands, though the listing keeps its own time.
+    world.actions = Some(sample(24_500, Counting::Withdrawn));
+    let withdrawn = fill(&mut builder, &attached, 3, &world, 25_000, ok(0))?;
+    assert_eq!(counts_of(&withdrawn, &waits)?, None);
+    assert_eq!(counts_of(&withdrawn, &idle)?, None);
+    assert!(withdrawn.actions.is_some());
+
+    // A sample older than `stale_after` is as unknown as none.
+    world.actions = Some(sample(20_000, Counting::Complete));
+    let stale = fill(&mut builder, &withdrawn, 4, &world, 29_000, ok(0))?;
+    assert_eq!(counts_of(&stale, &waits)?, None);
+
+    world.actions = None;
+    let none = fill(&mut builder, &stale, 5, &world, 29_000, ok(0))?;
+    assert_eq!(counts_of(&none, &waits)?, None);
     Ok(())
 }
 
@@ -2017,6 +2058,7 @@ fn larger_world() -> Result<World, Box<dyn Error>> {
         queued(200, fleet_set(&[1])),
     ];
     world.actions = Some(ActionsSample {
+        counting: Counting::Complete,
         at: ts(4_000),
         view: ActionsView {
             running: vec![
@@ -2041,6 +2083,7 @@ fn larger_world() -> Result<World, Box<dyn Error>> {
             ],
             truncated_running: 0,
             truncated_queued: 0,
+            waiting: Vec::new(),
         },
     });
     Ok(world)
@@ -2073,6 +2116,7 @@ fn smaller_world() -> Result<World, Box<dyn Error>> {
     world.snapshot.workers = vec![worker_state(&w1, "alpha", 0, false, NonZeroU32::new(8))?];
     world.snapshot.queued = vec![queued(300, fleet_set(&[0]))];
     world.actions = Some(ActionsSample {
+        counting: Counting::Complete,
         at: ts(4_500),
         view: ActionsView {
             running: vec![running_action(
@@ -2087,6 +2131,7 @@ fn smaller_world() -> Result<World, Box<dyn Error>> {
             )],
             truncated_running: 0,
             truncated_queued: 0,
+            waiting: Vec::new(),
         },
     });
     Ok(world)
@@ -2714,12 +2759,14 @@ fn action_build_names_are_written_and_cleared_on_reuse() -> TestResult {
     let mut queued_info = action_info("queued", "d/2", "", "", 0);
     queued_info.build = Some(key.id());
     world.actions = Some(ActionsSample {
+        counting: Counting::Complete,
         at: ts(1_000),
         view: ActionsView {
             running: vec![running_action(info, &worker, ts(900))],
             queued: vec![queued_action(queued_info, ts(900), FleetSet::default())],
             truncated_running: 0,
             truncated_queued: 0,
+            waiting: Vec::new(),
         },
     });
     let mut builder = Builder::new(config(), gang_state::CacheBaseline::default());

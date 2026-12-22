@@ -137,14 +137,15 @@ pub use repository_port::{
 };
 pub use scheduler_port::{
     Accepted, ActionInfo, ActionsView, Admitted, ApiRequestBody, ApiResponseBody, ApiService,
-    BoxedConnection, ClientTls, Connection, ControllerConnections, ControllerDrain,
+    BoxedConnection, BuildWaiting, ClientTls, Connection, ControllerConnections, ControllerDrain,
     ControllerEndpoints, ControllerReady, ControllerSpec, ControllerStores, CpuAdmissionSignal,
     DrainingWorker, EngineStore, ExecutingDemand, GateDecision, HeadroomHold, HeadroomTier,
     InstanceCordon, LeaderUnavailable, LearnedHistory, Listening, ListingLimits, ObservedCapacity,
     PendingReason, QueuedActionView, QueuedDemand, ReplacementReason, RequestGate, RequestScope,
     RetirementSupport, RunningActionView, SchedulerPort, SchedulerSnapshot, SchedulerWorker,
-    StoreAccess, StoreKind, WorkerAdmission, WorkerCacheStats, WorkerCpuAdmission, WorkerPlacement,
-    WorkerRetirementApproval, WorkerSpec, WorkerState, WorkerStores, WorkerTls, full_body,
+    StoreAccess, StoreKind, WaitingCounts, WorkerAdmission, WorkerCacheStats, WorkerCpuAdmission,
+    WorkerPlacement, WorkerRetirementApproval, WorkerSpec, WorkerState, WorkerStores, WorkerTls,
+    full_body,
 };
 pub use schema::SchemaMismatch;
 pub use scratch_port::{MountedScratchVolume, ScratchVolumePort};

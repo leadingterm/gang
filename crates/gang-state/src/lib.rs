@@ -28,4 +28,4 @@ pub use apply::apply;
 pub use builder::{Builder, CacheBaseline};
 pub use diff::diff;
 pub use errors::{ApplyError, DecodeError, EncodeError};
-pub use inputs::{ActionsSample, BuilderConfig, Inputs, PassStatus};
+pub use inputs::{ActionsSample, BuilderConfig, Counting, Inputs, PassStatus};

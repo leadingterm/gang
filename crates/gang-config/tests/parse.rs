@@ -4099,7 +4099,6 @@ fn dashboard_defaults_apply_when_the_section_is_omitted() -> Result<(), Box<dyn 
     assert_eq!(dashboard.recent_events.get(), 200);
     assert_eq!(dashboard.max_listed_running, 2000);
     assert_eq!(dashboard.max_listed_queued, 200);
-    assert_eq!(dashboard.max_listed_waiters, 16);
     assert_eq!(dashboard.detail_interval, NonZeroDuration::from_secs(10));
     assert_eq!(dashboard.actions_stale_after, None);
     assert_eq!(dashboard.actions_stale_after(), Duration::from_secs(30));
@@ -4267,7 +4266,6 @@ history_window = "5m"
 history_step = "15s"
 max_listed_running = 100
 max_listed_queued = 10
-max_listed_waiters = 3
 detail_interval = "3s"
 actions_stale_after = "45s"
 login_ttl = "5m"
@@ -4287,7 +4285,6 @@ renewal_reuse = "2m"
     assert_eq!(dashboard.history_step, NonZeroDuration::from_secs(15));
     assert_eq!(dashboard.max_listed_running, 100);
     assert_eq!(dashboard.max_listed_queued, 10);
-    assert_eq!(dashboard.max_listed_waiters, 3);
     assert_eq!(dashboard.detail_interval, NonZeroDuration::from_secs(3));
     assert_eq!(
         dashboard.actions_stale_after,
@@ -4298,6 +4295,14 @@ renewal_reuse = "2m"
     assert_eq!(dashboard.session_max_age.get(), Duration::from_hours(24));
     assert_eq!(dashboard.renewal_reuse, NonZeroDuration::from_mins(2));
     Ok(())
+}
+
+#[test]
+fn the_removed_waiters_limit_is_refused_so_a_stale_config_fails_to_start() {
+    assert!(
+        with_dashboard("[dashboard]\nmax_listed_waiters = 16\n").is_err(),
+        "max_listed_waiters was removed with the per-action waiter lists"
+    );
 }
 
 #[test]

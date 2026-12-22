@@ -287,9 +287,12 @@ impl Builder {
                 .as_unix_millis()
                 .saturating_sub(gang_clock::millis_of(self.config.history_window)),
         );
+        let waiting = inputs
+            .actions
+            .and_then(|sample| sample.waiting(inputs.wall, self.config.stale_after));
         inputs
             .builds
-            .fill_recent(since, inputs.wall, &mut cur.builds);
+            .fill_recent(since, inputs.wall, waiting, &mut cur.builds);
         cur.cache.bucket = inputs.measured.map(|measured| BucketUsage {
             bytes: measured.bytes,
             objects: measured.objects,
@@ -1237,12 +1240,6 @@ fn fill_running(
             row.build.clear();
         }
         row.start_time = action.started;
-        let waiters = row.waiters.get_or_insert_with(Vec::new);
-        refill(waiters, action.waiters.iter(), |waiter, build| {
-            name::write_of::<name::Builds>(waiter, build);
-            true
-        });
-        row.waiters_truncated = action.truncated_waiters;
         row.priority = action.info.priority;
         row.reservation = Some(reservation(action.info.reservation));
         row.learned_reservation = action.info.learned_reservation.map(reservation);

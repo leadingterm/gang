@@ -1928,7 +1928,6 @@ mod tests {
         let limits = ListingLimits {
             running: 2,
             queued: 2,
-            waiters: 2,
         };
         let mut view = ActionsView::default();
         scheduler.actions(limits, &mut view).await?;

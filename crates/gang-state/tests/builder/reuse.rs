@@ -102,8 +102,6 @@ fn running(
         },
         worker: worker_on(&instance_id(index)?)?,
         started: ts(started),
-        waiters: Vec::new(),
-        truncated_waiters: 0,
     })
 }
 
@@ -134,12 +132,14 @@ fn sample(
     queued: Vec<QueuedActionView>,
 ) -> ActionsSample {
     ActionsSample {
+        counting: Counting::Complete,
         at: ts(at),
         view: ActionsView {
             running,
             queued,
             truncated_running: 0,
             truncated_queued: 0,
+            waiting: Vec::new(),
         },
     }
 }
