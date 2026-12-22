@@ -990,6 +990,7 @@ impl Sim {
         }
         let usage = AttemptUsage {
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: false,
             peak_memory: Some(Bytes::gib(peak_mem_gib)),
             peak_disk: Some(Bytes::gib(peak_disk_gib)),
@@ -2478,6 +2479,7 @@ pub(crate) fn quiesce_event_for(
             attempt_id,
             usage: AttemptUsage {
                 cpu_pressure: None,
+                io_pressure: None,
                 cpu_starved: false,
                 peak_memory: Some(Bytes::gib(1)),
                 peak_disk: Some(Bytes::gib(1)),

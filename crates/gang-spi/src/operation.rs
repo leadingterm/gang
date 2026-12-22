@@ -73,6 +73,8 @@ pub struct AttemptMeasurement {
     pub cpu_time: Option<Duration>,
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), if measured.
     pub cpu_pressure: Option<Duration>,
+    /// Cumulative I/O pressure stall time (`io.pressure` `some` total), if measured.
+    pub io_pressure: Option<Duration>,
     /// Wall-clock execution time on the worker.
     pub wall_time: Duration,
     /// Kernel `oom_kill` count observed on the action's scope.

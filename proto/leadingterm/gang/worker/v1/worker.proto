@@ -359,6 +359,10 @@ message ResourceUsage {
   // observability and still learns upward (`average >= assigned`), but skips learning a depressed
   // average below the assigned reservation.
   bool cpu_starved = 9;
+  // Cumulative I/O pressure stall time (`io.pressure` `some` total) observed in the attempt's
+  // cgroup; absent when the kernel does not expose PSI or the worker did not measure it. A
+  // measurement only: nothing schedules on it.
+  google.protobuf.Duration io_pressure = 10;
 }
 
 // Measurements from one worker's local fast store and slow store.

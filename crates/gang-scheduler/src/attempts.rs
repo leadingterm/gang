@@ -205,6 +205,10 @@ pub struct AttemptUsage {
     /// Cumulative CPU pressure stall time (`cpu.pressure` `some` total), or `None` when the
     /// kernel did not expose PSI or the worker did not report it. Never fabricated as zero.
     pub cpu_pressure: Option<Duration>,
+    /// Cumulative I/O pressure stall time (`io.pressure` `some` total), or `None` when the
+    /// kernel did not expose PSI or the worker did not report it. Never fabricated as zero. A
+    /// measurement: no scheduling decision reads it.
+    pub io_pressure: Option<Duration>,
     /// True when co-residents denied this attempt its reserved CPU share for at least 15% of its
     /// sampled lifetime (saturated worker under CPU PSI stall). The scheduler keeps `cpu_time` for
     /// observability and still learns upward (`average >= assigned`), but skips learning a
@@ -418,6 +422,7 @@ impl Attempt {
             peak_disk: usage.peak_disk,
             cpu_time: usage.cpu_time,
             cpu_pressure: usage.cpu_pressure,
+            io_pressure: usage.io_pressure,
             wall_time: usage.wall_time,
             oom_kills: usage.oom_kills,
         })
@@ -2324,6 +2329,7 @@ mod tests {
     fn normal_usage() -> AttemptUsage {
         AttemptUsage {
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: false,
             peak_memory: Some(Bytes::gib(2)),
             peak_disk: Some(Bytes::gib(1)),
@@ -3173,6 +3179,7 @@ mod tests {
             cpu_time: Some(Duration::from_secs(24)),
             wall_time: Duration::from_secs(48),
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: true,
             peak_memory: Some(Bytes::gib(5)),
             peak_disk: Some(Bytes::gib(3)),
@@ -3220,6 +3227,7 @@ mod tests {
             cpu_time: Some(Duration::from_secs(1)),
             wall_time: Duration::from_secs(10),
             cpu_pressure: None,
+            io_pressure: None,
             cpu_starved: true,
             peak_memory: Some(Bytes::gib(2)),
             peak_disk: Some(Bytes::gib(1)),
@@ -3755,6 +3763,7 @@ mod tests {
                 now: now(5),
                 usage: AttemptUsage {
                     cpu_pressure: None,
+                    io_pressure: None,
                     cpu_starved: false,
                     peak_memory: Some(Bytes::gib(4)),
                     peak_disk: None,

@@ -318,6 +318,7 @@ fn record_term1_sample(sim: &mut Sim, worker: WorkerKey, target: TargetLabel, mn
             attempt_id: att1.clone(),
             usage: AttemptUsage {
                 cpu_pressure: None,
+                io_pressure: None,
                 cpu_starved: false,
                 peak_memory: Some(Bytes::gib(10)),
                 peak_disk: Some(Bytes::gib(12)),

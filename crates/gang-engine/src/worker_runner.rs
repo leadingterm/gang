@@ -1202,9 +1202,7 @@ fn collect_final_usage(
         if let Some(cpu_time) = sample.cpu_time {
             usage.record_cpu_time(cpu_time);
         }
-        if let Some(cpu_psi_total_usec) = sample.cpu_psi_total_usec {
-            usage.record_cpu_pressure(Duration::from_micros(cpu_psi_total_usec));
-        }
+        usage.record_pressure(&sample);
         usage.record_oom_kills(sample.oom_kills);
     }
     if let Some(action_usage) = action_usage {
@@ -2191,6 +2189,7 @@ mod tests {
                 peak_memory_bytes: Some(300 * 1024 * 1024),
                 cpu_time: Some(Duration::from_millis(45)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             }
         }
@@ -2254,6 +2253,7 @@ mod tests {
                 peak_memory_bytes: Some(kernel),
                 cpu_time: Some(Duration::from_secs(1)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
             gang_spi::ActionUsage {
@@ -2279,6 +2279,7 @@ mod tests {
                 peak_memory_bytes: Some(kernel),
                 cpu_time: Some(Duration::from_secs(1)),
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 oom_kills: 0,
             },
             gang_spi::ActionUsage {
@@ -2304,6 +2305,7 @@ mod tests {
         let with_psi = natural_exit(
             AttemptCgroupSample {
                 cpu_psi_total_usec: Some(75_000),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
             report,
@@ -2313,6 +2315,7 @@ mod tests {
         let with_zero = natural_exit(
             AttemptCgroupSample {
                 cpu_psi_total_usec: Some(0),
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
             report,
@@ -2322,6 +2325,7 @@ mod tests {
         let absent = natural_exit(
             AttemptCgroupSample {
                 cpu_psi_total_usec: None,
+                io_psi_total_usec: None,
                 ..AttemptCgroupSample::default()
             },
             report,
@@ -2329,6 +2333,39 @@ mod tests {
         assert_eq!(
             absent.usage.cpu_pressure, None,
             "absent cpu.pressure must stay None, never zero"
+        );
+    }
+
+    #[test]
+    fn final_usage_keeps_io_pressure_present_zero_and_absent_distinct() {
+        let report = gang_spi::ActionUsage {
+            peak_memory: Some(gang_types::Bytes::new(1024)),
+            cpu_time: Duration::from_secs(1),
+            oom_kills: Some(0),
+        };
+        let with_io = natural_exit(
+            AttemptCgroupSample {
+                io_psi_total_usec: Some(22_000_000),
+                ..AttemptCgroupSample::default()
+            },
+            report,
+        );
+        assert_eq!(with_io.usage.io_pressure, Some(Duration::from_secs(22)));
+        assert_eq!(with_io.usage.cpu_pressure, None, "CPU PSI was not read");
+
+        let with_zero = natural_exit(
+            AttemptCgroupSample {
+                io_psi_total_usec: Some(0),
+                ..AttemptCgroupSample::default()
+            },
+            report,
+        );
+        assert_eq!(with_zero.usage.io_pressure, Some(Duration::ZERO));
+
+        let absent = natural_exit(AttemptCgroupSample::default(), report);
+        assert_eq!(
+            absent.usage.io_pressure, None,
+            "absent io.pressure must stay None, never zero"
         );
     }
 
