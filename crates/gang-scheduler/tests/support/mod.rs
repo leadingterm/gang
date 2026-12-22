@@ -809,9 +809,11 @@ impl Sim {
         });
 
         let entry = QueueKey::new(op.priority, op.seq, op_key);
-        // A higher tier passes a hold only while it has dispatch credit, which this oracle cannot
-        // see (a step can spend it between two placements), so the placement must be the best
-        // worker under either reading: the held workers it may pass, or not.
+        // A higher tier passes a hold only while it has dispatch credit. The queue exposes no
+        // credit and a step can spend it between two placements, so the placement must be the best
+        // worker under either reading: the held workers it may pass, or not. This oracle can
+        // therefore no longer catch a higher tier passing a hold without credit, or refusing to
+        // pass one with credit; `starvation.rs` covers the first through the drain of a held worker.
         let expect_with = |higher_tier_passes| {
             expected_best_worker(
                 &self.pre_workers,
