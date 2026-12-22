@@ -59,9 +59,22 @@ case $operation in
   replace)
     fresh=$(jq -er 'select(length == 1) | .[0] | [.id, .size_in_bytes] | @tsv' <<< "$published")
     IFS=$'\t' read -r fresh_id fresh_bytes <<< "$fresh"
-    if (( fresh_bytes <= 0 || fresh_bytes > budget || total > replacement_budget || owned - old_bytes > steady_budget )); then
+    # `limit` measures a plain tar; GitHub stores tar --posix with pax headers and a long-range zstd window, which makes
+    # a few hundredths of a percent more (run 51013394035: 1000079198 stored against 999890095 measured).
+    framing_slack=$((budget / 100))
+    refusal=
+    if (( fresh_bytes <= 0 )); then
+      refusal='the saved snapshot is empty'
+    elif (( fresh_bytes > budget + framing_slack )); then
+      refusal="the saved snapshot is $fresh_bytes bytes, over its budget of $budget bytes plus 1%"
+    elif (( total > replacement_budget )); then
+      refusal="the repository holds $total bytes, over its budget of $replacement_budget bytes"
+    elif (( owned - old_bytes > steady_budget )); then
+      refusal="the Bazel and Nix caches of main hold $((owned - old_bytes)) bytes once the previous generation goes, over their budget of $steady_budget bytes"
+    fi
+    if [[ -n $refusal ]]; then
       gh api --method DELETE "repos/$GH_REPO/actions/caches/$fresh_id" --silent
-      printf 'Cache replacement refused: removed unverified generation %s; old generation retained\n' "$fresh_id" >&2
+      printf 'Cache replacement refused: %s; removed generation %s, old generation retained\n' "$refusal" "$fresh_id" >&2
       exit 1
     fi
     printf 'Cache replacement: key=%s bytes=%s repository_before_delete=%s\n' "$key" "$fresh_bytes" "$total"

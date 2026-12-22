@@ -60,11 +60,42 @@ retention reject
 [[ $(<"$DELETIONS") == 5 ]]
 jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
 
+# GitHub stores the snapshot as tar --posix with pax headers and a long-range zstd window, a few hundredths of a percent
+# more than the plain tar the limit step measures (run 51013394035: 1000079198 stored against 999890095 measured).
 reset_inventory
-publish 1000000001
-if retention replace; then exit 1; fi
-[[ $(<"$DELETIONS") == 5 ]]
-jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
+publish 1009999999
+retention replace
+[[ $(<"$DELETIONS") == 1 ]]
+jq -e 'map(.id) == [2,3,4,5]' "$INVENTORY" >/dev/null
+
+# A refusal names the condition that failed and deletes only the published generation.
+refused() { # message fragment: the replacement is refused for it, and only generation 5 goes
+  if retention replace 2>"$scratch/refusal"; then echo "replacement must be refused: $1" >&2; exit 1; fi
+  grep -qF -- "$1" "$scratch/refusal" || { echo "refusal does not say '$1':" >&2; cat "$scratch/refusal" >&2; exit 1; }
+  [[ $(<"$DELETIONS") == 5 ]]
+  jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
+}
+reset_inventory
+publish 1010000001
+refused 'the saved snapshot is 1010000001 bytes, over its budget of 1000000000 bytes plus 1%'
+
+reset_inventory
+publish 0
+refused 'the saved snapshot is empty'
+
+reset_inventory
+jq '. + [{id:6, ref:"refs/heads/other", key:"unrelated", size_in_bytes:8800000000}]' "$INVENTORY" > "$INVENTORY.new"
+mv "$INVENTORY.new" "$INVENTORY"
+publish 900000000
+if retention replace 2>"$scratch/refusal"; then exit 1; fi
+grep -qF 'the repository holds 15100000000 bytes, over its budget of 9750000000 bytes' "$scratch/refusal"
+
+reset_inventory
+jq 'map(if .id == 3 then .key = "nix-v3-Linux-X64-big" | .size_in_bytes = 6600000000 elif .id == 2 then .size_in_bytes = 100000000 else . end)' "$INVENTORY" > "$INVENTORY.new"
+mv "$INVENTORY.new" "$INVENTORY"
+publish 900000000
+if retention replace 2>"$scratch/refusal"; then exit 1; fi
+grep -qF 'the Bazel and Nix caches of main hold 7600000000 bytes' "$scratch/refusal"
 
 reset_inventory
 publish 5500000000
