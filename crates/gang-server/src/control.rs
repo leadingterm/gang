@@ -1517,8 +1517,8 @@ impl ReplacementRoster {
 
     /// Carries the cordons accounted for earlier into `next`, and lists in `unaudited` every
     /// other replacing cordon whose instance is provisioned and has a connected worker to name.
-    /// A cordon with no such worker is retried until one connects or the cordon ends; one whose
-    /// instance the provider no longer lists has nothing left to attribute.
+    /// A cordon with no such worker, or whose instance the provider has not listed (yet), is
+    /// retried each pass until it appears or the cordon ends.
     fn diff(
         &self,
         hosted: &HostedSnapshot,
@@ -1544,7 +1544,6 @@ impl ReplacementRoster {
                 .iter()
                 .find(|member| member.id == *cordon.instance)
             else {
-                next.accounted.push(key);
                 continue;
             };
             let Some(worker) = hosted

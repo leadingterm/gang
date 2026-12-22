@@ -1990,6 +1990,28 @@ async fn an_audited_replacement_is_found_beyond_the_first_page_of_the_log() -> T
 }
 
 #[tokio::test]
+async fn a_replacement_waits_for_the_provider_to_list_its_instance() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    // The census is behind: the worker registered and was evacuated before the provider listed it.
+    fixture
+        .provisioner
+        .set_supply(&fleet_name(), FleetSupply::default());
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    let mut control = fixture.control();
+    control.pass().await;
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository), []);
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        supply_with("local-1", Timestamp::from_unix_millis(0), 1),
+    );
+    control.pass().await;
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_replacement_waits_for_a_worker_to_name() -> TestResult {
     let fixture = ReplacementFixture::new()?;
     let mut control = fixture.control();
