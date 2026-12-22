@@ -749,11 +749,12 @@ where
             .read_back(self.repository, &self.passes, &unaudited)
             .await
         {
-            tracing::warn!(%error, "cannot read the scaling audit log; replacement drains wait");
-            return;
+            tracing::warn!(%error, "cannot read the scaling audit log; replacement drains it does not cover wait");
         }
         for replacement in unaudited {
-            if self.replacements.is_audited(&replacement) {
+            if self.replacements.is_audited(&replacement)
+                || !self.replacements.is_covered(&replacement)
+            {
                 continue;
             }
             let event = ScalingAuditEvent {

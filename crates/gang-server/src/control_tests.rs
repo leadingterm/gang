@@ -2128,6 +2128,48 @@ async fn a_failed_page_resumes_the_lookback() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_failed_deep_page_does_not_hold_back_a_drain_the_scan_already_covers() -> TestResult {
+    use gang_spi::ReplacementReason::SpotInterruption;
+    let fixture = ReplacementFixture::new()?;
+    fill_log(&fixture, 600).await?;
+    let mut control = fixture.control();
+    two_instances(
+        &fixture,
+        &[("local-1", SpotInterruption), ("local-2", SpotInterruption)],
+    )?;
+    // local-1 launched a minute in, after every event in the log; local-2 launched before them,
+    // so only the whole log can show that nobody audited it.
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        FleetSupply {
+            desired: 2,
+            instances: [("local-1", 60_000), ("local-2", 0)]
+                .iter()
+                .map(|(name, launched)| FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
+                    id: instance_id(name),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: Timestamp::from_unix_millis(*launched),
+                    release_first: false,
+                })
+                .collect(),
+            ..FleetSupply::default()
+        },
+    );
+    fixture.repository.fail_scaling_reads_after(Some(1));
+    control.pass().await;
+    assert_eq!(
+        recorded_drain_starts(&fixture.repository).len(),
+        1,
+        "local-1 is covered by the first page and is written; local-2 waits for the deeper one"
+    );
+    fixture.repository.fail_scaling_reads_after(None);
+    control.pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_new_term_finds_the_drain_start_of_an_instance_cordoned_after_its_first_read()
 -> TestResult {
     use gang_spi::ReplacementReason::SpotInterruption;
