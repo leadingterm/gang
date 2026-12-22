@@ -16,8 +16,8 @@ use gang_spi::{
     CapacityChange, ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled,
     FleetSupply, InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record,
     RecordId, RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
-    RemovalIntent, ReplacementReason, ScalingAuditEvent, ScalingEventKind, SchedulerPort,
-    SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
+    RemovalIntent, ReplacementReason, ScalingAuditEvent, ScalingEventKind, ScalingEventSeq,
+    SchedulerPort, SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
 };
 use gang_state::PassStatus;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
@@ -94,12 +94,10 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     roster_pending: WorkerRoster,
     /// The worker registration and deregistration events of the current pass, before recording.
     worker_changes: Vec<ScalingAuditEvent>,
-    /// Replacement cordons whose start the audit log holds.
+    /// Replacement cordons this term has accounted for.
     replacements: ReplacementRoster,
     /// Scratch roster, committed only after its audit events are recorded.
     replacements_pending: ReplacementRoster,
-    /// The replacement drain starts of the current pass, before recording.
-    replacement_changes: Vec<ScalingAuditEvent>,
     /// Last recorded launch failure reason for each fleet.
     launch_failures: Vec<Option<String>>,
     configured_fleets: bool,
@@ -184,7 +182,6 @@ where
             worker_changes: Vec::new(),
             replacements: ReplacementRoster::default(),
             replacements_pending: ReplacementRoster::default(),
-            replacement_changes: Vec::new(),
             launch_failures,
             configured_fleets: false,
             infrastructure_window: settings.infrastructure_window,
@@ -719,27 +716,100 @@ where
         }
     }
 
-    /// Records the replacement cordons that appeared since the previous pass, whoever decided
-    /// them: the reconciler for a rollout, the engine for a worker's own report. The cordon
+    /// Records the drain start of each replacing cordon the audit log lacks, whoever decided the
+    /// cordon: the reconciler for a rollout, the engine for a worker's own report. The cordon
     /// carries its reason, so the audit row and its cause derive from the one fact.
     async fn record_replacements(&mut self, at: Timestamp) {
         self.replacements_pending.clear();
+        let mut unaudited = Vec::new();
         self.replacements.diff(
             &self.hosted,
             &self.passes,
-            at,
             &mut self.replacements_pending,
-            &mut self.replacement_changes,
+            &mut unaudited,
         );
+        if unaudited.is_empty() {
+            std::mem::swap(&mut self.replacements, &mut self.replacements_pending);
+            return;
+        }
+        let Some(audited) = self.audited_replacements(&unaudited).await else {
+            return;
+        };
         let mut recorded = true;
-        for event in self.replacement_changes.drain(..) {
+        for (replacement, audited) in unaudited.into_iter().zip(audited) {
+            self.replacements_pending
+                .accounted
+                .push((replacement.fleet, Arc::clone(&replacement.instance)));
+            if audited {
+                continue;
+            }
+            let event = ScalingAuditEvent {
+                at,
+                fleet: self.passes[replacement.fleet].policy.name.clone(),
+                kind: ScalingEventKind::DrainStarted {
+                    worker: replacement.worker,
+                    detail: None,
+                },
+                cause: Some(replacement.reason.into()),
+            };
             recorded &=
                 Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
                     .await
                     .is_ok();
         }
         if recorded && self.fence.holds() {
+            self.replacements_pending
+                .accounted
+                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             std::mem::swap(&mut self.replacements, &mut self.replacements_pending);
+        }
+    }
+
+    /// Whether the audit log holds a replacement drain start for each of `replacements`, read
+    /// newest first back to the oldest launch among them: an instance's drain start cannot
+    /// predate its launch. `None` when the log cannot be read; the pass retries.
+    async fn audited_replacements(
+        &self,
+        replacements: &[UnauditedReplacement],
+    ) -> Option<Vec<bool>> {
+        let oldest = replacements
+            .iter()
+            .map(|replacement| replacement.launched_at)
+            .min()?;
+        let mut audited = vec![false; replacements.len()];
+        let mut page = Vec::new();
+        let mut before = None;
+        loop {
+            let more = self
+                .repository
+                .scaling_events(ScalingEventSeq::default(), before, AUDIT_PAGE, &mut page)
+                .await
+                .inspect_err(|error| tracing::warn!(%error, "cannot read the scaling audit log"))
+                .ok()?;
+            for recorded in &page {
+                let ScalingEventKind::DrainStarted {
+                    worker,
+                    detail: Some(detail),
+                } = &recorded.event.kind
+                else {
+                    continue;
+                };
+                if crate::events::detail_cause(detail).is_none() {
+                    continue;
+                }
+                for (replacement, found) in replacements.iter().zip(&mut audited) {
+                    *found |= recorded.event.at >= replacement.launched_at
+                        && worker.instance_name() == Some(replacement.instance.as_str())
+                        && self.passes[replacement.fleet].policy.name == recorded.event.fleet;
+                }
+            }
+            let Some(first) = page.first() else {
+                return Some(audited);
+            };
+            if !more || first.event.at < oldest {
+                return Some(audited);
+            }
+            before = Some(first.seq);
         }
     }
 
@@ -1420,53 +1490,76 @@ fn infrastructure_key(id: &str) -> RecordKey {
     }
 }
 
-/// Replacement cordons the audit log holds a start for, sorted by fleet index and instance.
+/// Events one read of the audit log returns.
+pub(crate) const AUDIT_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
+/// A replacing cordon of the current pass that this term has not accounted for yet.
+struct UnauditedReplacement {
+    fleet: usize,
+    instance: Arc<InstanceId>,
+    worker: WorkerId,
+    reason: ReplacementReason,
+    launched_at: Timestamp,
+}
+
+/// Replacement cordons this term has accounted for, sorted by fleet index and instance. A cordon
+/// is accounted for once the audit log holds its drain start, written by this term or an earlier
+/// one: the log, not this roster, owns that fact, so a new term starts empty and asks the log.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ReplacementRoster {
-    recorded: Vec<(usize, Arc<InstanceId>)>,
+    accounted: Vec<(usize, Arc<InstanceId>)>,
 }
 
 impl ReplacementRoster {
     fn clear(&mut self) {
-        self.recorded.clear();
+        self.accounted.clear();
     }
 
-    /// Appends a drain start for every replacing cordon not yet recorded and lists the cordons
-    /// this pass accounts for in `next`. A cordon with no connected worker to name is retried
-    /// until one connects or the cordon ends.
+    /// Carries the cordons accounted for earlier into `next`, and lists in `unaudited` every
+    /// other replacing cordon whose instance is provisioned and has a connected worker to name.
+    /// A cordon with no such worker is retried until one connects or the cordon ends; one whose
+    /// instance the provider no longer lists has nothing left to attribute.
     fn diff(
         &self,
         hosted: &HostedSnapshot,
         passes: &[FleetPass],
-        at: Timestamp,
         next: &mut Self,
-        into: &mut Vec<ScalingAuditEvent>,
+        unaudited: &mut Vec<UnauditedReplacement>,
     ) {
         for cordon in &hosted.snapshot().cordons {
             let Some(reason) = cordon.replacing else {
                 continue;
             };
             let key = (cordon.fleet, Arc::clone(&cordon.instance));
-            if self.recorded.binary_search(&key).is_ok() {
-                next.recorded.push(key);
+            if self.accounted.binary_search(&key).is_ok() {
+                next.accounted.push(key);
                 continue;
             }
-            let Some(fleet) = passes.get(cordon.fleet).map(|pass| &pass.policy.name) else {
+            let Some(pass) = passes.get(cordon.fleet) else {
                 continue;
             };
-            let Some(worker) = hosted.workers_on(fleet, &cordon.instance).next() else {
+            let Some(member) = pass
+                .supply
+                .instances
+                .iter()
+                .find(|member| member.id == *cordon.instance)
+            else {
+                next.accounted.push(key);
                 continue;
             };
-            into.push(ScalingAuditEvent {
-                at,
-                fleet: fleet.clone(),
-                kind: ScalingEventKind::DrainStarted {
-                    worker: hosted.snapshot().workers[worker].id.clone(),
-                    detail: None,
-                },
-                cause: Some(reason.into()),
+            let Some(worker) = hosted
+                .workers_on(&pass.policy.name, &cordon.instance)
+                .next()
+            else {
+                continue;
+            };
+            unaudited.push(UnauditedReplacement {
+                fleet: cordon.fleet,
+                instance: Arc::clone(&cordon.instance),
+                worker: hosted.snapshot().workers[worker].id.clone(),
+                reason,
+                launched_at: member.launched_at,
             });
-            next.recorded.push(key);
         }
     }
 }

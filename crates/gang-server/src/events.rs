@@ -58,7 +58,7 @@ fn prefixed(reason: &str, detail: Option<String>) -> String {
 }
 
 /// The cause a decision detail carries outside the `cause` column.
-fn detail_cause(detail: &str) -> Option<ScalingCause> {
+pub(crate) fn detail_cause(detail: &str) -> Option<ScalingCause> {
     detail
         .split_ascii_whitespace()
         .next()?

@@ -13,7 +13,7 @@ use gang_clock::{Clock, Timestamp};
 use gang_spi::{
     ExecutingDemand, Fence, FleetInstance, FleetSupply, Held, InstanceExit, PortError,
     ProvisionerPort, ScalingAuditEvent, ScalingEventKind, ScalingEventSeq, SchedulerPort,
-    SchedulerSnapshot, TerminationMode, WorkerState,
+    SchedulerSnapshot, StateRepositoryPort, TerminationMode, WorkerState,
 };
 use gang_state::BuilderConfig;
 use gang_types::{
@@ -1917,6 +1917,75 @@ async fn a_replacement_is_audited_in_a_form_an_older_controller_decodes() -> Tes
             if detail == "reason=spot_interruption"),
         "{drain:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_leadership_term_does_not_audit_a_replacement_again() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
+    // The next term starts with no memory of the last: its cordon is the same replacement.
+    let mut next_term = fixture.control();
+    next_term.pass().await;
+    next_term.pass().await;
+    assert_eq!(
+        recorded_drain_starts(&fixture.repository).len(),
+        1,
+        "the log, not the term, says whether the replacement was audited"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_before_the_instance_launched_is_not_the_audited_one() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    let worker = worker_on(&fixture.instance)?;
+    // An earlier incarnation of the instance name was replaced before this one launched.
+    fixture
+        .repository
+        .record_scaling_event(&ScalingAuditEvent {
+            at: Timestamp::from_unix_millis(0),
+            fleet: fleet_name(),
+            kind: ScalingEventKind::DrainStarted {
+                worker,
+                detail: Some("reason=spot_interruption".to_owned()),
+            },
+            cause: None,
+        })
+        .await?;
+    fixture.provisioner.set_supply(
+        &fleet_name(),
+        supply_with("local-1", Timestamp::from_unix_millis(500_000), 1),
+    );
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_audited_replacement_is_found_beyond_the_first_page_of_the_log() -> TestResult {
+    let fixture = ReplacementFixture::new()?;
+    fixture.observe(Some(gang_spi::ReplacementReason::SpotInterruption))?;
+    fixture.control().pass().await;
+    let other = worker_on(&instance_id("other-1"))?;
+    for _ in 0..=crate::control::AUDIT_PAGE.get() * 2 {
+        fixture
+            .repository
+            .record_scaling_event(&ScalingAuditEvent {
+                at: fixture.clock.wall(),
+                fleet: fleet_name(),
+                kind: ScalingEventKind::WorkerRegistered {
+                    worker: other.clone(),
+                },
+                cause: None,
+            })
+            .await?;
+    }
+    fixture.control().pass().await;
+    assert_eq!(recorded_drain_starts(&fixture.repository).len(), 1);
     Ok(())
 }
 
