@@ -64,6 +64,7 @@ impl World {
                 past_boot_grace: self.past_boot_grace.get(index).cloned().unwrap_or_default(),
                 handover_protected: Vec::new(),
                 rollout: None,
+                startup: None,
             })
             .collect()
     }
@@ -278,6 +279,40 @@ fn sample_at(at: u64, running: Vec<RunningActionView>) -> ActionsSample {
             truncated_queued: 0,
         },
     }
+}
+
+#[test]
+fn a_startup_hold_is_projected_while_it_lasts() -> TestResult {
+    let mut world = World::default();
+    world.policies = vec![policy("alpha", 30_000, 4)?];
+    world.properties = world
+        .policies
+        .iter()
+        .map(|policy| properties(policy, Vec::new()))
+        .collect();
+    let mut passes = world.passes();
+    passes[0].startup = Some(gang_reconciler::StartupHold {
+        strikes: 3,
+        cause: gang_reconciler::StartupCause::Orphan,
+        instance: instance_id(1)?,
+        instance_type: Some(gang_types::InstanceType::try_new("r5d.4xlarge")?),
+        resume_at: Some(ts(9_000)),
+    });
+    world.passes = passes;
+    let mut builder = Builder::new(config(), gang_state::CacheBaseline::default());
+
+    let slowed = fill(&mut builder, &blank(), 1, &world, 1_000, ok(0))?;
+    let hold = slowed.fleets[0].startup_hold.as_ref().ok_or("no hold")?;
+    assert_eq!(hold.strikes, 3);
+    assert_eq!(hold.cause, gang_wire::StartupCause::Orphan);
+    assert!(hold.instance.starts_with("instances/"), "{}", hold.instance);
+    assert_eq!(hold.instance_type.as_deref(), Some("r5d.4xlarge"));
+    assert_eq!(hold.resume_time, Some(ts(9_000)));
+
+    world.passes[0].startup = None;
+    let released = fill(&mut builder, &slowed, 2, &world, 2_000, ok(0))?;
+    assert!(released.fleets[0].startup_hold.is_none());
+    Ok(())
 }
 
 #[test]

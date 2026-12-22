@@ -758,6 +758,9 @@ pub struct Fleet {
     /// The latest failed launch while the fleet is below its desired capacity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_warning: Option<LaunchWarning>,
+    /// Present while the fleet buys at a reduced pace because its new instances never served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_hold: Option<StartupHold>,
     /// Instances by lifecycle.
     pub instances: InstanceCounts,
     /// Workers by phase.
@@ -851,6 +854,42 @@ pub struct LaunchWarning {
     #[serde(with = "crate::time")]
     #[ts(type = "Timestamp")]
     pub at: Timestamp,
+}
+
+/// A fleet that buys at a reduced pace because its new instances never started a worker.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct StartupHold {
+    /// Consecutive failed attempts to start a worker; at least two.
+    pub strikes: u32,
+    /// How the instance that began the latest strike failed.
+    pub cause: StartupCause,
+    /// Reference `instances/{instance}` of the instance that began the latest strike.
+    pub instance: String,
+    /// The instance type of that instance, when the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
+    /// When the fleet may buy one probe instance; absent once it may, until a worker registers on
+    /// an instance of the fleet.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::option"
+    )]
+    #[ts(type = "Timestamp")]
+    pub resume_time: Option<Timestamp>,
+}
+
+wire_enum! {
+    /// How an instance failed to start a worker.
+    pub enum StartupCause {
+        /// The instance was in service for the fleet's `boot_grace` and no worker registered on it.
+        Orphan = "ORPHAN",
+        /// The provider's registration grace passed with no worker admitted on the instance, and
+        /// it was removed.
+        NeverRegistered = "NEVER_REGISTERED",
+    }
 }
 
 /// The scaling bounds and timeouts of a fleet.
@@ -1402,6 +1441,33 @@ mod tests {
             serde_json::from_value::<Fleet>(value).expect("fleet parses"),
             fleet
         );
+    }
+
+    #[test]
+    fn startup_hold_is_optional_and_round_trips() {
+        let mut fleet = Fleet::default();
+        let value = serde_json::to_value(&fleet).expect("fleet serializes");
+        assert!(value.get("startupHold").is_none());
+        fleet.startup_hold = Some(StartupHold {
+            strikes: 3,
+            cause: StartupCause::Orphan,
+            instance: "instances/i-1".to_owned(),
+            instance_type: Some("r5d.4xlarge".to_owned()),
+            resume_time: Some(Timestamp::from_unix_millis(1000)),
+        });
+        let value = serde_json::to_value(&fleet).expect("fleet serializes");
+        assert_eq!(value["startupHold"]["cause"], "ORPHAN");
+        assert_eq!(value["startupHold"]["strikes"], 3);
+        assert!(value["startupHold"].get("resumeTime").is_some());
+        assert_eq!(
+            serde_json::from_value::<Fleet>(value).expect("fleet parses"),
+            fleet
+        );
+        if let Some(hold) = &mut fleet.startup_hold {
+            hold.resume_time = None;
+        }
+        let value = serde_json::to_value(&fleet).expect("fleet serializes");
+        assert!(value["startupHold"].get("resumeTime").is_none());
     }
 
     #[test]
