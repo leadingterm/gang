@@ -151,6 +151,8 @@ struct PerfEventAttr {
 /// opens and reads but counted no instructions.
 #[cfg(target_os = "linux")]
 pub fn probe_instruction_counter() -> Result<(), CounterError> {
+    use std::fs::File;
+    use std::io::Read as _;
     use std::os::fd::{FromRawFd as _, OwnedFd};
 
     const PERF_TYPE_HARDWARE: u32 = 0;
@@ -201,13 +203,10 @@ pub fn probe_instruction_counter() -> Result<(), CounterError> {
     }
     std::hint::black_box(sink);
     let mut count = [0_u8; 8];
-    let read = rustix::io::read(&counter, &mut count)
-        .map_err(|errno| CounterError::Read(io::Error::from(errno)))?;
-    if read != count.len() {
-        return Err(CounterError::Read(io::Error::from(
-            io::ErrorKind::UnexpectedEof,
-        )));
-    }
+    // `read_exact` retries `EINTR` and reports a short read as `UnexpectedEof`.
+    File::from(counter)
+        .read_exact(&mut count)
+        .map_err(CounterError::Read)?;
     if u64::from_ne_bytes(count) == 0 {
         return Err(CounterError::CountsNothing);
     }
