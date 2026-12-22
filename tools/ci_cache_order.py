@@ -22,11 +22,11 @@ relative to STAGE. --dangling lists the results that name a blob the stage lacks
 from __future__ import annotations
 
 from collections import defaultdict
-from compression import zstd
 from dataclasses import dataclass, field
 from pathlib import Path
 import hashlib
 import re
+import subprocess
 import sys
 
 # Field numbers of build.bazel.remote.execution.v2 messages.
@@ -143,12 +143,14 @@ def tree_files(tree: bytes) -> list[str]:
 
 
 def compressed_size(path: Path) -> int:
-    compressor = zstd.ZstdCompressor(level=3)
-    total = 0
-    with path.open("rb") as stream:
-        while chunk := stream.read(CHUNK):
-            total += len(compressor.compress(chunk))
-    return total + len(compressor.flush())
+    """The bytes `zstd -3` makes of the file, as ci-cache.sh measures the stage."""
+    with subprocess.Popen(["zstd", "-q", "-3", "-c", "--", str(path)], stdout=subprocess.PIPE) as process:
+        total = 0
+        while chunk := process.stdout.read(CHUNK):
+            total += len(chunk)
+    if process.returncode:
+        raise OSError(f"zstd failed on {path}")
+    return total
 
 
 @dataclass
