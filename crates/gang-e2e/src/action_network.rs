@@ -160,7 +160,14 @@ mod linux {
         })
         .await??;
         a.wait(0).await?;
-        b.wait(0).await
+        b.wait(0).await?;
+        eprintln!(
+            "action network: {} and {} each bound 127.0.0.1:30000 at once and connected to themselves ({})",
+            names[0],
+            names[1],
+            if network { "granted" } else { "offline" },
+        );
+        Ok(())
     }
 
     async fn check_granted_termination(root: &Path, pool: &Path) -> Result<()> {
