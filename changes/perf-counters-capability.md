@@ -6,6 +6,7 @@
   opening an unprivileged user-space hardware instruction counter; a worker whose node cannot
   stops with `CapabilityUnavailable` (fleet, capability, instance type, kernel error and a fix)
   before it registers.
+- The deployment module's `fleets[].actions.grants` accepts `perf_counters` beside `network`.
 - `[fleets.actions] grants` accepts several capabilities, and an action requesting several is
   admitted only to fleets granting all of them.
 
