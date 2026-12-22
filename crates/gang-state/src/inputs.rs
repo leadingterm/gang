@@ -73,11 +73,13 @@ pub struct ActionsSample {
 pub enum Counting {
     /// None stands: a read of the scheduler failed after the sample was taken.
     Withdrawn,
-    /// A build that waits has its count, which is a fact. A build without one may still have
-    /// streams on the controller this one replaced, so nothing says that it waits on nothing.
-    Attached,
-    /// Every build's count stands, a build without a row waiting on nothing.
-    Complete,
+    /// A build that waits has its count, which is a fact. A build without one waits on nothing
+    /// only when it was last active at or before `idle_before`; with no time, nothing is said
+    /// about it.
+    Standing {
+        /// The latest last activity that proves a build without a count idle.
+        idle_before: Option<Timestamp>,
+    },
 }
 
 impl ActionsSample {
@@ -90,9 +92,9 @@ impl ActionsSample {
         }
         match self.counting {
             Counting::Withdrawn => None,
-            Counting::Attached | Counting::Complete => Some(WaitingCounts {
+            Counting::Standing { idle_before } => Some(WaitingCounts {
                 rows: &self.view.waiting,
-                complete: self.counting == Counting::Complete,
+                idle_before,
             }),
         }
     }

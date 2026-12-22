@@ -13,8 +13,6 @@ use crate::{BuildFilter, record::Record};
 pub struct Builds {
     config: BuildsConfig,
     records: HashMap<BuildKey, Record>,
-    /// The builds that waited in the latest actions sample, sorted: eviction takes them last.
-    waiting: Vec<BuildId>,
 }
 
 impl Builds {
@@ -24,17 +22,18 @@ impl Builds {
         Self {
             config: config.clone(),
             records: HashMap::with_capacity(config.max_live.get()),
-            waiting: Vec::new(),
         }
     }
 
-    /// Replaces the builds that wait with those of `sample`, which [`Builds::get`],
-    /// [`Builds::list`] and [`Builds::fill_recent`] report counts from: a build with a client
-    /// stream attached to an action keeps its row until the stream detaches, whatever the
-    /// retention.
-    pub fn hold_waiting(&mut self, sample: &[BuildWaiting]) {
-        self.waiting.clear();
-        self.waiting.extend(sample.iter().map(|row| row.build));
+    /// Marks the builds of `waiting`, the actions sample taken at `at`, active at `at`: a build
+    /// with a client stream attached to an action is not idle, so it keeps its row, reads
+    /// active and is evicted after the idle ones. A build that has no record stays without.
+    pub fn keep_active(&mut self, at: Timestamp, waiting: &[BuildWaiting]) {
+        for record in self.records.values_mut() {
+            if find(waiting, record.id).is_some() {
+                record.touch(at);
+            }
+        }
     }
 
     fn record(&mut self, at: Timestamp, key: &BuildKey) -> &mut Record {
@@ -43,13 +42,7 @@ impl Builds {
             && let Some(oldest) = self
                 .records
                 .iter()
-                .min_by_key(|(_, record)| {
-                    (
-                        self.waiting.binary_search(&record.id).is_ok(),
-                        record.build.last_active_time,
-                        record.id,
-                    )
-                })
+                .min_by_key(|(_, record)| (record.build.last_active_time, record.id))
                 .map(|(key, _)| key.clone())
         {
             self.records.remove(&oldest);
@@ -86,7 +79,7 @@ impl Builds {
         let record = self.records.values().find(|record| record.id == id)?;
         let mut build = record.view();
         build.state = self.state(build.last_active_time, now);
-        build.waiting = waiting_of(waiting, id);
+        build.waiting = waiting_of(waiting, id, build.last_active_time);
         Some(build)
     }
 
@@ -142,8 +135,8 @@ impl Builds {
         (builds, more)
     }
 
-    /// Overwrites `into` with the basic views of the builds active since `since`, and of those
-    /// that wait in `waiting`, ordered by name, reusing row buffers.
+    /// Overwrites `into` with the basic views of the builds active since `since`, ordered by
+    /// name, reusing row buffers.
     pub fn fill_recent(
         &self,
         since: Timestamp,
@@ -152,10 +145,11 @@ impl Builds {
         into: &mut Vec<Build>,
     ) {
         let mut len = 0;
-        for record in self.records.values().filter(|record| {
-            record.build.last_active_time >= since
-                || waiting.is_some_and(|counts| find(counts.rows, record.id).is_some())
-        }) {
+        for record in self
+            .records
+            .values()
+            .filter(|record| record.build.last_active_time >= since)
+        {
             if len == into.len() {
                 into.push(Build::default());
             }
@@ -193,7 +187,7 @@ impl Builds {
         to.last_active_time = from.last_active_time;
         to.usage.clone_from(&from.usage);
         to.unrecorded = from.unrecorded;
-        to.waiting = waiting_of(waiting, record.id);
+        to.waiting = waiting_of(waiting, record.id, from.last_active_time);
         to.mnemonics.clear();
         to.other_mnemonics = None;
         to.missed_targets.clear();
@@ -207,15 +201,22 @@ fn find(sample: &[BuildWaiting], id: BuildId) -> Option<&BuildWaiting> {
     Some(&sample[index])
 }
 
-/// What `id` waits on according to `counts`: its row, else nothing when the counts are complete,
-/// else unknown.
-fn waiting_of(counts: Option<WaitingCounts<'_>>, id: BuildId) -> Option<Waiting> {
+/// What `id` waits on according to `counts`: its row; else nothing when the counts say that a
+/// build last active at `last_active` is idle; else unknown.
+fn waiting_of(
+    counts: Option<WaitingCounts<'_>>,
+    id: BuildId,
+    last_active: Timestamp,
+) -> Option<Waiting> {
     let counts = counts?;
     match find(counts.rows, id) {
         Some(row) => Some(Waiting {
             queued: row.queued,
             running: row.running,
         }),
-        None => counts.complete.then(Waiting::default),
+        None => counts
+            .idle_before
+            .is_some_and(|before| last_active <= before)
+            .then(Waiting::default),
     }
 }

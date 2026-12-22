@@ -52,12 +52,27 @@ fn refresher_of<'a>(
         scheduler,
         clock,
         cache,
-        Settling {
-            leading,
-            period: Duration::ZERO,
-        },
+        settling(&leading, Duration::ZERO, Duration::ZERO),
         BuildsCell::new(&BuildsConfig::default()),
     )
+}
+
+fn settling(leading: &Leading, period: Duration, client_return: Duration) -> Settling {
+    Settling {
+        leading: leading.clone(),
+        period,
+        client_return,
+    }
+}
+
+/// The counting of a settled controller's sample taken at `at`, whose clients have `back` to
+/// return.
+fn standing_at(at: Timestamp, back: Duration) -> Counting {
+    Counting::Standing {
+        idle_before: Some(Timestamp::from_unix_millis(
+            at.as_unix_millis() - u64::try_from(back.as_millis()).expect("small"),
+        )),
+    }
 }
 
 fn settling_refresher<'a>(
@@ -230,7 +245,10 @@ async fn a_failed_refresh_withdraws_the_counts_of_the_sample_it_keeps() {
 
     alongside(refresher.run(), async {
         calls.reached(1).await;
-        assert_eq!(counting(&cache), Some(Counting::Complete));
+        assert_eq!(
+            counting(&cache),
+            Some(standing_at(clock.wall(), Duration::ZERO))
+        );
 
         scheduler.fail_actions(true);
         clock.advance(INTERVAL);
@@ -249,13 +267,17 @@ async fn a_failed_refresh_withdraws_the_counts_of_the_sample_it_keeps() {
         scheduler.fail_actions(false);
         clock.advance(INTERVAL);
         calls.reached(3).await;
-        assert_eq!(counting(&cache), Some(Counting::Complete));
+        assert_eq!(
+            counting(&cache),
+            Some(standing_at(clock.wall(), Duration::ZERO))
+        );
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_sample_is_complete_only_once_the_controller_has_led_for_the_settling_period() {
+async fn a_sample_says_a_build_waits_on_nothing_only_once_the_controller_has_led_for_the_settling_period()
+ {
     let clock = start_clock();
     let scheduler = FakeScheduler::new().expect("the scheduler fake builds");
     scheduler.set_actions(view_of(&["a"]));
@@ -266,10 +288,7 @@ async fn a_sample_is_complete_only_once_the_controller_has_led_for_the_settling_
         &scheduler,
         &clock,
         &cache,
-        Settling {
-            leading: leading.clone(),
-            period: Duration::from_secs(3),
-        },
+        settling(&leading, Duration::from_secs(3), Duration::from_secs(2)),
         BuildsCell::new(&BuildsConfig::default()),
     );
 
@@ -277,7 +296,7 @@ async fn a_sample_is_complete_only_once_the_controller_has_led_for_the_settling_
         calls.reached(1).await;
         assert_eq!(
             counting(&cache),
-            Some(Counting::Attached),
+            Some(Counting::Standing { idle_before: None }),
             "a controller that does not lead"
         );
 
@@ -286,7 +305,7 @@ async fn a_sample_is_complete_only_once_the_controller_has_led_for_the_settling_
         calls.reached(2).await;
         assert_eq!(
             counting(&cache),
-            Some(Counting::Attached),
+            Some(Counting::Standing { idle_before: None }),
             "led for 1 s of 3 s"
         );
 
@@ -294,7 +313,7 @@ async fn a_sample_is_complete_only_once_the_controller_has_led_for_the_settling_
         calls.reached(3).await;
         assert_eq!(
             counting(&cache),
-            Some(Counting::Attached),
+            Some(Counting::Standing { idle_before: None }),
             "led for 2 s of 3 s"
         );
 
@@ -302,15 +321,15 @@ async fn a_sample_is_complete_only_once_the_controller_has_led_for_the_settling_
         calls.reached(4).await;
         assert_eq!(
             counting(&cache),
-            Some(Counting::Complete),
-            "led for the whole period"
+            Some(standing_at(clock.wall(), Duration::from_secs(2))),
+            "led for the whole period, so a build idle for 2 s waits on nothing"
         );
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_refresh_tells_the_builds_store_which_builds_wait() {
+async fn a_refresh_marks_the_builds_that_wait_active() {
     use gang_spi::{CallOutcome, Observation, Rpc};
 
     let clock = start_clock();
@@ -361,10 +380,7 @@ async fn a_refresh_tells_the_builds_store_which_builds_wait() {
         &scheduler,
         &clock,
         &cache,
-        Settling {
-            leading,
-            period: Duration::ZERO,
-        },
+        settling(&leading, Duration::ZERO, Duration::ZERO),
         builds.clone(),
     );
 
@@ -417,8 +433,7 @@ async fn across_a_takeover_a_build_reads_unknown_then_queued_and_neither_only_on
         &scheduler,
         &clock,
         &builds,
-        &leading,
-        Duration::from_secs(25),
+        settling(&leading, Duration::from_secs(25), Duration::from_secs(5)),
     );
     let fleets = crate::test_support::fleets();
     let (queued, idle) = (observation("queued"), observation("idle"));
@@ -474,6 +489,267 @@ async fn across_a_takeover_a_build_reads_unknown_then_queued_and_neither_only_on
         calls.reached(4).await;
         assert_eq!(status_of(&mut publisher, &idle), BuildStatus::Neither);
         assert_eq!(status_of(&mut publisher, &queued), BuildStatus::Queued);
+    })
+    .await;
+}
+
+/// What the scheduler gives a client to come back after its last stream on an action dropped.
+const CLIENT_RETURN: Duration = Duration::from_secs(25);
+
+/// The scheduler's totals when each build of `rows` waits on `queued` queued and `running`
+/// running actions.
+fn waiting_view(rows: &[(&gang_spi::Observation, u32, u32)]) -> ActionsView {
+    let mut waiting: Vec<BuildWaiting> = rows
+        .iter()
+        .map(|(build, queued, running)| BuildWaiting {
+            build: build.origin().build.id(),
+            queued: *queued,
+            running: *running,
+        })
+        .collect();
+    waiting.sort_by_key(|row| row.build);
+    ActionsView {
+        waiting,
+        ..ActionsView::default()
+    }
+}
+
+async fn started_dashboard(
+    config: gang_config::DashboardConfig,
+    clock: &Arc<TestClock>,
+) -> crate::dashboard::Dashboard {
+    crate::dashboard::Dashboard::start(
+        config,
+        "test".to_owned(),
+        Duration::from_secs(1),
+        0,
+        clock,
+        &gang_testkit::FakeRepository::default(),
+    )
+    .await
+    .expect("the dashboard starts")
+}
+
+/// Publishes one pass and returns the state the viewers read.
+fn published(
+    dashboard: &crate::dashboard::Dashboard,
+    publisher: &mut crate::publish::StatePublisher,
+    clock: &Arc<TestClock>,
+) -> gang_wire::State {
+    publisher.publish(
+        clock.wall(),
+        gang_state::PassStatus::Skipped {
+            reason: gang_wire::SkipReason::SchedulerUnavailable,
+            error: None,
+        },
+        &[],
+        crate::test_support::fleets().catalog(),
+        &[],
+    );
+    let bytes = dashboard.api().hub.state_json().expect("the state encodes");
+    serde_json::from_slice(&bytes).expect("the state parses")
+}
+
+fn status_of(
+    state: &gang_wire::State,
+    build: &gang_spi::Observation,
+    clock: &Arc<TestClock>,
+) -> gang_wire::BuildStatus {
+    state.build_status(
+        &format!("builds/{}", build.origin().build.id()),
+        clock.wall(),
+    )
+}
+
+/// A build whose last stream on an action dropped is not idle: the scheduler keeps the action
+/// for `client_action_timeout`, so Bazel can still come back with `WaitExecution`.
+#[tokio::test]
+async fn a_build_whose_only_stream_dropped_is_unknown_until_the_client_has_had_time_to_return() {
+    use crate::api_builds_tests::observation;
+    use gang_state::CacheBaseline;
+    use gang_wire::BuildStatus;
+
+    let clock = start_clock();
+    let dashboard = started_dashboard(gang_config::DashboardConfig::default(), &clock).await;
+    let (builds, sink, _observations) = BuildsCell::channel(&BuildsConfig::default());
+    let mut publisher = dashboard.publisher(builds.clone(), sink, CacheBaseline::default());
+    let scheduler = FakeScheduler::new().expect("the scheduler fake builds");
+    let calls = scheduler.actions_calls();
+    let leading = Leading::default();
+    leading.set(clock.wall());
+    let refresher = dashboard.refresher(
+        &scheduler,
+        &clock,
+        &builds,
+        settling(&leading, Duration::ZERO, CLIENT_RETURN),
+    );
+    let build = observation("drops");
+    builds.observe(clock.wall(), &build);
+    scheduler.set_actions(waiting_view(&[(&build, 0, 1)]));
+
+    alongside(refresher.run(), async {
+        calls.reached(1).await;
+        let state = published(&dashboard, &mut publisher, &clock);
+        assert_eq!(status_of(&state, &build, &clock), BuildStatus::Executing);
+
+        // Every stream of the build drops while its action keeps running: the sample has no
+        // row for it, and that proves nothing until the client has had time to come back.
+        scheduler.set_actions(waiting_view(&[]));
+        for (call, elapsed) in [(2, 10), (3, 20)] {
+            clock.advance(Duration::from_secs(10));
+            calls.reached(call).await;
+            let state = published(&dashboard, &mut publisher, &clock);
+            assert_eq!(
+                status_of(&state, &build, &clock),
+                BuildStatus::Unknown,
+                "{elapsed} s after the last stream"
+            );
+        }
+
+        clock.advance(Duration::from_secs(10));
+        calls.reached(4).await;
+        let state = published(&dashboard, &mut publisher, &clock);
+        assert_eq!(
+            status_of(&state, &build, &clock),
+            BuildStatus::Neither,
+            "30 s after the last stream, past the {CLIENT_RETURN:?} a client has to return"
+        );
+    })
+    .await;
+}
+
+/// The same for a build that only joined an action while its first submitter stays attached:
+/// the action still has a watcher, so a flag on actions without one would not see it.
+#[tokio::test]
+async fn a_joined_build_whose_stream_dropped_is_unknown_while_the_first_submitter_stays() {
+    use crate::api_builds_tests::observation;
+    use gang_state::CacheBaseline;
+    use gang_wire::BuildStatus;
+
+    let clock = start_clock();
+    let dashboard = started_dashboard(gang_config::DashboardConfig::default(), &clock).await;
+    let (builds, sink, _observations) = BuildsCell::channel(&BuildsConfig::default());
+    let mut publisher = dashboard.publisher(builds.clone(), sink, CacheBaseline::default());
+    let scheduler = FakeScheduler::new().expect("the scheduler fake builds");
+    let calls = scheduler.actions_calls();
+    let leading = Leading::default();
+    leading.set(clock.wall());
+    let refresher = dashboard.refresher(
+        &scheduler,
+        &clock,
+        &builds,
+        settling(&leading, Duration::ZERO, CLIENT_RETURN),
+    );
+    let (submitter, joiner) = (observation("submitter"), observation("joiner"));
+    builds.observe(clock.wall(), &submitter);
+    builds.observe(clock.wall(), &joiner);
+    scheduler.set_actions(waiting_view(&[(&submitter, 0, 1), (&joiner, 0, 1)]));
+
+    alongside(refresher.run(), async {
+        calls.reached(1).await;
+        let state = published(&dashboard, &mut publisher, &clock);
+        assert_eq!(status_of(&state, &joiner, &clock), BuildStatus::Executing);
+
+        scheduler.set_actions(waiting_view(&[(&submitter, 0, 1)]));
+        for call in [2, 3] {
+            clock.advance(Duration::from_secs(10));
+            calls.reached(call).await;
+            let state = published(&dashboard, &mut publisher, &clock);
+            assert_eq!(status_of(&state, &joiner, &clock), BuildStatus::Unknown);
+            assert_eq!(
+                status_of(&state, &submitter, &clock),
+                BuildStatus::Executing
+            );
+        }
+
+        clock.advance(Duration::from_secs(10));
+        calls.reached(4).await;
+        let state = published(&dashboard, &mut publisher, &clock);
+        assert_eq!(status_of(&state, &joiner, &clock), BuildStatus::Neither);
+        assert_eq!(
+            status_of(&state, &submitter, &clock),
+            BuildStatus::Executing
+        );
+    })
+    .await;
+}
+
+/// A build that only waits is active, however long: it keeps its row, reads ACTIVE and is the
+/// last the store evicts.
+#[tokio::test]
+async fn a_build_that_only_waits_stays_in_the_state_active_and_is_evicted_after_idle_ones() {
+    use crate::api_builds_tests::observation;
+    use gang_state::CacheBaseline;
+    use gang_wire::{BuildState, BuildStatus};
+
+    let clock = start_clock();
+    // A one-minute window, builds idle after 30 s, room for two.
+    let dashboard = started_dashboard(
+        gang_config::DashboardConfig {
+            history_window: NonZeroDuration::from_secs(60),
+            ..gang_config::DashboardConfig::default()
+        },
+        &clock,
+    )
+    .await;
+    let (builds, sink, _observations) = BuildsCell::channel(&BuildsConfig {
+        idle_after: NonZeroDuration::from_secs(30),
+        max_live: std::num::NonZeroUsize::MIN.saturating_add(1),
+        ..BuildsConfig::default()
+    });
+    let mut publisher = dashboard.publisher(builds.clone(), sink, CacheBaseline::default());
+    let scheduler = FakeScheduler::new().expect("the scheduler fake builds");
+    let calls = scheduler.actions_calls();
+    let leading = Leading::default();
+    leading.set(clock.wall());
+    let refresher = dashboard.refresher(
+        &scheduler,
+        &clock,
+        &builds,
+        settling(&leading, Duration::ZERO, CLIENT_RETURN),
+    );
+    let (queued, idle, newcomer) = (
+        observation("queued"),
+        observation("idle"),
+        observation("newcomer"),
+    );
+    builds.observe(clock.wall(), &queued);
+    builds.observe(clock.wall(), &idle);
+    scheduler.set_actions(waiting_view(&[(&queued, 1, 0)]));
+
+    alongside(refresher.run(), async {
+        calls.reached(1).await;
+        for call in 2..=13 {
+            clock.advance(Duration::from_secs(10));
+            calls.reached(call).await;
+        }
+        // 120 s: twice the window and four times `idle_after` without a call of the build.
+        let state = published(&dashboard, &mut publisher, &clock);
+        let name = format!("builds/{}", queued.origin().build.id());
+        let row = state
+            .builds
+            .iter()
+            .find(|build| build.name == name)
+            .expect("a build that waits stays in the state");
+        assert_eq!(row.state, BuildState::Active);
+        assert_eq!(status_of(&state, &queued, &clock), BuildStatus::Queued);
+        assert!(
+            state
+                .builds
+                .iter()
+                .all(|build| build.name != format!("builds/{}", idle.origin().build.id())),
+            "the idle build left the window"
+        );
+
+        builds.observe(clock.wall(), &newcomer);
+        let kept = |build: &gang_spi::Observation| {
+            builds
+                .read(|builds| builds.get(build.origin().build.id(), clock.wall(), None))
+                .is_some()
+        };
+        assert!(kept(&queued), "the build that waits outlives the idle one");
+        assert!(!kept(&idle));
+        assert!(kept(&newcomer));
     })
     .await;
 }

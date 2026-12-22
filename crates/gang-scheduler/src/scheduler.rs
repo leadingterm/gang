@@ -7969,6 +7969,7 @@ mod tests {
             (view.running.len(), view.queued.len())
         };
         assert_eq!(listed(&sched), (1, 0));
+        assert_eq!(waiting(&sched), [row(build(), 0, 1)]);
 
         // A keepalive at t=10 s moves the deadline to t=20 s: nothing happens at t=15 s.
         sched.on_worker(
@@ -8001,6 +8002,26 @@ mod tests {
             sched.operations().get(op).expect("op").stage,
             OperationStage::Queued
         );
+        assert_eq!(
+            waiting(&sched),
+            [row(build(), 1, 0)],
+            "the requeued action is one the build still waits on, now queued"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_action_is_not_waited_on() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let key = sched
+            .execute(now(1), exec_req("operations/a", b"a", 100), &mut out)
+            .expect("queued");
+        assert_eq!(waiting(&sched), [row(build(), 1, 0)]);
+
+        sched.cancel(now(2), key, &mut out);
+
+        assert!(waiting(&sched).is_empty());
     }
 
     #[test]

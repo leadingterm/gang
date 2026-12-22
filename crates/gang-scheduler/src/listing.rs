@@ -4,6 +4,11 @@
 //! sorting, and running operations from [`Attempts`] ordered by operation name. A running operation
 //! stays listed until its worker reports `Completed`, outputs uploaded, although the worker's own
 //! count of running actions stops at `Executed`, when CPU and memory are released.
+//!
+//! The totals per build are not bounded by the limits: they walk every operation, so one pass
+//! costs `O(operations)` on top of the listing. They are totalled in the pass rather than kept
+//! at every attach, detach and stage change, which would be a second bookkeeping of the facts
+//! the operations already hold.
 
 use gang_spi::{
     ActionInfo, ActionsView, BuildWaiting, ListingLimits, QueuedActionView, RunningActionView,

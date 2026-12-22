@@ -142,16 +142,15 @@ impl Dashboard {
     }
 
     /// The refresher that stores the scheduler's actions in the cache at the detail interval and
-    /// tells `builds` which builds wait. Its samples count the builds' streams once `leading` has
-    /// led for `settle`.
+    /// tells `builds` which builds wait. Its samples count the builds' streams as `settling`
+    /// allows.
     #[must_use]
     pub(crate) fn refresher<'a, S: SchedulerPort, C: Clock>(
         &self,
         scheduler: &'a S,
         clock: &'a C,
         builds: &BuildsCell,
-        leading: &Leading,
-        settle: Duration,
+        settling: Settling,
     ) -> ActionsRefresher<'a, S, C> {
         ActionsRefresher::new(
             scheduler,
@@ -162,10 +161,7 @@ impl Dashboard {
                 queued: self.config.max_listed_queued,
             },
             self.config.detail_interval,
-            Settling {
-                leading: leading.clone(),
-                period: settle,
-            },
+            settling,
             builds.clone(),
         )
     }

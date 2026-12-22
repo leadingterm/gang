@@ -363,7 +363,7 @@ fn sample(
             }],
             ..gang_spi::ActionsView::default()
         },
-        counting: Counting::Complete,
+        counting: Counting::Withdrawn,
     }
 }
 
@@ -412,7 +412,9 @@ async fn builds_carry_the_counts_of_the_latest_sample_only_while_they_stand() {
 
     // A complete sample: the build that waits has its counts, the other a measured zero, in the
     // list and in the full view.
-    take_sample(Counting::Complete);
+    take_sample(Counting::Standing {
+        idle_before: Some(clock.wall()),
+    });
     assert_eq!(
         waiting_by_invocation(&api).await,
         [
@@ -430,7 +432,7 @@ async fn builds_carry_the_counts_of_the_latest_sample_only_while_they_stand() {
     );
 
     // A controller that has not settled counts only the build that waits.
-    take_sample(Counting::Attached);
+    take_sample(Counting::Standing { idle_before: None });
     assert_eq!(
         waiting_by_invocation(&api).await,
         [
@@ -446,7 +448,9 @@ async fn builds_carry_the_counts_of_the_latest_sample_only_while_they_stand() {
     assert_eq!(full_waiting(&api, waits.origin().build.id()).await, None);
 
     // A complete sample stands for `stale_after` and no longer.
-    take_sample(Counting::Complete);
+    take_sample(Counting::Standing {
+        idle_before: Some(clock.wall()),
+    });
     clock.advance(stale_after);
     assert_eq!(waiting_by_invocation(&api).await[1].1, waiting(2, 1));
     clock.advance(Duration::from_millis(1));

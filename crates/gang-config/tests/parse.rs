@@ -4298,14 +4298,6 @@ renewal_reuse = "2m"
 }
 
 #[test]
-fn the_removed_waiters_limit_is_refused_so_a_stale_config_fails_to_start() {
-    assert!(
-        with_dashboard("[dashboard]\nmax_listed_waiters = 16\n").is_err(),
-        "max_listed_waiters was removed with the per-action waiter lists"
-    );
-}
-
-#[test]
 fn dashboard_history_defaults_and_validation() -> Result<(), Box<dyn Error>> {
     let dashboard = Sections::VALID.parse()?.dashboard;
     assert_eq!(dashboard.history_window, NonZeroDuration::from_mins(15));

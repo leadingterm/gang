@@ -132,7 +132,7 @@ fn sample(
     queued: Vec<QueuedActionView>,
 ) -> ActionsSample {
     ActionsSample {
-        counting: Counting::Complete,
+        counting: Counting::Standing { idle_before: None },
         at: ts(at),
         view: ActionsView {
             running,

@@ -1238,7 +1238,11 @@ pub enum BuildStatus {
     Executing,
     /// No running action has, and a queued action has: the build waits for capacity.
     Queued,
-    /// No queued or running action has a stream of the build attached.
+    /// No stream of the build was attached to a queued or running action at the sample time,
+    /// and Gang saw nothing from the build for as long as the scheduler keeps an action for a
+    /// client to return. This is not proof of a hang: a build that analyses, or runs local
+    /// actions, for longer reads the same, so a consumer needs its own evidence that the build
+    /// makes no progress.
     Neither,
     /// The frame cannot say: it has no actions sample, the sample is stale, the build has no row
     /// or its row carries no count.
@@ -1246,9 +1250,13 @@ pub enum BuildStatus {
 }
 
 impl State {
-    /// What `build` (`builds/{id}`) waits on at `now` on the server's clock, by the rule
-    /// documented under "What a build waits on". `Neither` holds as of the actions sample, so it is
-    /// as old as `actions.sampleTime`.
+    /// What `build` (`builds/{id}`) waits on at `now`, by the rule documented under "What a build
+    /// waits on". `Neither` holds as of the actions sample, so it is as old as
+    /// `actions.sampleTime`.
+    ///
+    /// `now` is on the server's clock. A client that reads `GET /v1/state` once passes the
+    /// state's own `update_time`; one that follows the stream passes its own clock, and one that
+    /// runs behind sees a stale frame as fresh for as long as it is behind.
     #[must_use]
     pub fn build_status(&self, build: &str, now: Timestamp) -> BuildStatus {
         let Some(actions) = &self.actions else {

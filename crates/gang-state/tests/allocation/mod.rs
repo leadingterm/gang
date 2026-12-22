@@ -253,7 +253,7 @@ fn actions_sample() -> Result<ActionsSample, Box<dyn Error>> {
         });
     }
     Ok(ActionsSample {
-        counting: Counting::Complete,
+        counting: Counting::Standing { idle_before: None },
         at: ts(WALL_MILLIS),
         view: ActionsView {
             running,

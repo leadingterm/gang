@@ -50,26 +50,49 @@ impl ActionsCache {
     }
 }
 
-/// When a controller's sample can say that a build waits on nothing: once it has led for
-/// `period`. A build's streams may stay attached to the controller it replaced until that
-/// controller's drain ends, which `period` bounds, so before then an absent stream proves
-/// nothing, while a stream that is attached still proves that the build waits.
+/// When a sample can say that a build waits on nothing.
+///
+/// Two things keep a stream out of a sample: it is attached to the controller this one
+/// replaced, or it dropped and its client has yet to come back. The first ends `period` after
+/// this controller began leading: the one it replaced drains for at most that long once it
+/// learns that it lost the lease, which can be later than this controller's start when it is cut
+/// off from the lease store, so the bound is not proved. The second ends `client_return` after
+/// the build's last activity, the time the scheduler keeps an action without a client.
+#[derive(Clone)]
 pub(crate) struct Settling {
     pub(crate) leading: Leading,
     pub(crate) period: Duration,
+    pub(crate) client_return: Duration,
 }
 
 impl Settling {
+    /// The rule of a controller that leads once `leading` says so, whose replaced controller
+    /// drains for at most `period` and whose clients have `client_return` to come back.
+    pub(crate) fn new(
+        leading: &Leading,
+        period: NonZeroDuration,
+        client_return: NonZeroDuration,
+    ) -> Self {
+        Self {
+            leading: leading.clone(),
+            period: period.get(),
+            client_return: client_return.get(),
+        }
+    }
+
+    /// The counting of a sample taken at `at`.
     fn counting_at(&self, at: Timestamp) -> Counting {
         let settled = self
             .leading
             .start()
             .is_some_and(|start| at.saturating_duration_since(start) >= self.period);
-        if settled {
-            Counting::Complete
-        } else {
-            Counting::Attached
-        }
+        let idle_before = settled.then(|| {
+            Timestamp::from_unix_millis(
+                at.as_unix_millis()
+                    .saturating_sub(gang_clock::millis_of(self.client_return)),
+            )
+        });
+        Counting::Standing { idle_before }
     }
 }
 
@@ -90,7 +113,7 @@ pub(crate) struct ActionsRefresher<'a, S, C> {
 
 impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
     /// A refresher that asks `scheduler` for the actions within `limits` every `interval`, and
-    /// stores each answer in `cache`, counting the builds' streams once `settling` allows it.
+    /// stores each answer in `cache`, counting the builds' streams as `settling` allows.
     #[must_use]
     pub(crate) fn new(
         scheduler: &'a S,
@@ -112,7 +135,7 @@ impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
             scratch: ActionsSample {
                 at: clock.wall(),
                 view: ActionsView::default(),
-                counting: Counting::Attached,
+                counting: Counting::Withdrawn,
             },
         }
     }
@@ -135,7 +158,7 @@ impl<'a, S: SchedulerPort, C: Clock> ActionsRefresher<'a, S, C> {
         {
             Ok(()) => {
                 let at = self.clock.wall();
-                self.builds.hold_waiting(&self.scratch.view.waiting);
+                self.builds.keep_active(at, &self.scratch.view.waiting);
                 self.cache
                     .install(&mut self.scratch, at, self.settling.counting_at(at));
             }

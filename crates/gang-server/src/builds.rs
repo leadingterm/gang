@@ -30,9 +30,13 @@ impl BuildsCell {
         read(&self.0.lock())
     }
 
-    /// Names the builds that wait in the latest actions sample, which the store evicts last.
-    pub(crate) fn hold_waiting(&self, sample: &[gang_spi::BuildWaiting]) {
-        self.0.lock().hold_waiting(sample);
+    /// Marks the builds that wait in the actions sample taken at `at` active at `at`.
+    pub(crate) fn keep_active(
+        &self,
+        at: gang_clock::Timestamp,
+        waiting: &[gang_spi::BuildWaiting],
+    ) {
+        self.0.lock().keep_active(at, waiting);
     }
 
     /// Folds a fixture observation at an explicit time.

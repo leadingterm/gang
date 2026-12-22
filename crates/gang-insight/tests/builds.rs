@@ -740,90 +740,93 @@ fn sorted(mut rows: Vec<BuildWaiting>) -> Vec<BuildWaiting> {
     rows
 }
 
-fn complete(rows: &[BuildWaiting]) -> WaitingCounts<'_> {
-    WaitingCounts {
-        rows,
-        complete: true,
-    }
-}
-
-fn partial(rows: &[BuildWaiting]) -> WaitingCounts<'_> {
-    WaitingCounts {
-        rows,
-        complete: false,
-    }
+fn counts(rows: &[BuildWaiting], idle_before: Option<Timestamp>) -> WaitingCounts<'_> {
+    WaitingCounts { rows, idle_before }
 }
 
 #[test]
-fn counts_come_from_the_sample_and_are_absent_without_one() {
+fn counts_come_from_the_sample_and_idle_builds_wait_on_nothing() {
     let mut builds = Builds::new(&BuildsConfig::default());
     let waits = origin("alice", "waits").unwrap();
-    let idle = origin("alice", "idle").unwrap();
-    builds.observe(time(1), &call(&waits, Rpc::Execute, CallOutcome::Ok));
-    builds.observe(time(1), &call(&idle, Rpc::Execute, CallOutcome::Ok));
+    let quiet = origin("alice", "quiet").unwrap();
+    builds.observe(time(1_000), &call(&waits, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(1_000), &call(&quiet, Rpc::Execute, CallOutcome::Ok));
     let rows = sorted(vec![waiting_row(&waits, 2, 1)]);
 
-    let get = |o: &Origin, counts| builds.get(o.build.id(), time(2), counts).unwrap().waiting;
-    assert_eq!(get(&waits, None), None, "no sample, no counts");
-    assert_eq!(get(&idle, None), None);
+    let get = |o: &Origin, counts| {
+        builds
+            .get(o.build.id(), time(9_000), counts)
+            .unwrap()
+            .waiting
+    };
     let counted = Some(Waiting {
         queued: 2,
         running: 1,
     });
-    assert_eq!(get(&waits, Some(complete(&rows))), counted);
+    assert_eq!(get(&waits, None), None, "no sample, no counts");
+    assert_eq!(get(&quiet, None), None);
+    assert_eq!(get(&waits, Some(counts(&rows, None))), counted);
     assert_eq!(
-        get(&idle, Some(complete(&rows))),
-        Some(Waiting::default()),
-        "a build a complete sample does not name measured zero"
+        get(&quiet, Some(counts(&rows, None))),
+        None,
+        "with no idle time a build without a count is unknown"
     );
     assert_eq!(
-        get(&waits, Some(partial(&rows))),
+        get(&quiet, Some(counts(&rows, Some(time(999))))),
+        None,
+        "a build active after the idle time may still have a client coming back"
+    );
+    assert_eq!(
+        get(&quiet, Some(counts(&rows, Some(time(1_000))))),
+        Some(Waiting::default()),
+        "a build idle since the idle time waits on nothing"
+    );
+    assert_eq!(
+        get(&waits, Some(counts(&rows, Some(time(1_000))))),
         counted,
         "a count that exists stands"
     );
-    assert_eq!(
-        get(&idle, Some(partial(&rows))),
-        None,
-        "without a count, an incomplete sample cannot say that nothing waits"
-    );
 
     let filter = BuildFilter::default();
-    let (listed, _) = builds.list(&filter, time(2), None, usize::MAX, Some(complete(&rows)));
+    let all = Some(counts(&rows, Some(time(1_000))));
+    let (listed, _) = builds.list(&filter, time(9_000), None, usize::MAX, all);
     for row in listed {
         let expected = if row.invocation_id == "waits" { 2 } else { 0 };
         assert_eq!(row.waiting.unwrap().queued, expected, "{}", row.name);
     }
-    let (unvouched, _) = builds.list(&filter, time(2), None, usize::MAX, None);
+    let (unvouched, _) = builds.list(&filter, time(9_000), None, usize::MAX, None);
     assert!(unvouched.iter().all(|row| row.waiting.is_none()));
 }
 
 #[test]
-fn a_waiting_build_keeps_its_row_after_the_recent_window() {
-    let mut builds = Builds::new(&BuildsConfig::default());
+fn a_build_that_waits_is_active_whatever_the_time_since_its_last_call() {
+    let config = BuildsConfig::default();
+    let mut builds = Builds::new(&config);
     let waits = origin("alice", "waits").unwrap();
     let gone = origin("alice", "gone").unwrap();
+    let unseen = origin("alice", "unseen").unwrap();
     builds.observe(time(1), &call(&waits, Rpc::Execute, CallOutcome::Ok));
     builds.observe(time(1), &call(&gone, Rpc::Execute, CallOutcome::Ok));
-    let rows = sorted(vec![waiting_row(&waits, 1, 0)]);
+    let long_after = u64::try_from(config.idle_after.get().as_millis()).unwrap() * 10;
+    let rows = sorted(vec![waiting_row(&waits, 1, 0), waiting_row(&unseen, 1, 0)]);
+
+    builds.keep_active(time(long_after), &rows);
+
+    let get = |o: &Origin| builds.get(o.build.id(), time(long_after), None);
+    let row = get(&waits).unwrap();
+    assert_eq!(row.state, BuildState::Active);
+    assert_eq!(row.last_active_time, time(long_after));
+    assert_eq!(get(&gone).unwrap().state, BuildState::Idle);
+    assert!(get(&unseen).is_none(), "a sample creates no build");
     let mut recent = vec![];
-
-    for counts in [Some(complete(&rows)), Some(partial(&rows))] {
-        builds.fill_recent(time(1_000), time(2_000), counts, &mut recent);
-        assert_eq!(
-            recent
-                .iter()
-                .map(|row| row.invocation_id.as_str())
-                .collect::<Vec<_>>(),
-            ["waits"],
-            "only the build that waits outlives the window"
-        );
-        assert_eq!(recent[0].waiting.unwrap().queued, 1);
-    }
-
-    builds.fill_recent(time(1_000), time(2_000), None, &mut recent);
-    assert!(
-        recent.is_empty(),
-        "without a sample the window alone decides"
+    builds.fill_recent(time(long_after / 2), time(long_after), None, &mut recent);
+    assert_eq!(
+        recent
+            .iter()
+            .map(|row| row.invocation_id.as_str())
+            .collect::<Vec<_>>(),
+        ["waits"],
+        "only the build that waits is inside the window"
     );
 }
 
@@ -835,18 +838,18 @@ fn keep_two() -> BuildsConfig {
 }
 
 #[test]
-fn a_full_store_evicts_waiting_builds_last() {
+fn a_full_store_evicts_the_builds_that_wait_after_the_idle_ones() {
     let mut builds = Builds::new(&keep_two());
     let waits = origin("alice", "waits").unwrap();
     let other = origin("alice", "other").unwrap();
     let newcomer = origin("alice", "newcomer").unwrap();
     builds.observe(time(1), &call(&waits, Rpc::Execute, CallOutcome::Ok));
     builds.observe(time(2), &call(&other, Rpc::Execute, CallOutcome::Ok));
-    builds.hold_waiting(&[waiting_row(&waits, 1, 0)]);
+    builds.keep_active(time(3), &[waiting_row(&waits, 1, 0)]);
 
-    builds.observe(time(3), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(4), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
 
-    let present = |builds: &Builds, o: &Origin| builds.get(o.build.id(), time(4), None).is_some();
+    let present = |builds: &Builds, o: &Origin| builds.get(o.build.id(), time(5), None).is_some();
     assert!(
         present(&builds, &waits),
         "the oldest build waits, so it stays"
@@ -859,45 +862,18 @@ fn a_full_store_evicts_waiting_builds_last() {
 }
 
 #[test]
-fn when_every_build_waits_the_least_recently_active_goes_and_reads_unknown() {
+fn when_every_build_waits_the_least_recently_active_goes() {
     let mut builds = Builds::new(&keep_two());
     let first = origin("alice", "first").unwrap();
     let second = origin("alice", "second").unwrap();
     let newcomer = origin("alice", "newcomer").unwrap();
     builds.observe(time(1), &call(&first, Rpc::Execute, CallOutcome::Ok));
     builds.observe(time(2), &call(&second, Rpc::Execute, CallOutcome::Ok));
-    let rows = sorted(vec![waiting_row(&first, 1, 0), waiting_row(&second, 0, 1)]);
-    builds.hold_waiting(&rows);
+    builds.keep_active(time(3), &[waiting_row(&first, 1, 0)]);
+    builds.keep_active(time(4), &[waiting_row(&second, 0, 1)]);
 
-    builds.observe(time(3), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(time(5), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
 
-    assert!(
-        builds
-            .get(first.build.id(), time(4), Some(complete(&rows)))
-            .is_none()
-    );
-    assert!(
-        builds
-            .get(second.build.id(), time(4), Some(complete(&rows)))
-            .is_some()
-    );
-}
-
-#[test]
-fn a_new_sample_replaces_the_held_builds() {
-    let mut builds = Builds::new(&keep_two());
-    let first = origin("alice", "first").unwrap();
-    let second = origin("alice", "second").unwrap();
-    let newcomer = origin("alice", "newcomer").unwrap();
-    builds.observe(time(1), &call(&first, Rpc::Execute, CallOutcome::Ok));
-    builds.observe(time(2), &call(&second, Rpc::Execute, CallOutcome::Ok));
-    builds.hold_waiting(&[waiting_row(&first, 1, 0)]);
-    builds.hold_waiting(&[]);
-
-    builds.observe(time(3), &call(&newcomer, Rpc::Execute, CallOutcome::Ok));
-
-    assert!(
-        builds.get(first.build.id(), time(4), None).is_none(),
-        "a build that stopped waiting is no longer protected"
-    );
+    assert!(builds.get(first.build.id(), time(6), None).is_none());
+    assert!(builds.get(second.build.id(), time(6), None).is_some());
 }

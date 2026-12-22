@@ -673,9 +673,11 @@ pub struct ActionsView {
 pub struct WaitingCounts<'a> {
     /// The builds that wait, in build order.
     pub rows: &'a [BuildWaiting],
-    /// Whether a build without a row waits on nothing. When not, such a build may still have
-    /// streams that this sample cannot see.
-    pub complete: bool,
+    /// A build without a row that was last active at or before this time waits on nothing: the
+    /// scheduler keeps an action for the time a client has to come back, and the build did not
+    /// in that time. Without a time, such a build may still have streams that the sample cannot
+    /// see, and nothing is said about it.
+    pub idle_before: Option<Timestamp>,
 }
 
 /// The actions one build has a client stream attached to: its own and those it joined.

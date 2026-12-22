@@ -55,8 +55,9 @@ pub struct Build {
     pub unrecorded: u64,
     /// What the build's client streams wait on, as of the latest actions sample (`actions.sampleTime`
     /// in a state frame). Absent when the server cannot vouch for it: no sample yet, a failed or
-    /// stale sample, or, while a controller is new, a build that waits on nothing. Absent says
-    /// nothing; a zero count says that no stream was attached.
+    /// stale sample, or a build without a count that was active within the time the scheduler
+    /// keeps an action for a client to return. Absent says nothing; a zero count says that no
+    /// stream was attached and the build was quiet for that time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
     /// Usage by mnemonic, present in the full view.
