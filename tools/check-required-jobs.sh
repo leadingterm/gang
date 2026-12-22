@@ -46,7 +46,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   def pr_phase($phase; $command):
     require([.steps[]? | select(.name == $phase and (.run // "" | contains($command)) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "PR phase must run bounded validation: " + $phase);
   def artifact_downloads:
-    [.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | [.with.name, .with.pattern, .with["run-id"], .with["github-token"], .with.repository]];
+    [.steps[] | select(.uses == "./.github/actions/download-artifact") | [.with.name, .with.pattern, .with["run-id"], .with["github-token"], .with.repository]];
   def cold: .if == "env.BAZEL_BASELINE_KEY == \u0027\u0027";
   def workspace_seed($name):
     require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(cold and .with.name == $name and .with.path == "${{ runner.temp }}/workspace-working-set.tar.zst" and .with."if-no-files-found" == "error")] | length == 1; "cold workspace seed must publish");
@@ -76,7 +76,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
       | if $callers[$id] != null then e2e_caller($callers[$id]; "github.event_name == '\''merge_group'\''"; ["linux-x86_64-bundle"]) else
       require(scope == (if $id == "macos" then "github.event_name == '\''merge_group'\'' && !github.event.repository.private" else "github.event_name == '\''merge_group'\''" end); "unsafe event scope for " + $id)
       | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "critical job must check out the queue SHA")
-      | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (((.uses // "") | startswith("actions/download-artifact@")) or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
+      | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (.uses == "./.github/actions/download-artifact" or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
       | no_continue end)
   | reduce ($critical - ["linux-x86_64-shards", "linux-arm64-checks", "nix-vm", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades])[] as $id (.; $jobs[$id] | require(deps == []; "unexpected dependency for " + $id))
   | $jobs["linux-workspace-seeds"] | no_continue
@@ -100,7 +100,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | require(.strategy == {"fail-fast":false,"matrix":{"shard":[1,2,3,4]}}; "Nix VM checks must run all four shards")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel")] | length == 0; "Nix VM checks must reuse binaries")
   | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm") | .env] == [{"GANG_X86_64_BINARY":"${{ runner.temp }}/gang-x86_64/gang-x86_64-unknown-linux-musl", "GANG_ACTION_NETWORK_BINARY":"${{ runner.temp }}/action-network/action_network", "GANG_CONTROLLER_BINARY":"${{ runner.temp }}/controller-arm64/gang-aarch64-unknown-linux-musl", "NIX_VM_SHARD":"${{ matrix.shard }}/${{ strategy.job-total }}", "NIX_CHECK_RESULTS":"${{ runner.temp }}/nix-check-results"}]; "Nix VM inputs must use same-run artifacts and all shards")
-  | require([.steps[]? | select(.uses == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
+  | require([.steps[]? | select(.uses == "./.github/actions/download-artifact") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
   | reduce ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle"][] as $id (.;
       $jobs[$id] | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners"))
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")

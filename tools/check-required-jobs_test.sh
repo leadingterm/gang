@@ -164,7 +164,7 @@ reset_fixtures
 yq -i '.jobs.darwin.steps += [{"uses":"./.github/actions/setup-bazel"}]' "$pr_fixture"
 expect failure 'the Darwin PR check needs no Bazel' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
-yq -i '.jobs.darwin.steps += [{"uses":"actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333","with":{"name":"x"}}]' "$pr_fixture"
+yq -i '.jobs.darwin.steps += [{"uses":"./.github/actions/download-artifact","with":{"name":"x"}}]' "$pr_fixture"
 expect failure 'the Darwin PR check restores no seed' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i '.jobs.readiness.needs = ["preflight"]' "$pr_fixture"
@@ -325,7 +325,7 @@ reset_fixtures
 yq -i 'del(.jobs.e2e-bundle.steps[] | select(.uses == "./.github/actions/setup-bazel") | .with."compilation-mode")' "$pr_fixture"
 expect failure 'the e2e bundle must name its compilation mode' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
-yq -i '.jobs.e2e-bundle.steps += [{"uses":"actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333","with":{"name":"x"}}]' "$pr_fixture"
+yq -i '.jobs.e2e-bundle.steps += [{"uses":"./.github/actions/download-artifact","with":{"name":"x"}}]' "$pr_fixture"
 expect failure 'the e2e bundle restores no seed' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i 'del(.jobs.binary.outputs)' "$pr_fixture"

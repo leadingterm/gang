@@ -123,7 +123,8 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           kvm: ${{ matrix.arch == 'x86_64' }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-${{ matrix.arch }}-unknown-linux-musl
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-${{ matrix.arch }}-unknown-linux-musl
           path: staged
@@ -176,7 +177,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-aarch64-unknown-linux-musl
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-aarch64-unknown-linux-musl
           path: staged
@@ -227,7 +229,8 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           kvm: ${{ matrix.kind == 'x86_64' }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-${{ matrix.arch }}-unknown-linux-musl
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-${{ matrix.arch }}-unknown-linux-musl
           path: staged
@@ -267,7 +270,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-nix
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-aarch64-unknown-linux-musl
+        uses: ./.github/actions/download-artifact
         if: env.BACKFILL != 'true'
         with:
           name: gang-aarch64-unknown-linux-musl
@@ -289,7 +293,8 @@ jobs:
             --cert-identity "https://github.com/$GH_REPO/.github/workflows/release.yml@refs/tags/$TAG" \
             --cert-oidc-issuer https://token.actions.githubusercontent.com --source-ref "refs/tags/$TAG"
       - run: chmod +x staged/gang-aarch64-unknown-linux-musl
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download image-*
+        uses: ./.github/actions/download-artifact
         if: env.PUBLISH == 'true'
         with:
           pattern: image-*
@@ -356,7 +361,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-aarch64-unknown-linux-musl
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-aarch64-unknown-linux-musl
           path: staged
@@ -394,27 +400,32 @@ jobs:
           path: .source
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download the release artifacts
+        uses: ./.github/actions/download-artifact
         with:
           artifact-ids: ${{ needs.locate.outputs.release-artifact-ids }}
           path: dist
           merge-multiple: true
           run-id: ${{ needs.locate.outputs.run-id }}
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-aarch64-apple-darwin
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-aarch64-apple-darwin
           path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download image-*
+        uses: ./.github/actions/download-artifact
         with:
           pattern: image-*
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-amis
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-amis
           path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download gang-controller
+        uses: ./.github/actions/download-artifact
         with:
           name: gang-controller
           path: dist
