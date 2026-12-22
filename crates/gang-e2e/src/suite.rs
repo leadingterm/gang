@@ -483,7 +483,6 @@ struct RunContext<'a> {
 impl Scenario {
     /// The verdicts of this scenario on fresh deployments. This match is the only mapping from a
     /// scenario to its behaviour.
-    #[allow(clippy::too_many_lines)] // One flat arm per scenario.
     fn run(self, ctx: &RunContext<'_>) -> Vec<Check> {
         match self {
             Self::Lifecycle => lifecycle_checks(ctx),
@@ -537,55 +536,20 @@ impl Scenario {
             Self::SkippedPass => {
                 control_checks(self, ctx, ControlKnobs::SKIPPED_PASS, skipped_pass)
             }
-            Self::Cli => attempt(self, || {
-                let terminal = LocalTerminal::create(ctx.inputs)?;
-                cli(&terminal)
-            }),
-            Self::CheckedInConfigs => attempt(self, || {
-                checked_in_configs(&ShippedConfigs::new(ctx.inputs))
-            }),
-            Self::Plaintext => plaintext_checks(self, ctx, |stack| plaintext(stack)),
-            Self::Setup => attempt(self, || {
-                let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
-                setup(&secured)
-            }),
-            Self::Revocation => attempt(self, || {
-                let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
-                revocation(&secured)
-            }),
-            Self::Dashboard => dashboard_checks(ctx),
-            Self::LaunchFailure => {
-                control_checks(self, ctx, ControlKnobs::LAUNCH_FAILURE, launch_failure)
-            }
-            Self::Api => attempt(self, || {
-                api(
-                    &server_deployment(ctx, ServerKnobs::NONE, IdentityKnobs::NONE)?,
-                    ctx.inputs.settings.history_timeout,
-                )
-            }),
-            Self::RequestLimits => attempt(self, || {
-                request_limits(&server_deployment(
-                    ctx,
-                    ServerKnobs::TIGHT_LIMITS,
-                    IdentityKnobs::SIGN_IN,
-                )?)
-            }),
-            Self::ViewerCap => attempt(self, || {
-                viewer_cap(
-                    &server_deployment(ctx, ServerKnobs::ONE_VIEWER, IdentityKnobs::NONE)?,
-                    ctx.inputs.settings.history_timeout,
-                )
-            }),
-            Self::CertificateRotation => attempt(self, || {
-                certificate_rotation(&server_deployment(
-                    ctx,
-                    ServerKnobs::SHORT_CERTIFICATE,
-                    IdentityKnobs::NONE,
-                )?)
-            }),
-            Self::Identity => identity_checks(ctx),
-            Self::Sessions => sessions_checks(ctx),
-            Self::Builds => attempt(self, || builds(ctx.inputs, &ctx.baseline, ctx.issuer)),
+            Self::Cli
+            | Self::CheckedInConfigs
+            | Self::Plaintext
+            | Self::Setup
+            | Self::Revocation
+            | Self::Dashboard
+            | Self::LaunchFailure
+            | Self::Api
+            | Self::RequestLimits
+            | Self::ViewerCap
+            | Self::CertificateRotation
+            | Self::Identity
+            | Self::Sessions
+            | Self::Builds => client_and_server_dispatch(self, ctx),
         }
     }
 }
@@ -681,6 +645,67 @@ fn scheduled_minimum_checks(ctx: &RunContext<'_>) -> Vec<Check> {
         ControlKnobs::SCHEDULED_MINIMUM,
         scheduled_minimum,
     )
+}
+
+/// The scenarios that run against the client, a configuration or a started server rather than a
+/// harness stack: each arm names the deployment it needs.
+fn client_and_server_dispatch(scenario: Scenario, ctx: &RunContext<'_>) -> Vec<Check> {
+    match scenario {
+        Scenario::Cli => attempt(scenario, || {
+            let terminal = LocalTerminal::create(ctx.inputs)?;
+            cli(&terminal)
+        }),
+        Scenario::CheckedInConfigs => attempt(scenario, || {
+            checked_in_configs(&ShippedConfigs::new(ctx.inputs))
+        }),
+        Scenario::Plaintext => plaintext_checks(scenario, ctx, |stack| plaintext(stack)),
+        Scenario::Setup => attempt(scenario, || {
+            let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
+            setup(&secured)
+        }),
+        Scenario::Revocation => attempt(scenario, || {
+            let secured = Secured::create(ctx.inputs, &ctx.baseline, ctx.issuer)?;
+            revocation(&secured)
+        }),
+        Scenario::Dashboard => dashboard_checks(ctx),
+        Scenario::LaunchFailure => {
+            control_checks(scenario, ctx, ControlKnobs::LAUNCH_FAILURE, launch_failure)
+        }
+        Scenario::Api => attempt(scenario, || {
+            api(
+                &server_deployment(ctx, ServerKnobs::NONE, IdentityKnobs::NONE)?,
+                ctx.inputs.settings.history_timeout,
+            )
+        }),
+        Scenario::RequestLimits => attempt(scenario, || {
+            request_limits(&server_deployment(
+                ctx,
+                ServerKnobs::TIGHT_LIMITS,
+                IdentityKnobs::SIGN_IN,
+            )?)
+        }),
+        Scenario::ViewerCap => attempt(scenario, || {
+            viewer_cap(
+                &server_deployment(ctx, ServerKnobs::ONE_VIEWER, IdentityKnobs::NONE)?,
+                ctx.inputs.settings.history_timeout,
+            )
+        }),
+        Scenario::CertificateRotation => attempt(scenario, || {
+            certificate_rotation(&server_deployment(
+                ctx,
+                ServerKnobs::SHORT_CERTIFICATE,
+                IdentityKnobs::NONE,
+            )?)
+        }),
+        Scenario::Identity => identity_checks(ctx),
+        Scenario::Sessions => sessions_checks(ctx),
+        Scenario::Builds => attempt(scenario, || builds(ctx.inputs, &ctx.baseline, ctx.issuer)),
+        _ => attempt(scenario, || {
+            Err(crate::errors::E2eError::system(
+                "not a client or server scenario",
+            ))
+        }),
+    }
 }
 
 fn work_aware_dispatch(scenario: Scenario, ctx: &RunContext<'_>) -> Vec<Check> {
