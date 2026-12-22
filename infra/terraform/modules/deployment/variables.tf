@@ -392,8 +392,8 @@ variable "fleets" {
   }
 
   validation {
-    condition     = alltrue(flatten([for fleet in var.fleets : [for grant in fleet.actions.grants : grant == "network"]]))
-    error_message = "Fleet action grants may contain only network."
+    condition     = alltrue(flatten([for fleet in var.fleets : [for grant in fleet.actions.grants : contains(["network", "perf_counters"], grant)]]))
+    error_message = "Fleet action grants may contain only network and perf_counters."
   }
 
   validation {

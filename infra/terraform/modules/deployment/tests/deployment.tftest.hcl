@@ -609,6 +609,23 @@ run "rejects_unknown_capability" {
   expect_failures = [var.fleets]
 }
 
+run "perf_counters_grant_needs_no_egress" {
+  command = apply
+  variables {
+    fleets = [{
+      name              = "perf", isa = "x86-64", capacity = "on-demand"
+      instance_types    = ["c6id.4xlarge"]
+      max_instances     = 2, vcpus_per_instance = 15
+      disk_per_instance = "200GiB"
+      actions           = { grants = ["perf_counters"] }
+    }]
+  }
+  assert {
+    condition     = strcontains(output.gang_toml, "[fleets.actions]\ngrants = [\"perf_counters\"]") && !strcontains(output.gang_toml, "[execution.egress]")
+    error_message = "A perf_counters grant renders in the fleet's action table and needs no egress policy."
+  }
+}
+
 run "rejects_invalid_action_cpu" {
   command = plan
   variables {
