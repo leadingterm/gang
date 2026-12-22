@@ -1139,7 +1139,9 @@ startTime: Timestamp,
 /**
  * The builds with a client stream attached to the action right now, `builds/{id}` in name
  * order: the first submitter while it still waits, and every build that joined the
- * execution. Absent when no attributed build waits. At most `max_listed_waiters` are listed.
+ * execution. An empty list says that nobody waits; absent means that the server does not
+ * report waiters (v0.4.12 and older), so a consumer cannot conclude that no build waits.
+ * At most `max_listed_waiters` are listed.
  */
 waiters?: Array<string>, 
 /**

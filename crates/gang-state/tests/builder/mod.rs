@@ -1512,7 +1512,10 @@ fn running_actions_list_the_builds_that_wait_and_the_rows_round_trip_over_sse() 
 
     let actions = first.actions.as_ref().ok_or("actions")?;
     let row = &actions.running[0];
-    assert_eq!(row.waiters, [name_of(submitter), name_of(joiner)]);
+    assert_eq!(
+        row.waiters.as_deref(),
+        Some([name_of(submitter), name_of(joiner)].as_slice())
+    );
     assert_eq!(
         row.build,
         name_of(submitter),
@@ -1534,16 +1537,20 @@ fn running_actions_list_the_builds_that_wait_and_the_rows_round_trip_over_sse() 
     world.actions = Some(sample);
     let second = fill(&mut builder, &first, 2, &world, 3_000, ok(0))?;
     let actions = second.actions.as_ref().ok_or("actions")?;
-    assert_eq!(actions.running[0].waiters, [name_of(submitter)]);
+    assert_eq!(
+        actions.running[0].waiters.as_deref(),
+        Some([name_of(submitter)].as_slice())
+    );
     assert_eq!(actions.running[0].waiters_truncated, 1);
     assert_eq!(actions.truncated.running, 2);
     assert_eq!(over_sse(&first, &second)?, second);
 
-    // Nobody waits any more: both fields leave the row again.
+    // Nobody waits any more: the row reports an empty list, so a consumer can tell "nobody" from
+    // a server that reports nothing.
     world.actions = Some(sample_at(4_000, vec![running_on(&worker, "op-a", 900)]));
     let third = fill(&mut builder, &second, 3, &world, 4_000, ok(0))?;
     let row = &third.actions.as_ref().ok_or("actions")?.running[0];
-    assert!(row.waiters.is_empty());
+    assert_eq!(row.waiters, Some(Vec::new()));
     assert_eq!(row.waiters_truncated, 0);
     assert_eq!(over_sse(&second, &third)?, third);
     Ok(())

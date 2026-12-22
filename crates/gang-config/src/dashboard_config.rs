@@ -233,7 +233,9 @@ pub struct DashboardConfig {
     pub max_listed_running: usize,
     /// The most queued entries listed in a snapshot. Defaults to 200.
     pub max_listed_queued: usize,
-    /// The most waiting builds named on one running entry. Defaults to 16.
+    /// The most waiting builds named on one running entry. Defaults to 16. Like the other
+    /// listing limits it has no upper bound: the state and every full snapshot grow linearly with
+    /// `max_listed_running` times this (about 30 bytes per listed build).
     pub max_listed_waiters: usize,
     /// The interval between detail refreshes. Must be non-zero. Defaults to ten seconds.
     pub detail_interval: NonZeroDuration,
