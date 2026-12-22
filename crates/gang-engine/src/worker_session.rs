@@ -110,6 +110,9 @@ pub struct ConnectedChannel {
     pub channel: Channel,
     /// Optional live TLS revocation signal raised if the controller sends `certificate_revoked`.
     pub revoked: Option<RevokedAlert>,
+    /// A channel of its own for small-blob reads that dials when first used, so a worker that never
+    /// relays, or whose controller refuses the connection, costs its session nothing.
+    pub relay: Option<Channel>,
 }
 
 /// Why dialing a fresh controller channel failed.
@@ -1249,6 +1252,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         }
@@ -1793,6 +1797,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         };
@@ -1888,6 +1893,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         };
@@ -2084,6 +2090,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: Some(alert),
+                    relay: None,
                 })
             }
         };

@@ -248,7 +248,17 @@ impl SessionConnector for TlsSessionConnector {
             .await
             .map_err(|err| ConnectError::from_transport(Box::new(err)))?;
         let revoked = self.has_tls.then(|| self.dialer.revoked().clone());
-        Ok(ConnectedChannel { channel, revoked })
+        // The relay's own connection dials on its first read, never in the session's connect.
+        let relay = Some(
+            self.endpoint
+                .clone()
+                .connect_with_connector_lazy(self.dialer.clone()),
+        );
+        Ok(ConnectedChannel {
+            channel,
+            revoked,
+            relay,
+        })
     }
 }
 

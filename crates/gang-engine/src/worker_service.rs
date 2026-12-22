@@ -2196,6 +2196,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         }

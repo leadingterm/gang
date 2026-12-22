@@ -121,6 +121,22 @@ impl BlobServer {
         self.state.released.send_replace(true);
     }
 
+    /// Waits until `count` reads have arrived, at most 30 s.
+    ///
+    /// # Panics
+    ///
+    /// Panics when they do not arrive in time.
+    pub async fn reads_reach(&self, count: usize) {
+        let arrived = async {
+            while self.reads() < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+            .await
+            .expect("the controller received the reads");
+    }
+
     /// `BatchReadBlobs` requests received, answered or not.
     #[must_use]
     pub fn reads(&self) -> usize {

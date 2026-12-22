@@ -279,6 +279,43 @@ impl<A: ActionStore> ActionStore for WorkerActionStore<A> {
     }
 }
 
+/// Exports what became of the reads asked of the controller as `gang.worker.relay.reads`, by
+/// `result`: `served`, `missed`, `failed` or `overtaken`.
+fn observe_relay(meter: &Meter, relay: &Arc<Relay>) {
+    let relay = Arc::clone(relay);
+    meter
+        .u64_observable_counter("gang.worker.relay.reads")
+        .with_description("Blob reads asked of the controller before S3, by what became of them.")
+        .with_callback(move |observer| {
+            let counts = relay.counts();
+            for (result, count) in [
+                ("served", counts.served),
+                ("missed", counts.missed),
+                ("failed", counts.failed),
+                ("overtaken", counts.overtaken),
+            ] {
+                observer.observe(count, &[KeyValue::new("result", result)]);
+            }
+        })
+        .build();
+}
+
+/// Keeps the relay in step with the session: the controller that registered sets the limit, and
+/// between sessions nobody is asked.
+fn follow_session(relay: Option<&Relay>, event: &SessionEvent) {
+    let Some(relay) = relay else {
+        return;
+    };
+    match event {
+        SessionEvent::Registered {
+            small_blob_max_bytes,
+            ..
+        } => relay.adopt(*small_blob_max_bytes),
+        SessionEvent::Disconnected { .. } => relay.adopt(0),
+        _ => {}
+    }
+}
+
 struct ChannelCapturingConnector<Conn> {
     inner: Conn,
     shared: Arc<Mutex<Option<Channel>>>,
@@ -290,9 +327,7 @@ impl<Conn: SessionConnector> SessionConnector for ChannelCapturingConnector<Conn
         let connected = self.inner.connect().await?;
         *self.shared.lock() = Some(connected.channel.clone());
         if let Some(relay) = &self.relay {
-            // Relayed reads get a connection of their own; without one they are simply not asked.
-            let own = self.inner.connect().await.ok();
-            relay.set_channel(own.map(|connected| connected.channel));
+            relay.set_channel(connected.relay.clone());
         }
         Ok(connected)
     }
@@ -684,10 +719,12 @@ where
             ..RemoteCasConfig::default()
         };
         let relay = matches!(stores, WorkerStores::Direct { .. }).then(|| {
-            Arc::new(Relay::new(
+            let relay = Arc::new(Relay::new(
                 self.spec.instance_name.clone(),
                 Arc::new(self.clock.clone()),
-            ))
+            ));
+            observe_relay(&opentelemetry::global::meter("gang.worker.relay"), &relay);
+            relay
         });
         let (slow_content, action_store, via_controller) = match stores {
             WorkerStores::Direct { content, actions } => (
@@ -1080,17 +1117,14 @@ where
                 let Some(event) = event else {
                     break;
                 };
+                follow_session(runtime.relay.as_deref(), &event);
                 match event {
                     SessionEvent::Registered {
                         worker_id,
                         outbound,
                         leader_epoch: registered_epoch,
-                        small_blob_max_bytes,
                         ..
                     } => {
-                        if let Some(relay) = &runtime.relay {
-                            relay.adopt(small_blob_max_bytes);
-                        }
                         current_worker_id = Some(worker_id);
                         if cleanup_draining.is_some() {
                             let _ = outbound.going_away().await;
@@ -1135,9 +1169,6 @@ where
                         }
                     }
                     SessionEvent::Disconnected { ack, .. } => {
-                        if let Some(relay) = &runtime.relay {
-                            relay.adopt(0);
-                        }
                         current_outbound = None;
                         current_worker_id = None;
                         leader_epoch = None;
@@ -2859,6 +2890,7 @@ pub(crate) mod tests {
             async move {
                 let endpoint = Endpoint::from_shared(uri)
                     .map_err(|err| ConnectError::Transient(Box::new(err)))?;
+                let relay = endpoint.clone().connect_lazy();
                 let channel = endpoint
                     .connect()
                     .await
@@ -2866,6 +2898,7 @@ pub(crate) mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: Some(relay),
                 })
             }
         }
@@ -4651,6 +4684,42 @@ pub(crate) mod tests {
         })
     }
 
+    /// A store that, when `hang` is set, never answers a read of a blob it holds.
+    #[derive(Debug)]
+    struct HangsOnHeldBlobs {
+        inner: Arc<MemoryContentStore>,
+        hang: bool,
+    }
+
+    impl ContentStore for HangsOnHeldBlobs {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<BlobStream>, PortError> {
+            if self.hang && self.inner.contains(digest) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            None
+        }
+    }
+
     /// What the controller says in `Registered` decides whether the worker asks it for blobs: the
     /// two inputs' directories are read through the controller exactly when it advertised a limit.
     #[test]
@@ -4692,7 +4761,13 @@ pub(crate) mod tests {
                 )
                 .await?;
                 let (stop_tx, stop_rx) = oneshot::channel();
-                let worker = spawn_direct_worker(spec, content, actions, addr, stop_rx);
+                // With a limit advertised, the store never answers for a blob it holds: only the
+                // controller can, so the read cannot be won by timing.
+                let store = Arc::new(HangsOnHeldBlobs {
+                    inner: content,
+                    hang: advertised > 0,
+                });
+                let worker = spawn_direct_worker(spec, store, actions, addr, stop_rx);
                 let (mut session, _) = expect_register_and_ack_advertising(
                     &mut sessions,
                     "inst-e5-00000000-0000-4000-8000-000000000001",
@@ -4730,6 +4805,66 @@ pub(crate) mod tests {
             }
             Ok(())
         })
+    }
+
+    /// The limit in force follows the session: the controller that registered sets it, and between
+    /// sessions nobody is asked.
+    #[test]
+    fn the_relay_limit_is_the_registered_controllers_and_zero_between_sessions() -> TestResult {
+        let relay = Relay::new(String::new(), Arc::new(SystemClock::new()));
+        let (outbound, _inbound) = mpsc::channel(1);
+        let registered = SessionEvent::Registered {
+            worker_id: WorkerId::try_new("inst-follow-00000000-0000-4000-8000-000000000001")?,
+            generation_id: WorkerId::try_new("inst-follow-00000000-0000-4000-8000-000000000002")?,
+            keepalive_interval: Duration::from_secs(1),
+            leader_epoch: None,
+            small_blob_max_bytes: 4096,
+            outbound: SessionOutbound::new(outbound),
+        };
+        let (ack, _acked) = oneshot::channel();
+        let disconnected = SessionEvent::Disconnected { reason: None, ack };
+
+        follow_session(Some(&relay), &registered);
+        assert_eq!(relay.limit(), 4096);
+        follow_session(Some(&relay), &disconnected);
+        assert_eq!(relay.limit(), 0);
+        follow_session(None, &registered);
+        Ok(())
+    }
+
+    /// A session connects once: the relay's connection comes with it and dials on first use.
+    #[tokio::test]
+    async fn a_session_connect_dials_once_and_hands_the_relay_a_channel_that_dials_later()
+    -> TestResult {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let inner = {
+            let dials = Arc::clone(&dials);
+            move || {
+                let dials = Arc::clone(&dials);
+                async move {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    let channel = Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+                    Ok(ConnectedChannel {
+                        channel: channel.clone(),
+                        revoked: None,
+                        relay: Some(channel),
+                    })
+                }
+            }
+        };
+        let mut connector = ChannelCapturingConnector {
+            inner,
+            shared: Arc::new(Mutex::new(None)),
+            relay: Some(Arc::new(Relay::new(
+                String::new(),
+                Arc::new(SystemClock::new()),
+            ))),
+        };
+
+        connector.connect().await?;
+
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
@@ -5608,6 +5743,7 @@ pub(crate) mod tests {
                         Ok(ConnectedChannel {
                             channel,
                             revoked: None,
+                            relay: None,
                         })
                     }
                 }

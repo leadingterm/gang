@@ -49,7 +49,8 @@ pub enum FetchOutcome {
     Missing,
 }
 
-/// The most blobs one attempt has relayed through the controller; its later reads go to the store.
+/// The most blobs one attempt asks the controller for; its later reads go to the store, whether the
+/// controller answered the earlier ones or not.
 /// The relay exists for the serial chain of a tree's directory levels and the few new files at its
 /// end, where one trip per blob is the cost. An attempt that reads many more blobs is moving
 /// bytes, which the store scales out and a controller does not: production hydrations read 10
@@ -57,8 +58,9 @@ pub enum FetchOutcome {
 /// such attempts in a week, averaging 103 KB a blob). This covers the 95th percentile.
 pub const RELAYED_READS_PER_ATTEMPT: u64 = 64;
 
-/// Fills the relay served whose claiming attempt has not yet been credited; bounded, cleared when
-/// full (the credit then falls to `remote`).
+/// Fills the relay served whose receiving attempt has not yet been credited, keyed like the fills
+/// themselves (digest and mode). A fill the store serves removes its key, so a stale entry cannot
+/// credit a later store read. Bounded, cleared when full (the credit then falls to `remote`).
 const RELAYED_FILLS_BOUND: usize = 4096;
 
 /// Read activity attributed to one staging attempt, excluding directory and tree cache hits.
@@ -83,19 +85,24 @@ pub struct ReadStats {
 #[derive(Debug, Default)]
 struct Tally {
     stats: Mutex<ReadStats>,
-    /// Relayed reads committed or in flight, at most [`RELAYED_READS_PER_ATTEMPT`].
+    /// Reads the controller was asked for, at most [`RELAYED_READS_PER_ATTEMPT`].
     relay_reserved: AtomicU64,
 }
 
+/// A [`PortError`] shared by the callers of one failed operation.
 #[derive(Debug, Clone)]
-pub(crate) struct SharedPortError(Arc<PortError>);
+pub struct SharedPortError(Arc<PortError>);
 
 impl SharedPortError {
-    pub(crate) fn new(error: PortError) -> Self {
+    /// Shares `error` among the callers of one failed operation.
+    #[must_use]
+    pub fn new(error: PortError) -> Self {
         Self(Arc::new(error))
     }
 
-    pub(crate) fn into_port_error(self) -> PortError {
+    /// An error of the same kind for one caller; the last caller gets the original.
+    #[must_use]
+    pub fn into_port_error(self) -> PortError {
         match Arc::try_unwrap(self.0) {
             Ok(owned) => owned,
             Err(shared) => {
@@ -192,7 +199,7 @@ struct TieredInner<F, S> {
     /// The controller's relay for small blobs, when the slow store is read directly.
     relay: Option<Arc<Relay>>,
     /// Digests whose current fill the relay served, until the attempt that receives it is credited.
-    relayed_fills: Mutex<HashSet<Digest>>,
+    relayed_fills: Mutex<HashSet<CacheKey>>,
 }
 
 impl<F, S> Tiered<F, S> {
@@ -289,13 +296,14 @@ impl<F, S> Tiered<F, S> {
         }
     }
 
-    /// Credits the attempt that received a fill of `digest` with a read from the store, or from
-    /// the controller when the relay served that fill.
-    fn record_remote_read(&self, digest: Digest) {
+    /// Credits the attempt that received the fill of `key` with a read from the store, or from the
+    /// controller when the relay served that fill.
+    fn record_remote_read(&self, key: CacheKey) {
         let Some(reads) = &self.reads else {
             return;
         };
-        let relayed = self.inner.relayed_fills.lock().remove(&digest);
+        let digest = key.digest;
+        let relayed = self.inner.relayed_fills.lock().remove(&key);
         let mut stats = reads.stats.lock();
         if relayed {
             stats.relayed_blobs += 1;
@@ -383,7 +391,7 @@ where
         }
         match self.acquire_resident(key).await {
             Ok(Some(lease)) if lease.is_resident() => {
-                self.record_delivery(&lease, digest);
+                self.record_delivery(&lease, key);
                 let pin = lease.into_resident_pin().ok_or_else(|| {
                     PortError::unavailable("resident acquisition returned a transient lease")
                 })?;
@@ -441,7 +449,7 @@ where
         let owned = result.map_err(|error| map_store_error(digest, error))?;
         if let Some(first) = owned.first() {
             if first.supplied_source() {
-                self.record_remote_read(digest);
+                self.record_remote_read(key);
             } else {
                 self.record_cached_read(digest.size());
             }
@@ -522,7 +530,7 @@ where
         self.attempt()?;
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
         let result = self.acquire_verified(key).await?;
-        self.record_delivery(&result, digest);
+        self.record_delivery(&result, key);
         Ok(result)
     }
 
@@ -531,12 +539,11 @@ where
         self.record_local_hit(bytes);
     }
 
-    fn record_delivery(&self, lease: &FileLease, digest: Digest) {
-        let bytes = digest.size();
+    fn record_delivery(&self, lease: &FileLease, key: CacheKey) {
         if lease.supplied_source() {
-            self.record_remote_read(digest);
+            self.record_remote_read(key);
         } else {
-            self.record_cached_read(bytes);
+            self.record_cached_read(key.digest.size());
         }
     }
 }
@@ -603,59 +610,49 @@ impl<F, S> TierSource<F, S>
 where
     S: ContentStore,
 {
-    /// Reads `digest` from the slow store, through the controller's relay when the initiating
-    /// attempt tracks its reads, has relay budget left, and the relay takes the blob.
-    async fn read_slow(&self, digest: Digest) -> Result<Option<(BlobStream, Route)>, PortError> {
+    /// Reads `key` from the slow store, through the controller's relay when the initiating attempt
+    /// tracks its reads, has relay budget left, and the relay takes the blob.
+    async fn read_slow(&self, key: CacheKey) -> Result<Option<(BlobStream, Route)>, PortError> {
+        let digest = key.digest;
         let inner = &self.tiered.inner;
         let store = inner.slow.read(digest, ByteRange::FULL);
         let (Some(relay), Some(tally)) = (&inner.relay, &self.initiator) else {
             return Ok(store.await?.map(|stream| (stream, Route::Store)));
         };
-        let Some(_slot) = relay.slot(digest) else {
+        let Some(slot) = relay.slot(digest) else {
             return Ok(store.await?.map(|stream| (stream, Route::Store)));
         };
-        let Some(budget) = RelayBudget::reserve(tally) else {
+        // Asking is what uses a slot of the budget, not being answered: a controller that fails is
+        // asked about at most this many blobs of one attempt.
+        let Some(_budget) = RelayBudget::reserve(tally) else {
             return Ok(store.await?.map(|stream| (stream, Route::Store)));
         };
-        let (answer, route) = relay.read(digest, store).await;
+        let (answer, route) = relay.read(&slot, digest, store).await;
+        let mut fills = inner.relayed_fills.lock();
         if route == Route::Relay {
-            budget.keep();
-            let mut fills = inner.relayed_fills.lock();
             if fills.len() >= RELAYED_FILLS_BOUND {
                 fills.clear();
             }
-            fills.insert(digest);
+            fills.insert(key);
+        } else {
+            fills.remove(&key);
         }
+        drop(fills);
         Ok(answer?.map(|stream| (stream, route)))
     }
 }
 
 /// One of an attempt's [`RELAYED_READS_PER_ATTEMPT`] relay slots, reserved before the read and
-/// returned unless the relay served it.
-struct RelayBudget<'a> {
-    tally: &'a Tally,
-    kept: bool,
-}
+/// never returned.
+struct RelayBudget;
 
-impl<'a> RelayBudget<'a> {
-    fn reserve(tally: &'a Tally) -> Option<Self> {
+impl RelayBudget {
+    fn reserve(tally: &Tally) -> Option<Self> {
         if tally.relay_reserved.fetch_add(1, Ordering::AcqRel) >= RELAYED_READS_PER_ATTEMPT {
             tally.relay_reserved.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        Some(Self { tally, kept: false })
-    }
-
-    fn keep(mut self) {
-        self.kept = true;
-    }
-}
-
-impl Drop for RelayBudget<'_> {
-    fn drop(&mut self) {
-        if !self.kept {
-            self.tally.relay_reserved.fetch_sub(1, Ordering::AcqRel);
-        }
+        Some(Self)
     }
 }
 
@@ -690,7 +687,7 @@ where
         {
             return Ok(Some(convert(stream).from_local_cache()));
         }
-        let read = self.read_slow(digest).await.map_err(SharedPortError::new)?;
+        let read = self.read_slow(*key).await.map_err(SharedPortError::new)?;
         let Some((stream, route)) = read else {
             return Ok(None);
         };
@@ -777,7 +774,7 @@ where
                 let remote = lease.supplied_source();
                 let stream = lease_stream(lease, digest, range)?;
                 if remote {
-                    self.record_remote_read(digest);
+                    self.record_remote_read(key);
                 } else {
                     self.record_cached_read(stream.size);
                 }
@@ -1987,6 +1984,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failing_controller_is_asked_about_no_more_blobs_than_the_budget() -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (_, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        server.set_mode(crate::testing::BlobServerMode::Refuse);
+        let attempt = tiered.track_reads();
+        let total = RELAYED_READS_PER_ATTEMPT + 36;
+
+        for index in 0..total {
+            let digest = held_by_both(&slow, &server, format!("blob {index}").as_bytes());
+            attempt.fetch_to_local(digest, false).await?;
+        }
+
+        let reads = attempt.read_stats();
+        assert_eq!((reads.relayed_blobs, reads.remote_blobs), (0, total));
+        assert_eq!(
+            server.reads(),
+            usize::try_from(RELAYED_READS_PER_ATTEMPT)?,
+            "asking uses the budget, answered or not"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn the_store_answers_when_the_controller_holds_its_reply_past_the_hedge_delay()
     -> TestResult {
         let dir = TempDir::new()?;
@@ -1999,9 +2022,7 @@ mod tests {
         let attempt = tiered.track_reads();
 
         let advance = async {
-            while server.reads() == 0 {
-                tokio::task::yield_now().await;
-            }
+            server.reads_reach(1).await;
             clock.advance(crate::RELAY_HEDGE_DELAY);
         };
         let (fetched, ()) = tokio::join!(attempt.fetch_to_local(digest, false), advance);
@@ -2033,10 +2054,14 @@ mod tests {
 
         let mut leader = Box::pin(first.fetch_to_local(digest, false));
         assert!(futures::poll!(leader.as_mut()).is_pending());
-        while server.reads() == 0 {
-            tokio::task::yield_now().await;
-            let _ = futures::poll!(leader.as_mut());
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while server.reads() == 0 {
+                tokio::task::yield_now().await;
+                let _ = futures::poll!(leader.as_mut());
+            }
+        })
+        .await
+        .expect("the controller received the read");
         let mut follower = Box::pin(second.fetch_to_local(digest, false));
         assert!(futures::poll!(follower.as_mut()).is_pending());
         server.release();

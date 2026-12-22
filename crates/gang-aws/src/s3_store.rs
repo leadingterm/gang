@@ -18,8 +18,8 @@ use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{StreamExt as _, TryStreamExt as _};
 use gang_aws_sdk::call_error;
 use gang_cas::{
-    CHUNK_THRESHOLD, DEFAULT_ZSTD_LEVEL, FastCdcChunker, SingleFlight, SmallBlobCache,
-    ZstdCompressor, compress_zstd, decompress_zstd_stream, verify_identity_stream,
+    CHUNK_THRESHOLD, DEFAULT_ZSTD_LEVEL, FastCdcChunker, SharedPortError, SingleFlight,
+    SmallBlobCache, ZstdCompressor, compress_zstd, decompress_zstd_stream, verify_identity_stream,
 };
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
@@ -637,7 +637,7 @@ pub struct S3ContentStore {
     prefix: String,
     small: Option<Arc<SmallBlobCache>>,
     /// Misses of the small-blob cache in flight, one S3 read per blob however many callers ask.
-    small_fills: Arc<SingleFlight<Digest, SmallFill>>,
+    small_fills: Arc<SingleFlight<(Digest, u64), SmallFill>>,
 }
 
 /// The outcome of one coalesced fill of the small-blob cache.
@@ -647,9 +647,8 @@ enum SmallFill {
     Filled(Bytes),
     /// S3 does not have the blob.
     Absent,
-    /// The fill did not produce the whole blob (an error, a chunked object); each caller reads it
-    /// for itself and sees its own error.
-    Unfilled,
+    /// The read failed; every caller that shared it sees the same failure.
+    Failed(SharedPortError),
 }
 
 impl S3ContentStore {
@@ -702,30 +701,32 @@ impl S3ContentStore {
         if let Some(bytes) = cache.get(&digest, now) {
             return slice_small(&bytes, range).map(Some);
         }
-        // The fill runs on its own task: a caller that gives up (a worker that hedged to S3) must
-        // not stop the read that warms the cache for the next one.
+        // Callers that ask for the blob while it is being read share that read. The flight is keyed
+        // by the existence generation, so a blob uploaded or invalidated meanwhile starts a new
+        // one. Dropping the leader hands the read to a waiting caller; the controller's batch read
+        // runs on a task of its own, so a worker that went away does not end it.
+        let generation = self.backend.existence.generation();
         let store = self.clone();
         let filling = Arc::clone(cache);
         let fill = self
             .small_fills
-            .run_detached(digest, move || async move {
-                match store
-                    .read_small_uncoalesced(digest, ByteRange::FULL, &filling, now)
+            .run((digest, generation), move || async move {
+                match Box::pin(store.read_small_uncoalesced(digest, ByteRange::FULL, &filling, now))
                     .await
                 {
                     Ok(Some(stream)) => match stream.collect().await {
                         Ok(bytes) => SmallFill::Filled(bytes),
-                        Err(_) => SmallFill::Unfilled,
+                        Err(error) => SmallFill::Failed(SharedPortError::new(error)),
                     },
                     Ok(None) => SmallFill::Absent,
-                    Err(_) => SmallFill::Unfilled,
+                    Err(error) => SmallFill::Failed(SharedPortError::new(error)),
                 }
             })
             .await;
         match fill {
             SmallFill::Filled(bytes) => slice_small(&bytes, range).map(Some),
             SmallFill::Absent => Ok(None),
-            SmallFill::Unfilled => self.read_small_uncoalesced(digest, range, cache, now).await,
+            SmallFill::Failed(error) => Err(error.into_port_error()),
         }
     }
 
@@ -1537,7 +1538,7 @@ impl ContentStore for S3ContentStore {
         if let Some(cache) = &self.small
             && cache.admits(digest.size())
         {
-            return self.read_small(digest, range, cache, now).await;
+            return Box::pin(self.read_small(digest, range, cache, now)).await;
         }
         if range.offset >= digest.size() {
             let Some(total) = self.head_blob(digest, now).await? else {
@@ -4889,6 +4890,86 @@ mod tests {
             1,
             "twenty callers, one GET"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_miss_is_one_failure_shared_by_every_caller_that_joined_it() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"chunking": "none"})).await?;
+        let bytes = Bytes::from(vec![9; 4096]);
+        let digest = Digest::from_bytes(&bytes);
+        cache
+            .content_store()?
+            .write(digest, BlobStream::from_bytes(bytes))
+            .await?;
+        let cold = cache.controller_content_store()?;
+        // The object in S3 no longer hashes to its name.
+        let key = cold.key(digest);
+        fake.state
+            .lock()
+            .objects
+            .get_mut(&key)
+            .ok_or("object stored")?
+            .data[0] ^= 0xff;
+        let before = fake.state.lock().get_requests;
+
+        let reads = futures::future::join_all((0..10).map(|_| cold.read(digest, ByteRange::FULL)));
+        for read in reads.await {
+            assert!(
+                read.is_err(),
+                "a blob that does not hash to its name is an error"
+            );
+        }
+
+        assert_eq!(
+            fake.state.lock().get_requests - before,
+            1,
+            "ten callers, one GET, one failure"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_after_an_invalidation_does_not_join_the_read_in_flight() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"chunking": "none"})).await?;
+        let bytes = Bytes::from(vec![9; 4096]);
+        let digest = Digest::from_bytes(&bytes);
+        cache
+            .content_store()?
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let cold = cache.controller_content_store()?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let first = {
+            let store = cold.clone();
+            tokio::spawn(async move { store.read(digest, ByteRange::FULL).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+
+        cold.invalidate_existence(&[digest]);
+        let second = {
+            let store = cold.clone();
+            tokio::spawn(async move { store.read(digest, ByteRange::FULL).await })
+        };
+        // A read that began before the invalidation must not answer for one that began after it.
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+        fake.state.lock().get_gate = None;
+        release.notify_waiters();
+        release.notify_one();
+        release.notify_one();
+
+        for read in [first, second] {
+            let stream = tokio::time::timeout(Duration::from_secs(5), read)
+                .await???
+                .ok_or("blob present")?;
+            assert_eq!(stream.collect().await?, bytes);
+        }
         Ok(())
     }
 
