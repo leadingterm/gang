@@ -338,10 +338,15 @@ case ${1-} in
     done <"$scratch/sources"
     ;;
   limit)
-    # Evicts units in one order until the compressed stage fits: fewest jobs that used the unit
-    # first; among equals a repository archive, which upstream serves again, before an action result,
-    # which only a rebuild regains; then oldest. USES is a NUL-delimited `<count> <manifest path>`
-    # record per unit, the number of jobs that used it; a unit it does not name counts as one.
+    # Evicts units until the compressed stage fits, lowest value density first: the jobs that used
+    # the unit, times the seconds its loss costs them, per compressed byte. An action result and its
+    # blobs cost the execution time the result records (ci_cache_cost.py); a repository archive costs
+    # the time to download its bytes again at fetch_bytes_per_second, the rate of the Zig tarball
+    # from ziglang.org on a healthy day (53.7 MB in 4.05 s). Extraction is not counted: a cache hit
+    # extracts the same archive, which a cold and a warm lint measured at 15.8 s and 17.0 s.
+    # USES is a NUL-delimited `<count> <manifest path>` record per unit, the number of jobs that
+    # used it; a unit it does not name counts as one. Ties go to the oldest.
+    fetch_bytes_per_second=13000000
     shift
     uses=
     if [[ ${1-} == --uses ]]; then
@@ -375,23 +380,40 @@ case ${1-} in
     }
     # The bytes a unit adds to the stream, measured alone: the stage's own ratio would misjudge
     # archives, which are already compressed, against the action results around them.
-    unit_cost() {
+    unit_bytes() {
       if [[ -d $1 ]]; then tar -C "$1" -cf - . | zstd -q -3 | wc -c
       else zstd -q -3 -c -- "$1" | wc -c
       fi
     }
-    # Writes the units, a repository checksum being one, in eviction order.
+    # Writes `<density>\t<mtime>\t<bytes>\t<unit>` records, a repository checksum being one unit,
+    # in eviction order. Density is microseconds saved per million bytes, an integer.
+    describe_unit() {
+      local seconds_micros=$1 key=$2 unit=$3 mtime_file=$4 size
+      size=$(unit_bytes "$unit")
+      printf '%s\t%s\t%s\t%s\0' \
+        $(( ${jobs[$key]:-1} * seconds_micros * 1000000 / (size > 0 ? size : 1) )) \
+        "$(stat -c %Y -- "$mtime_file")" "$size" "$unit"
+    }
     order_units() {
+      local seconds path unit
       : >"$scratch/units"
-      { find "$dest/disk" -type f -printf '1\t%T@\t%p\0' 2>/dev/null || :
-        find "$dest/repository/content_addressable" -type f -name file -printf '0\t%T@\t%h\0' 2>/dev/null || :
-      } >"$scratch/found"
-      while IFS=$'\t' read -r -d '' kind mtime unit; do
-        rel=${unit#"$dest"/}
-        [[ -d $unit ]] && key=$rel/file || key=$rel
-        printf '%s\t%s\t%s\t%s\0' "${jobs[$key]:-1}" "$kind" "$mtime" "$unit" >>"$scratch/units"
-      done <"$scratch/found"
-      sort -z -t $'\t' -k1,1n -k2,2n -k3,3n -k4 "$scratch/units" >"$scratch/evictions"
+      if [[ -d $dest/disk ]]; then
+        python3 -I "${BASH_SOURCE[0]%/*}/ci_cache_cost.py" "$dest/disk" >"$scratch/priced"
+        while IFS=$'\t' read -r -d '' seconds path; do
+          describe_unit $(( 10#${seconds/./} )) "$path" "$dest/$path" "$dest/$path" >>"$scratch/units"
+        done <"$scratch/priced"
+      fi
+      if [[ -d $dest/repository/content_addressable ]]; then
+        find "$dest/repository/content_addressable" -type f -name file -printf '%h\0' >"$scratch/checksums"
+        while IFS= read -r -d '' unit; do
+          size=$(unit_bytes "$unit")
+          path=${unit#"$dest"/}
+          # Seconds per byte is the constant 1 / rate, whatever the archive's size.
+          printf '%s\t%s\t%s\t%s\0' $(( ${jobs[$path/file]:-1} * 1000000000000 / fetch_bytes_per_second )) \
+            "$(stat -c %Y -- "$unit/file")" "$size" "$unit" >>"$scratch/units"
+        done <"$scratch/checksums"
+      fi
+      sort -z -t $'\t' -k1,1n -k2,2n -k4 "$scratch/units" >"$scratch/evictions"
     }
     measure
     before=$bytes
@@ -401,8 +423,8 @@ case ${1-} in
       while (( bytes > max )); do
         removed=0
         count=0
-        while (( removed < bytes - max )) && IFS=$'\t' read -r -d '' _ _ _ unit <&3; do
-          removed=$((removed + $(unit_cost "$unit")))
+        while (( removed < bytes - max )) && IFS=$'\t' read -r -d '' _ _ size unit <&3; do
+          removed=$((removed + size))
           rm -r -- "$unit"
           count=$((count + 1))
         done
