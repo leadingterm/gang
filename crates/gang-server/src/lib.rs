@@ -155,6 +155,8 @@ mod test_support_crypto;
 #[cfg(test)]
 mod test_support_deployment;
 #[cfg(test)]
+mod test_support_events;
+#[cfg(test)]
 mod test_support_fleet;
 #[cfg(test)]
 mod test_support_memory;

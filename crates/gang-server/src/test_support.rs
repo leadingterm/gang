@@ -18,6 +18,7 @@ pub use crate::test_support_deployment::{
     PlainDeployment, TlsDeployment, endpoint, plain_parts, plain_settings, providers,
     publicly_trusted_settings, role_for, tls_parts, tls_settings,
 };
+pub use crate::test_support_events::{Events, recorded};
 pub use crate::test_support_fleet::{fleets, fleets_of, queued_demand};
 pub use crate::test_support_memory::{MemoryDialer, MemoryListener, memory_listener};
 pub use crate::test_support_session::{SESSION_TTL, cookie_parts, session_token};

@@ -523,8 +523,9 @@ streams are `tokio::sync::watch` channels owned by the shell; the actor never aw
 
 One `worker.v1` bidi stream per worker generation (§8.2). The session task owns the stream; each
 attempt runs in its own task in a `JoinSet` owned by the worker future (dropping `run_worker`
-aborts them, as documented). Reconnect uses exponential backoff with jitter capped at
-`connect_timeout`; a `Rejection::PrincipalRevoked` refusal ends `run_worker` with
+aborts them, as documented). Reconnect uses exponential backoff with jitter capped at one
+second, independent of `connect_timeout` (the bound of a single attempt), so a worker refused
+during a controller hand-off is back about a second after the successor is ready; a `Rejection::PrincipalRevoked` refusal ends `run_worker` with
 `PortError::Backend` and never reconnects (unchanged). The application `KeepAlive` is sent every
 `connect_timeout / 2` (the existing worker keepalive rule) carrying `WorkerCacheStats` and the
 capacity fact; HTTP/2 PINGs keep `[worker] keepalive_interval`. `Rehome` ends the session after

@@ -1,7 +1,5 @@
 //! Behavioural tests of the browser sign-in: `/ui/login`, `/ui/callback` and the session it issues.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::device_logins::Redeem;
@@ -13,68 +11,11 @@ use gang_types::{ClientSecret, Identity, Principal, ProviderName, SessionMaxAge}
 use gang_wire::{ERROR_PATH, routes::GET_SESSION};
 use http::StatusCode;
 use http::header::CACHE_CONTROL;
-use parking_lot::Mutex;
-use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
-use tracing_subscriber::layer::{Context, SubscriberExt};
-use tracing_subscriber::{Layer, Registry};
 
 use crate::test_support::{
-    ApiReply, BeginFailure, Harness, HarnessOptions, TlsDeployment, raw_api_request, read, request,
-    request_with_header,
+    ApiReply, BeginFailure, Events, Harness, HarnessOptions, TlsDeployment, raw_api_request, read,
+    recorded, request, request_with_header,
 };
-
-/// A field recorder for the events emitted by a single request.
-#[derive(Default)]
-struct EventFields(BTreeMap<String, String>);
-
-impl Visit for EventFields {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0.insert(field.name().to_owned(), format!("{value:?}"));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_owned(), value.to_owned());
-    }
-}
-
-/// Collects INFO events without changing the request's tracing context.
-#[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
-
-impl<S: Subscriber> Layer<S> for Events {
-    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if *event.metadata().level() == tracing::Level::INFO {
-            let mut fields = EventFields::default();
-            event.record(&mut fields);
-            self.0.lock().push(fields.0);
-        }
-    }
-}
-
-impl Events {
-    fn matching(&self, message: &str) -> Vec<BTreeMap<String, String>> {
-        self.0
-            .lock()
-            .iter()
-            .filter(|fields| fields.get("message").is_some_and(|value| value == message))
-            .cloned()
-            .collect()
-    }
-}
-
-/// Runs requests on the subscriber's thread so scoped events are captured.
-fn recorded(f: impl FnOnce(&tokio::runtime::Runtime, &Events)) {
-    let events = Events::default();
-    let subscriber = Registry::default().with(events.clone());
-    gang_testkit::with_subscriber(subscriber, || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime");
-        f(&runtime, &events);
-    });
-}
 
 fn assert_event(events: &Events, message: &str, outcome: &str, principal: Option<&str>) {
     let matching = events.matching(message);

@@ -14,6 +14,7 @@ use gang_testkit::{FakeProvisioner, FakeRepository, Opaque, TestResult};
 use gang_types::{Fleet, FleetName, InstanceId, Isa, Resources};
 
 use crate::leadership::{Leadership, Leading, LeaseEnd};
+use crate::test_support::recorded;
 
 const RENEW: Duration = Duration::from_secs(3);
 const VALID_FOR: Duration = Duration::from_secs(8);
@@ -1048,6 +1049,57 @@ async fn newest_candidate_requests_yield_and_acquires_next_epoch() -> TestResult
     assert_eq!(next.holder, new_id);
     assert_eq!(next.epoch.get(), epoch.get() + 1);
     Ok(())
+}
+
+// A handover reads as one line per transition and epoch, however often the yield request is seen:
+// the holder's freeze loop renews, and so sees the request, again and again.
+#[test]
+fn a_handover_reports_each_lease_transition_once_with_its_epoch() {
+    recorded(|runtime, events| {
+        runtime.block_on(async {
+            let repository = observed_lease();
+            let clock = clock();
+            let old_id = ControllerId::new("old");
+            let new_id = ControllerId::new("new");
+            let old = Leadership::new(&repository, &clock, &old_id, timing());
+            let new = Leadership::new(&repository, &clock, &new_id, timing());
+            let old_candidate = old.register_candidate(&host("old").unwrap()).await.unwrap();
+            let new_candidate = new.register_candidate(&host("new").unwrap()).await.unwrap();
+            let mut lease = old.acquire(&old_candidate).await.unwrap();
+            let epoch = lease.epoch.get();
+            {
+                let next = new.acquire(&new_candidate);
+                pin_mut!(next);
+                assert!(poll!(next.as_mut()).is_pending());
+                for _ in 0..3 {
+                    let hold = old.hold(&mut lease);
+                    pin_mut!(hold);
+                    assert!(poll!(hold.as_mut()).is_pending());
+                    clock.advance(RENEW);
+                    assert_eq!(poll!(hold.as_mut()), Poll::Ready(LeaseEnd::YieldRequested));
+                }
+            }
+            old.release(&lease).await;
+            let taken = new.acquire(&new_candidate).await.unwrap();
+            assert_eq!(taken.epoch.get(), epoch + 1);
+
+            for (message, epochs) in [
+                (
+                    "leader lease acquired",
+                    vec![epoch.to_string(), (epoch + 1).to_string()],
+                ),
+                ("leader lease yield requested", vec![epoch.to_string()]),
+                ("leader lease released", vec![epoch.to_string()]),
+            ] {
+                let reported: Vec<String> = events
+                    .matching(message)
+                    .iter()
+                    .map(|fields| fields["epoch"].clone())
+                    .collect();
+                assert_eq!(reported, epochs, "{message}");
+            }
+        });
+    });
 }
 
 #[tokio::test]
