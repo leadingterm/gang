@@ -15,21 +15,22 @@ yq -er '.runs.steps[] | select(.name == "Export shard working set") | .run' \
   "$repo/.github/actions/save-bazel-cache/action.yml" >"$export_body"
 # Exercise the actual promotion wiring as well as the shared merge implementation.
 yq -o=json '.' "$repo/.github/workflows/cache-promotion.yml" | jq -e '
+  def require($ok; $message): if $ok then . else error($message) end;
   [.jobs.promote.steps[] | select(.name == "Download validated working sets")] as $download |
   [.jobs.promote.steps[] | select(.name == "Promote Bazel cache")] as $merge |
-  ($download | length == 1) and
-  ($download[0].uses | startswith("actions/download-artifact@")) and
-  ($download[0].with["artifact-ids"] == "${{ needs.select.outputs[matrix.cache-set] }}") and
-  ($download[0].with["run-id"] == "${{ needs.select.outputs.run-id }}") and
-  ($download[0].with["github-token"] == "${{ github.token }}") and
-  ($download[0].with["merge-multiple"] == false) and
-  ($merge | length == 1) and
-  ($merge[0].uses == "./.github/actions/save-bazel-cache") and
-  ($merge[0].with.mode == "merge") and ($merge[0].with.prune == "true") and
-  ($merge[0].with["snapshot-budget"] == "${{ matrix.snapshot-budget }}") and
-  ([.jobs.promote.strategy.matrix.include[] | [.arch, .["cache-set"], .["compilation-mode"]]] | sort) ==
-  [["arm","arm","fastbuild"], ["arm","arm-opt","opt"], ["x86","x86","fastbuild"], ["x86","x86-opt","opt"]] and
-  ($merge[0].with["merge-path"] == $download[0].with.path)
+  require($download | length == 1; "promotion has one download step") |
+  require($download[0].uses == "./.github/actions/download-artifact"; "promotion downloads through the local download action") |
+  require($download[0].with["artifact-ids"] == "${{ needs.select.outputs[matrix.cache-set] }}"; "promotion downloads the selected artifact ids") |
+  require($download[0].with["run-id"] == "${{ needs.select.outputs.run-id }}"; "promotion downloads from the selected run") |
+  require($download[0].with["github-token"] == "${{ github.token }}"; "promotion downloads with the job token") |
+  require($download[0].with["merge-multiple"] == false; "promotion keeps one directory per artifact") |
+  require($merge | length == 1; "promotion has one merge step") |
+  require($merge[0].uses == "./.github/actions/save-bazel-cache"; "promotion merges with save-bazel-cache") |
+  require($merge[0].with.mode == "merge" and $merge[0].with.prune == "true"; "promotion merges and prunes") |
+  require($merge[0].with["snapshot-budget"] == "${{ matrix.snapshot-budget }}"; "promotion uses the matrix snapshot budget") |
+  require(([.jobs.promote.strategy.matrix.include[] | [.arch, .["cache-set"], .["compilation-mode"]]] | sort) ==
+    [["arm","arm","fastbuild"], ["arm","arm-opt","opt"], ["x86","x86","fastbuild"], ["x86","x86-opt","opt"]]; "promotion covers both architectures in both modes") |
+  require($merge[0].with["merge-path"] == $download[0].with.path; "promotion merges from the directory it downloaded to")
 ' >/dev/null
 cd "$repo"
 
