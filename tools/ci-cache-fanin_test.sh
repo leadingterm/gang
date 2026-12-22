@@ -254,6 +254,22 @@ for cap in 1000000000 2000000000 2250000000; do
   [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
   [[ $(<"$GITHUB_STEP_SUMMARY") == *" limit=$cap;"* ]]
 done
+# Under budget pressure the unit most jobs used survives, whatever its kind and age.
+popular="$scratch/popular"
+archive_dir="repository/content_addressable/sha256/$key6"
+for shard in a b; do mkdir -p "$popular/download/shard-$shard/files"; done
+mkdir -p "$popular/download/shard-a/files/$archive_dir" "$popular/download/shard-a/files/disk/cas/00"
+head -c 90000 /dev/urandom >"$popular/download/shard-a/files/$archive_dir/file"
+head -c 90000 /dev/urandom >"$popular/download/shard-a/files/disk/cas/00/$key5"
+touch -t 202401010000.00 "$popular/download/shard-a/files/$archive_dir/file"
+touch -t 202401010000.01 "$popular/download/shard-a/files/disk/cas/00/$key5"
+printf '%s\0' "$archive_dir/file" "disk/cas/00/$key5" >"$popular/download/shard-a/used"
+printf '%s\0' "$archive_dir/file" >"$popular/download/shard-b/used"
+setup_case "$popular"
+SNAPSHOT_BUDGET=120000 bash -euo pipefail "$body"
+[[ -f $BAZEL_CACHE_SNAPSHOT/$archive_dir/file ]]
+[[ ! -e $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$key5 ]]
+
 refused="$scratch/refused"
 mkdir -p "$refused/download"
 cp -pR "$scratch/working-set/." "$refused/download/"

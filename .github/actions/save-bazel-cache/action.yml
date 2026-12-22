@@ -80,7 +80,10 @@ runs:
         (( ${#children[@]} > 0 )) || no_snapshot
         sources=()
         used="$RUNNER_TEMP/bazel-merged-used"
+        uses="$RUNNER_TEMP/bazel-merged-uses"
         : > "$used"
+        # Each job lists a unit once, so a unit's count is the number of jobs that used it.
+        declare -A jobs=()
         for child in "${children[@]}"; do
           [[ ! -L ${child%/} && -f $child/used && ! -L $child/used ]] || { echo "::error::Invalid working-set artifact"; exit 1; }
           if [[ -e $child/files || -L $child/files ]]; then
@@ -89,9 +92,11 @@ runs:
           record=
           while IFS= read -r -d '' record; do
             printf '%s\0' "$record" >> "$used"
+            jobs[$record]=$(( ${jobs[$record]:-0} + 1 ))
           done < "$child/used"
           [[ -z $record ]] || { echo "::error::Unterminated used manifest"; exit 1; }
         done
+        for record in "${!jobs[@]}"; do printf '%d %s\0' "${jobs[$record]}" "$record"; done >"$uses"
         sort -zu "$used" -o "$used"
         restored="$RUNNER_TEMP/bazel-merge-restored"
         tools/ci-cache.sh select "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" "$used" "$restored"
@@ -102,7 +107,7 @@ runs:
         tools/ci-cache.sh merge "$combined" "$restored" "$staging"
         limit_log="$RUNNER_TEMP/bazel-cache-limit.log"
         limit_status=0
-        tools/ci-cache.sh limit "$combined" "$SNAPSHOT_BUDGET" 2>"$limit_log" || limit_status=$?
+        tools/ci-cache.sh limit --uses "$uses" "$combined" "$SNAPSHOT_BUDGET" 2>"$limit_log" || limit_status=$?
         cat "$limit_log"
         while IFS= read -r line; do
           if [[ $line =~ before=([0-9]+)\ after=([0-9]+)\ limit=([0-9]+) ]]; then

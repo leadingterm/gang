@@ -322,6 +322,73 @@ mkdir "$scratch/cold-archive-restored"
 check 'cold PR archive can be extracted' tar --zstd -xf "$cold_archive" -C "$scratch/cold-archive-restored"
 check 'cold PR archive contains exactly the pruned stage' diff -r "$cold_stage" "$scratch/cold-archive-restored"
 
+# Only as many units go as the budget needs: archives compress far worse than the action results
+# around them, so the stage's mean ratio would misjudge how many bytes an archive eviction frees.
+exact="$scratch/limit-exact"
+mkdir -p "$exact/disk/cas/00"
+archive_path() { printf '%s/repository/content_addressable/sha256/%064x' "$exact" "$((0x100 + $1))"; }
+for n in 0 1 2 3 4 5; do
+  mkdir -p "$(archive_path "$n")"
+  head -c 65536 /dev/urandom >"$(archive_path "$n")/file"
+  touch -t "202401010000.0$n" "$(archive_path "$n")/file"
+done
+for n in 0 1 2; do
+  head -c 400000 /dev/zero >"$exact/disk/cas/00/$(printf '00%062x' $((0x100 + n)))"
+done
+exact_budget=$(( $(compressed_size "$exact") - 3 * 65536 + 1000 ))
+check 'limit fits a budget that needs three archives gone' "$cache" limit "$exact" "$exact_budget"
+for n in 0 1 2; do
+  check "limit evicts archive $n, among the oldest" test ! -e "$(archive_path "$n")"
+done
+for n in 3 4 5; do
+  check "limit keeps archive $n, which the budget leaves room for" test -f "$(archive_path "$n")/file"
+done
+check 'limit keeps every action result while archives remain to evict' test "$(find "$exact/disk" -type f | wc -l)" -eq 3
+check 'exact limit fits compressed budget' test "$(compressed_size "$exact")" -le "$exact_budget"
+
+# Eviction is one order over every unit, whatever its kind: fewest using jobs first, then oldest.
+payload_two="$scratch/large-payload-two"
+for ((i = 0; i < 2300; i++)); do
+  printf '%s\n' "$((i + 10000))" | sha256sum
+done >"$payload_two"
+archive_dir="repository/content_addressable/sha256/$key1"
+action_path="disk/cas/00/$key2"
+contested="$scratch/limit-contested"
+mkdir -p "$contested/$archive_dir" "$contested/disk/cas/00"
+cp "$payload" "$contested/$archive_dir/file"
+cp "$payload_two" "$contested/$action_path"
+check 'contested fixture exceeds compressed budget' test "$(compressed_size "$contested")" -gt 100000
+uses() {
+  while (( $# > 0 )); do
+    printf '%7d %s\0' "$1" "$2"
+    shift 2
+  done
+}
+
+# An archive that three jobs used outlives an action result that one job used, though it is older.
+shared="$scratch/limit-shared"
+cp -pR "$contested" "$shared"
+touch -t 202401010000.00 "$shared/$archive_dir/file"
+touch -t 202401010000.01 "$shared/$action_path"
+uses 3 "$archive_dir/file" 1 "$action_path" >"$scratch/shared-uses"
+check 'limit with use counts fits the budget' "$cache" limit --uses "$scratch/shared-uses" "$shared" 100000
+check 'widely used archive is kept although it is older' test -f "$shared/$archive_dir/file"
+check 'narrowly used action result is evicted' test ! -e "$shared/$action_path"
+
+# Units no job counted tie, and an archive upstream serves again goes before an action result, even an older one.
+tied="$scratch/limit-tied"
+cp -pR "$contested" "$tied"
+touch -t 202401010000.00 "$tied/$action_path"
+touch -t 202401010000.01 "$tied/$archive_dir/file"
+check 'limit without use counts fits the budget' "$cache" limit "$tied" 100000
+check 'archive is evicted before an older action result' test ! -e "$tied/$archive_dir"
+check 'older action result is kept' test -f "$tied/$action_path"
+
+reject 'limit rejects a missing use counts file' "$cache" limit --uses "$scratch/absent-uses" "$shared" 100000
+printf '%s\0' "$archive_dir/file" >"$scratch/uncounted-uses"
+reject 'limit rejects a use count record without a count' "$cache" limit --uses "$scratch/uncounted-uses" "$shared" 100000
+reject 'limit rejects --uses without a file' "$cache" limit --uses
+
 reject 'limit requires a budget' "$cache" limit "$scratch/limit-under-budget"
 reject 'limit rejects extra arguments' "$cache" limit "$scratch/limit-under-budget" 65536 "$scratch/unexpected.tar.zst" extra
 check 'invalid limit invocation creates no archive' test ! -e "$scratch/unexpected.tar.zst"
