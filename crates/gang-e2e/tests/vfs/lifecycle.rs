@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tonic::Code;
 use tonic::transport::Channel;
 
+use super::reaping::{self, wait_reaped};
 use super::resources::{DescriptorSnapshot, ResourceProof, descriptor_count};
 use super::status::Receipt;
 use crate::{TestAction, TestResult, VfsFault};
@@ -63,7 +64,7 @@ async fn kill_supervisor(
         process::pidfd_send_signal(&pidfd, Signal::KILL)?;
         resources.settled().await?;
         fault.cancelled.notified().await;
-        assert_reaped(pid);
+        wait_reaped(pid, "supervisor", reaping::limit()).await?;
     }
     let response = execution.await?;
     assert!(
@@ -137,20 +138,8 @@ async fn cancel_attempt(
     Ok::<(), Box<dyn Error>>(())
     }).await??;
     drop(operations);
-    assert_reaped(pid);
+    wait_reaped(pid, "supervisor", reaping::limit()).await?;
     assert_uncached(channel, &action.digest).await
-}
-
-fn assert_reaped(pid: Pid) {
-    let descriptors = descriptor_count(pid.as_raw_nonzero().get().cast_unsigned());
-    assert!(
-        matches!(&descriptors, Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-        "supervisor descriptor table {pid}: {descriptors:?}"
-    );
-    assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
-        "supervisor was not reaped: {pid}"
-    );
 }
 
 fn assert_cleanup(
