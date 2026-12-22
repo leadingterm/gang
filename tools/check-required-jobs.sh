@@ -46,10 +46,10 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   def pr_phase($phase; $command):
     require([.steps[]? | select(.name == $phase and (.run // "" | contains($command)) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "PR phase must run bounded validation: " + $phase);
   def artifact_downloads:
-    [.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | [.with.name, .with.pattern, .with["run-id"], .with["github-token"], .with.repository]];
+    [.steps[] | select(.uses == "./.github/actions/download-artifact") | [.with.name, .with.pattern, .with["run-id"], .with["github-token"], .with.repository]];
   def cold: .if == "env.BAZEL_BASELINE_KEY == \u0027\u0027";
   def workspace_seed($name):
-    require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(cold and .with.name == $name and .with.path == "${{ runner.temp }}/workspace-working-set.tar.zst" and .with."if-no-files-found" == "error")] | length == 1; "cold workspace seed must publish for this attempt");
+    require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(cold and .with.name == $name and .with.path == "${{ runner.temp }}/workspace-working-set.tar.zst" and .with."if-no-files-found" == "error")] | length == 1; "cold workspace seed must publish");
   def seed_job($needs; $seeds):
     no_continue
     | require(deps == $needs and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "cold seeds must require their producers and be bounded")
@@ -57,7 +57,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
     | require([.steps[] | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "seeds must use the same merge SHA")
     | require([.steps[] | select(.uses == "./.github/actions/setup-bazel") | .with] == [{"cache-job":"linux-x86_64","restore-only":"true","lookup-only":"true"}]; "seeds must look up the trusted baseline without publishing")
     | require([.steps[] | select(.name == "Build cold dependency seed" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''" and ."timeout-minutes" == 24 and .run == "tools/ci-seeds.sh build \"$SEED\"")] | length == 1; "run bounded dependency builds on cache miss")
-    | require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.if == "env.BAZEL_BASELINE_KEY == '\'''\''" and .with.name == "preflight-dependencies-${{ matrix.seed }}-${{ github.run_attempt }}" and .with."if-no-files-found" == "error")] | length == 1; "cold seeds must publish only for this attempt");
+    | require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.if == "env.BAZEL_BASELINE_KEY == '\'''\''" and .with.name == "preflight-dependencies-${{ matrix.seed }}" and .with."if-no-files-found" == "error")] | length == 1; "cold seeds must publish");
   "e2e-published-upgrades" as $upgrades
   | ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "darwin-check", "macos", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
   | $ci[0] as $c | $pr[0] as $p | $e2e[0] as $e
@@ -76,7 +76,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
       | if $callers[$id] != null then e2e_caller($callers[$id]; "github.event_name == '\''merge_group'\''"; ["linux-x86_64-bundle"]) else
       require(scope == (if $id == "macos" then "github.event_name == '\''merge_group'\'' && !github.event.repository.private" else "github.event_name == '\''merge_group'\''" end); "unsafe event scope for " + $id)
       | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "critical job must check out the queue SHA")
-      | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (((.uses // "") | startswith("actions/download-artifact@")) or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
+      | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (.uses == "./.github/actions/download-artifact" or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
       | no_continue end)
   | reduce ($critical - ["linux-x86_64-shards", "linux-arm64-checks", "nix-vm", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades])[] as $id (.; $jobs[$id] | require(deps == []; "unexpected dependency for " + $id))
   | $jobs["linux-workspace-seeds"] | no_continue
@@ -86,10 +86,10 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | require([.steps[] | select(.uses == "./.github/actions/setup-bazel" and .if == null) | .with] == [{"cache-job":"${{ matrix.cache-job }}","restore-only":"true","lookup-only":"true","local-cpus":"4"}]; "queue seeds must use the native fastbuild slots and look up the baseline without publishing")
   | require([.steps[] | select(cold and .run == "bazel build //:gang" and ."timeout-minutes" == 45)] | length == 1; "build the fastbuild workspace only on a baseline miss")
   | require([.steps[] | select(cold and .run == "tools/ci-seeds.sh pack-workspace \"$ARCH\"" and .env.ARCH == "${{ matrix.arch }}" and ."timeout-minutes" == 4)] | length == 1; "queue must pack the architecture workspace seed")
-  | workspace_seed("queue-workspace-${{ matrix.arch }}-${{ github.run_attempt }}")
+  | workspace_seed("queue-workspace-${{ matrix.arch }}")
   | reduce [{id:"linux-x86_64-shards",arch:"x86"},{id:"linux-arm64-checks",arch:"arm"}][] as $job (.;
-      $jobs[$job.id] | ("queue-workspace-" + $job.arch + "-${{ github.run_attempt }}") as $name
-      | require(deps == ["linux-workspace-seeds"] and artifact_downloads == [[$name,null,null,null,null]]; "queue checks must consume their same-attempt workspace seed")
+      $jobs[$job.id] | ("queue-workspace-" + $job.arch) as $name
+      | require(deps == ["linux-workspace-seeds"] and artifact_downloads == [[$name,null,null,null,null]]; "queue checks must consume their workspace seed")
       | require([.steps[] | select(cold and (.with.name == $name or .run == "tools/ci-seeds.sh install-workspace"))] | length == 2; "queue checks must install the workspace seed on a baseline miss"))
   | $jobs["vfs-linux-vm"]
   | require(."runs-on" == $jobs["nix-vm"]."runs-on" and ."timeout-minutes" == 60 and .strategy == null; "VFS VM must use the bounded x86 KVM runner")
@@ -100,7 +100,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | require(.strategy == {"fail-fast":false,"matrix":{"shard":[1,2,3,4]}}; "Nix VM checks must run all four shards")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel")] | length == 0; "Nix VM checks must reuse binaries")
   | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm") | .env] == [{"GANG_X86_64_BINARY":"${{ runner.temp }}/gang-x86_64/gang-x86_64-unknown-linux-musl", "GANG_ACTION_NETWORK_BINARY":"${{ runner.temp }}/action-network/action_network", "GANG_CONTROLLER_BINARY":"${{ runner.temp }}/controller-arm64/gang-aarch64-unknown-linux-musl", "NIX_VM_SHARD":"${{ matrix.shard }}/${{ strategy.job-total }}", "NIX_CHECK_RESULTS":"${{ runner.temp }}/nix-check-results"}]; "Nix VM inputs must use same-run artifacts and all shards")
-  | require([.steps[]? | select(.uses == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
+  | require([.steps[]? | select(.uses == "./.github/actions/download-artifact") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
   | reduce ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle"][] as $id (.;
       $jobs[$id] | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners"))
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")
@@ -176,22 +176,22 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | $p.jobs.foundations | seed_job([]; ["aws-common","tofu"])
   | require(artifact_downloads == []; "foundation seeds must not restore run artifacts")
   | $p.jobs.dependencies | seed_job(["foundations"]; ["aws-ec2","aws-storage"])
-  | require(artifact_downloads == [["preflight-dependencies-aws-common-${{ github.run_attempt }}",null,null,null,null]]; "AWS dependency jobs must consume their shared seed from the current attempt")
+  | require(artifact_downloads == [["preflight-dependencies-aws-common",null,null,null,null]]; "AWS dependency jobs must consume their shared seed")
   | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "AWS seed builds must restore shared dependencies")
   | $p.jobs.binary | pr_job(["dependencies"])
   | pr_phase("Run binary preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" binary\n")
   | require(.outputs == {"e2e":"${{ steps.binary-preflight.outputs.e2e }}"} and ([.steps[] | select(.name == "Run binary preflight" and .id == "binary-preflight")] | length) == 1; "the binary job must publish whether the e2e scenarios run")
   | require([.steps[] | select(.name == "Run binary preflight" and (.run | contains("tools/ci-seeds.sh verify \"$GANG_CI_EXECUTION_LOG\"")))] | length == 1; "cold binary must prove SDK cache hits")
-  | require(artifact_downloads == [[null,"preflight-dependencies-aws-*-${{ github.run_attempt }}",null,null,null]]; "binary may consume only AWS seeds from the current attempt")
+  | require(artifact_downloads == [[null,"preflight-dependencies-aws-*",null,null,null]]; "binary may consume only AWS seeds")
   | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common aws-ec2 aws-storage" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "binary must restore all AWS seeds")
-  | require([.steps[]? | select((.uses // "" | startswith("actions/upload-artifact@")) and .with.name == "preflight-workspace-${{ github.run_attempt }}" and .with."if-no-files-found" == "error" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "successful cold binary must publish the workspace seed for this attempt")
+  | require([.steps[]? | select((.uses // "" | startswith("actions/upload-artifact@")) and .with.name == "preflight-workspace" and .with."if-no-files-found" == "error" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "successful cold binary must publish the workspace seed")
   | require([.steps[] | select(cold and .run == "tools/ci-seeds.sh pack-workspace x86" and ."timeout-minutes" == 4)] | length == 1; "PR binary must pack the shared workspace seed")
-  | workspace_seed("preflight-workspace-${{ github.run_attempt }}")
+  | workspace_seed("preflight-workspace")
   | $p.jobs.preflight | pr_job(["binary"])
   | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","checks-1","checks-2","checks-3","checks-4","checks-5","checks-fixtures-1","checks-fixtures-2"]}}; "preflight must cover every check phase without cancelling other shards")
   | pr_phase("Run PR preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" \"$PHASE\"\n")
   | require([.steps[]? | select(.name == "Run PR preflight" and .env.PHASE == "${{ matrix.phase }}")] | length == 1; "preflight must receive the selected phase")
-  | require(artifact_downloads == [["preflight-workspace-${{ github.run_attempt }}",null,null,null,null],["preflight-dependencies-tofu-${{ github.run_attempt }}",null,null,null,null]]; "preflight may consume only workspace and OpenTofu seeds from the current attempt")
+  | require(artifact_downloads == [["preflight-workspace",null,null,null,null],["preflight-dependencies-tofu",null,null,null,null]]; "preflight may consume only workspace and OpenTofu seeds")
   | require([.steps[] | select(cold and (.run // "" | contains("tools/ci-seeds.sh install-workspace")))] | length == 1; "preflight must install the shared workspace seed")
   | $p.jobs.darwin
   | no_continue

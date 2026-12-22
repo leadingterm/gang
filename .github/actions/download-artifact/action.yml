@@ -1,0 +1,43 @@
+name: Download artifacts
+description: >-
+  Download artifacts of a workflow run with the inputs of actions/download-artifact, bounded: a try that has not
+  finished within the limit is abandoned and made once more (tools/ci-download.sh says why). The limit is in seconds
+  and comes from measured normal downloads, taken 2026-12-22: the 190 MiB e2e harness 2-43 s (85 downloads), the
+  2 GiB Bazel working sets 9-180 s (27), the 534 MB release images at most 21 s. Five minutes leaves the slowest of
+  them 1.7x and the rest far more. Any download in a workflow or action goes through here (tools/check-artifact-downloads.sh).
+inputs:
+  name:
+    description: Name of the artifact to download.
+    default: ''
+  artifact-ids:
+    description: Comma-separated ids of the artifacts to download.
+    default: ''
+  pattern:
+    description: Glob matching the names of the artifacts to download.
+    default: ''
+  path:
+    description: Destination directory.
+    required: true
+  merge-multiple:
+    description: Extract several artifacts into one directory instead of one directory each.
+    default: 'false'
+  run-id:
+    description: Workflow run to download from.
+    default: ${{ github.run_id }}
+  github-token:
+    description: Token that reads the run's artifacts; needs actions read.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        RUN_ID: ${{ inputs.run-id }}
+        DEST: ${{ inputs.path }}
+        MERGE_MULTIPLE: ${{ inputs.merge-multiple }}
+        ARTIFACT_NAME: ${{ inputs.name }}
+        ARTIFACT_IDS: ${{ inputs.artifact-ids }}
+        ARTIFACT_PATTERN: ${{ inputs.pattern }}
+      run: ${{ github.action_path }}/../../../tools/ci-download.sh 300

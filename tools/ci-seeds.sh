@@ -43,7 +43,7 @@ case ${1-} in
     shift
     sources=()
     for seed in "$@"; do
-      artifact="$seed_root/preflight-dependencies-$seed-$GITHUB_RUN_ATTEMPT"
+      artifact="$seed_root/preflight-dependencies-$seed"
       mkdir "$artifact/unpacked"
       tar --zstd --extract --no-same-owner --no-same-permissions -C "$artifact/unpacked" -f "$artifact/preflight-dependencies.tar.zst"
       sources+=("$artifact/unpacked")

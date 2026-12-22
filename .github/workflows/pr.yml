@@ -50,7 +50,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.BAZEL_BASELINE_KEY == ''
         with:
-          name: preflight-dependencies-${{ matrix.seed }}-${{ github.run_attempt }}
+          name: preflight-dependencies-${{ matrix.seed }}
           path: ${{ runner.temp }}/preflight-dependencies.tar.zst
           if-no-files-found: error
           compression-level: 0
@@ -69,11 +69,12 @@ jobs:
       - *seed-checkout
       - *seed-bazel
       - *seed-nix
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download preflight-dependencies-aws-common
+        uses: ./.github/actions/download-artifact
         if: env.BAZEL_BASELINE_KEY == ''
         with:
-          name: preflight-dependencies-aws-common-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/preflight-seeds/preflight-dependencies-aws-common-${{ github.run_attempt }}
+          name: preflight-dependencies-aws-common
+          path: ${{ runner.temp }}/preflight-seeds/preflight-dependencies-aws-common
       - name: Restore shared AWS dependencies
         if: env.BAZEL_BASELINE_KEY == ''
         run: tools/ci-seeds.sh restore aws-common
@@ -101,12 +102,13 @@ jobs:
         with:
           cache-job: linux-x86_64
           restore-only: 'true'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download preflight-dependencies-aws-*
+        uses: ./.github/actions/download-artifact
         if: env.BAZEL_BASELINE_KEY == ''
         with:
-          pattern: preflight-dependencies-aws-*-${{ github.run_attempt }}
+          pattern: preflight-dependencies-aws-*
           path: ${{ runner.temp }}/preflight-seeds
-      - name: Restore same-attempt AWS dependencies
+      - name: Restore AWS dependencies
         if: env.BAZEL_BASELINE_KEY == ''
         run: tools/ci-seeds.sh restore aws-common aws-ec2 aws-storage
       - name: Run binary preflight
@@ -129,7 +131,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.BAZEL_BASELINE_KEY == ''
         with:
-          name: preflight-workspace-${{ github.run_attempt }}
+          name: preflight-workspace
           path: ${{ runner.temp }}/workspace-working-set.tar.zst
           if-no-files-found: error
           compression-level: 0
@@ -148,17 +150,19 @@ jobs:
       - *preflight-checkout
       - uses: ./.github/actions/setup-nix
       - *preflight-bazel
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download preflight-workspace
+        uses: ./.github/actions/download-artifact
         if: env.BAZEL_BASELINE_KEY == ''
         with:
-          name: preflight-workspace-${{ github.run_attempt }}
+          name: preflight-workspace
           path: ${{ runner.temp }}/seeds/workspace
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Download preflight-dependencies-tofu
+        uses: ./.github/actions/download-artifact
         if: env.BAZEL_BASELINE_KEY == '' && startsWith(matrix.phase, 'checks-fixtures-')
         with:
-          name: preflight-dependencies-tofu-${{ github.run_attempt }}
+          name: preflight-dependencies-tofu
           path: ${{ runner.temp }}/seeds/tofu
-      - name: Restore the same-attempt workspace seed
+      - name: Restore the workspace seed
         if: env.BAZEL_BASELINE_KEY == ''
         env:
           PHASE: ${{ matrix.phase }}

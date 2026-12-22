@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# The queue-cancel workflow cancels exactly the unfinished CI runs whose merge-queue branch is gone.
+# The queue-cancel workflow cancels exactly the unfinished CI runs whose merge-queue branch is gone and
+# whose commit never reached the default branch: a run of a merged commit, which is a re-run, is left alone.
 # Its trigger and privileges are pinned, and its step runs against a fake `gh` that answers like the
-# API (jq applied), so the decision is executed, not just read.
+# API (jq applied), so the decision is executed, not just read. The compare answers are the real ones,
+# recorded 2026-12-22 from leadingterm/gang: `behind` for a commit already in main, `identical` for main's
+# tip, `diverged`/`ahead` for a dead group's, and for an unknown commit exit 1 with "gh: Not Found (HTTP 404)".
 set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 workflow="$script_dir/../.github/workflows/queue-cancel.yml"
@@ -24,6 +27,7 @@ mkdir "$scratch/bin"
 cat >"$scratch/bin/gh" <<'GH'
 #!/usr/bin/env bash
 # gh run list --workflow ci.yml --event merge_group ... | gh api --paginate .../matching-refs/... --jq E
+# | gh api repos/org/repo --jq E | gh api repos/org/repo/compare/main...SHA --jq E
 # | gh run cancel ID | gh run view ID --json status --jq E
 set -euo pipefail
 echo "$*" >>"$CALLS"
@@ -39,6 +43,19 @@ case "$1 $2" in
     [[ $3 == repos/org/repo/git/matching-refs/heads/gh-readonly-queue ]] || exit 1
     jq -r "$expr" "$REFS"
     ;;
+  "api repos/org/repo")
+    [[ $# == 4 ]] || exit 1
+    jq -rn '{default_branch: "main"}' | jq -r "$expr"
+    ;;
+  "api repos/org/repo/compare/main..."*)
+    sha=${2#repos/org/repo/compare/main...}
+    relation=$(awk -v sha="$sha" '$1 == sha { print $2 }' "$COMPARE")
+    if [[ -z $relation || $relation == error ]]; then
+      echo 'gh: Not Found (HTTP 404)' >&2
+      exit 1
+    fi
+    jq -rn --arg status "$relation" '{status: $status}' | jq -r "$expr"
+    ;;
   "run cancel")
     [[ $3 != "$CANCEL_FAILS" ]] || exit 1
     echo "$3" >>"$CANCELLED"
@@ -51,21 +68,34 @@ esac
 GH
 chmod +x "$scratch/bin/gh"
 export PATH="$scratch/bin:$PATH" GH_TOKEN=token GH_REPO=org/repo
-export CALLS="$scratch/calls" CANCELLED="$scratch/cancelled" RUNS="$scratch/runs.json" REFS="$scratch/refs.json" CANCEL_FAILS=0
+export CALLS="$scratch/calls" CANCELLED="$scratch/cancelled" RUNS="$scratch/runs.json" REFS="$scratch/refs.json" COMPARE="$scratch/compare" CANCEL_FAILS=0
 q=gh-readonly-queue/main
 cat >"$REFS" <<JSON
 [{"ref": "refs/heads/$q/pr-1-aaa"}, {"ref": "refs/heads/$q/pr-2-bbb"}]
 JSON
 cat >"$RUNS" <<JSON
 [
-  {"databaseId": 11, "status": "in_progress", "headBranch": "$q/pr-1-aaa"},
-  {"databaseId": 12, "status": "queued", "headBranch": "$q/pr-3-ccc"},
-  {"databaseId": 13, "status": "completed", "headBranch": "$q/pr-4-ddd"},
-  {"databaseId": 14, "status": "in_progress", "headBranch": "$q/pr-5-eee"},
-  {"databaseId": 15, "status": "waiting", "headBranch": "$q/pr-2-bbb"},
-  {"databaseId": 16, "status": "queued", "headBranch": "$q/pr-2-bbbb"}
+  {"databaseId": 11, "status": "in_progress", "headBranch": "$q/pr-1-aaa", "headSha": "s11"},
+  {"databaseId": 12, "status": "queued", "headBranch": "$q/pr-3-ccc", "headSha": "s12"},
+  {"databaseId": 13, "status": "completed", "headBranch": "$q/pr-4-ddd", "headSha": "s13"},
+  {"databaseId": 14, "status": "in_progress", "headBranch": "$q/pr-5-eee", "headSha": "s14"},
+  {"databaseId": 15, "status": "waiting", "headBranch": "$q/pr-2-bbb", "headSha": "s15"},
+  {"databaseId": 16, "status": "queued", "headBranch": "$q/pr-2-bbbb", "headSha": "s16"},
+  {"databaseId": 17, "status": "queued", "headBranch": "$q/pr-6-fff", "headSha": "s17"},
+  {"databaseId": 18, "status": "queued", "headBranch": "$q/pr-7-ggg", "headSha": "s18"}
 ]
 JSON
+# 12 is a dead group (ahead of main), 14 a re-run of a merged commit, 16 a dead group diverged from main,
+# 17 a re-run of main's tip, 18 a commit the API does not know.
+cat >"$COMPARE" <<TXT
+s11 diverged
+s12 ahead
+s14 behind
+s15 diverged
+s16 diverged
+s17 identical
+s18 error
+TXT
 
 run_step() {
   : >"$CALLS"
@@ -75,7 +105,9 @@ run_step() {
 cancelled() { sort -n "$CANCELLED" | paste -sd, -; }
 
 run_step || { cat "$scratch/log" >&2; fail "the step failed"; }
-[[ $(cancelled) == 12,14,16 ]] || fail "wrong runs cancelled: $(cancelled)"
+[[ $(cancelled) == 12,16 ]] || fail "only the dead groups are cancelled, not re-runs of merged commits nor runs whose commit is unknown: $(cancelled)"
+grep -q 'Merged CI run 14 ' "$scratch/log" || fail "a re-run of a merged commit was not reported as left alone"
+grep -q '::warning.*CI run 18 ' "$scratch/log" || fail "a run whose commit could not be compared was left alone silently"
 
 run_step true || fail "the dry run failed"
 [[ ! -s $CANCELLED ]] || fail "a dry run cancelled runs: $(cancelled)"
@@ -83,9 +115,9 @@ grep -q 'Superseded CI run 12 ' "$scratch/log" || fail "the dry run did not name
 
 printf '[]\n' >"$REFS"
 run_step || fail "an empty queue failed the step"
-[[ $(cancelled) == 11,12,14,15,16 ]] || fail "with no live group every unfinished run is superseded: $(cancelled)"
+[[ $(cancelled) == 11,12,15,16 ]] || fail "with no live group every unfinished run of an unmerged commit is superseded: $(cancelled)"
 
 # A cancel can fail because the run finished in the meantime, which is fine, or for any other reason.
 CANCEL_FAILS=12 VIEW_STATUS=queued run_step && fail "a failed cancel of a run that is still queued was ignored"
 CANCEL_FAILS=12 VIEW_STATUS=completed run_step || { cat "$scratch/log" >&2; fail "a run that finished before its cancel failed the step"; }
-echo "queue-cancel: cancels exactly the unfinished CI runs whose queue branch is gone"
+echo "queue-cancel: cancels exactly the unfinished CI runs of dead groups and leaves re-runs of merged commits"
