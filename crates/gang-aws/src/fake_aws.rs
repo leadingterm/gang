@@ -127,6 +127,7 @@ const HONOR_COOLDOWN: &str = "HonorCooldown";
 const NEXT_TOKEN: &str = "NextToken";
 /// The `DescribeInstances` filter naming the Auto Scaling groups whose members are wanted.
 const GROUP_NAME_TAG: &str = "tag:aws:autoscaling:groupName";
+const INSTANCE_ID_FILTER: &str = "instance-id";
 const EC2_FILTER_PREFIX: &str = "Filter.";
 /// Page size of `DescribeScalingActivities` when `MaxRecords` is absent: the AWS default.
 const DEFAULT_MAX_RECORDS: usize = 100;
@@ -1347,11 +1348,11 @@ fn terminate(state: &mut FakeState, params: &Parameters) -> Result<String, FakeF
     ))
 }
 
-/// The group names of the `DescribeInstances` filters on `tag:aws:autoscaling:groupName`, or `None` when the request carries no such filter.
-fn group_filter_names(params: &Parameters) -> Option<Vec<&str>> {
+/// The values of the `DescribeInstances` filters named `name`, or `None` when the request carries no such filter.
+fn ec2_filter_values<'a>(params: &'a Parameters, name: &str) -> Option<Vec<&'a str>> {
     let indices: Vec<&str> = params
         .iter()
-        .filter(|(_, value)| value.as_str() == GROUP_NAME_TAG)
+        .filter(|(_, value)| value.as_str() == name)
         .filter_map(|(key, _)| key.strip_prefix(EC2_FILTER_PREFIX)?.strip_suffix(".Name"))
         .collect();
     if indices.is_empty() {
@@ -1373,7 +1374,7 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
             .map_err(|_| invalid(MALFORMED_NUMBER))?,
         None => 0,
     };
-    let scoped_ids: Option<Vec<&str>> = group_filter_names(params).map(|names| {
+    let scoped_ids: Option<Vec<&str>> = ec2_filter_values(params, GROUP_NAME_TAG).map(|names| {
         state
             .groups
             .iter()
@@ -1383,6 +1384,7 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
             .collect()
     });
     let requested_ids = members(params, "InstanceId.");
+    let filtered_ids = ec2_filter_values(params, INSTANCE_ID_FILTER);
     let mut launches: Vec<(&String, &String)> = state
         .launch_times
         .iter()
@@ -1391,6 +1393,9 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
                 .as_ref()
                 .is_none_or(|ids| ids.contains(&id.as_str()))
                 && (requested_ids.is_empty() || requested_ids.contains(&id.as_str()))
+                && filtered_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&id.as_str()))
         })
         .collect();
     launches.sort();

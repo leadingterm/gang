@@ -12,9 +12,8 @@ use std::time::Duration;
 use aws_config::SdkConfig;
 use aws_sdk_autoscaling::operation::describe_auto_scaling_groups::DescribeAutoScalingGroupsOutput;
 use aws_sdk_autoscaling::types::Filter as ScalingFilter;
-use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::builders::FilterBuilder;
-use aws_sdk_ec2::types::{Filter, Instance, InstanceStateName, Reservation};
+use aws_sdk_ec2::types::{Filter, Instance, InstanceStateName};
 use aws_smithy_types::retry::RetryConfig;
 use gang_aws_sdk::call_error;
 use gang_clock::{Clock, Tick, Timestamp};
@@ -46,6 +45,9 @@ const DESCRIBE_SCALING_ACTIVITIES: &str = "DescribeScalingActivities";
 
 /// EC2 tag that auto scaling sets to the name of the group an instance belongs to.
 const GROUP_TAG_FILTER: &str = "tag:aws:autoscaling:groupName";
+const INSTANCE_ID_FILTER: &str = "instance-id";
+/// The most values EC2 accepts in one `DescribeInstances` filter.
+const INSTANCE_ID_FILTER_LIMIT: usize = 200;
 /// Activity filter that selects activities that started at or after a time.
 const START_TIME_FILTER: &str = "StartTimeLowerBound";
 /// The Auto Scaling API permits at most 100 activities per page.
@@ -879,46 +881,35 @@ impl Fleets {
         Ok(launches)
     }
 
-    /// Adds the launch time of each group member the group-tag census missed: one EC2 no longer
-    /// tags as it leaves the group, or one launched moments ago. EC2 answers a request for the
-    /// instance by id for as long as it remembers it. A member it does not know yet stays out.
+    /// Adds the launch time of the group members the group-tag census missed: ones EC2 no longer
+    /// tags as they leave the group, or launched moments ago. One request per
+    /// [`INSTANCE_ID_FILTER_LIMIT`] ids asks EC2 for them by id; it leaves out an instance it
+    /// does not know yet, and that member stays out of the supply.
     async fn complete_launches(
         &self,
         groups: &FleetGroups<'_>,
         launched: &mut HashMap<String, Timestamp>,
     ) -> Result<(), AwsError> {
-        for member in groups.groups().flat_map(|group| &group.members) {
-            if launched.contains_key(member.id.as_str()) {
-                continue;
-            }
-            let response = match self
-                .ec2
-                .describe_instances()
-                .instance_ids(member.id.as_str())
-                .send()
-                .await
-            {
-                Ok(response) => response,
-                Err(error)
-                    if error
-                        .as_service_error()
-                        .and_then(ProvideErrorMetadata::code)
-                        == Some("InvalidInstanceID.NotFound") =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(call_error(DESCRIBE_INSTANCES, error).into()),
-            };
-            for instance in response
-                .reservations()
+        let missing: Vec<&str> = groups
+            .groups()
+            .flat_map(|group| &group.members)
+            .map(|member| member.id.as_str())
+            .filter(|id| !launched.contains_key(*id))
+            .collect();
+        for ids in missing.chunks(INSTANCE_ID_FILTER_LIMIT) {
+            let filter = ids
                 .iter()
-                .flat_map(Reservation::instances)
-                .filter(|instance| instance.instance_id() == Some(member.id.as_str()))
-            {
-                if let Some(at) = launch_time(instance)? {
-                    launched.insert(member.id.as_str().to_owned(), at);
+                .fold(Filter::builder().name(INSTANCE_ID_FILTER), |filter, id| {
+                    filter.values(*id)
+                })
+                .build();
+            self.visit_instances(filter, |instance, _| {
+                if let (Some(id), Some(at)) = (instance.instance_id(), launch_time(instance)?) {
+                    launched.insert(id.to_owned(), at);
                 }
-            }
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
     }
@@ -926,7 +917,7 @@ impl Fleets {
     async fn visit_group_instances<'n>(
         &self,
         groups: impl Iterator<Item = &'n str>,
-        mut visit: impl FnMut(&Instance, Option<&str>) -> Result<(), AwsError>,
+        visit: impl FnMut(&Instance, Option<&str>) -> Result<(), AwsError>,
     ) -> Result<(), AwsError> {
         let filter = groups
             .fold(
@@ -934,6 +925,14 @@ impl Fleets {
                 FilterBuilder::values,
             )
             .build();
+        self.visit_instances(filter, visit).await
+    }
+
+    async fn visit_instances(
+        &self,
+        filter: Filter,
+        mut visit: impl FnMut(&Instance, Option<&str>) -> Result<(), AwsError>,
+    ) -> Result<(), AwsError> {
         let mut pages = self
             .ec2
             .describe_instances()
@@ -2116,6 +2115,54 @@ mod tests {
                 launched_at: Timestamp::from_unix_millis(LAUNCHED_MILLIS),
                 release_first: false,
             }]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supply_asks_for_all_the_untagged_members_in_one_request() -> TestResult {
+        let harness = Harness::start().await?;
+        let detached: Vec<String> = (0..12).map(|index| format!("i-detached{index}")).collect();
+        let mut members: Vec<(&str, &str)> = detached
+            .iter()
+            .map(|id| (id.as_str(), "InService"))
+            .collect();
+        members.push(("i-tagged", "InService"));
+        members.push(("i-unknown", "Pending"));
+        harness.add_group(FLEET, 14, &members);
+        for (index, id) in detached.iter().enumerate() {
+            harness.add_launch(id, &rfc3339_ago(100 + u64::try_from(index)?));
+            harness.untag(id);
+        }
+        harness.forget_launch("i-unknown");
+
+        let mut into = FleetSupply::default();
+        harness
+            .fleets
+            .supply(fleet(FLEET)?.view(), &mut into)
+            .await?;
+
+        assert_eq!(
+            into.instances.len(),
+            13,
+            "the unknown member is left out: {:?}",
+            into.instances
+        );
+        for (index, id) in detached.iter().enumerate() {
+            let member = into
+                .instances
+                .iter()
+                .find(|member| member.id.as_str() == id)
+                .ok_or("an untagged member was left out")?;
+            assert_eq!(
+                member.launched_at,
+                Timestamp::from_unix_millis(NOW_MILLIS - (100 + u64::try_from(index)?) * 1_000)
+            );
+        }
+        assert_eq!(
+            harness.requests("DescribeInstances"),
+            2,
+            "one for the group tag, one for every member it missed"
         );
         Ok(())
     }
