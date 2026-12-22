@@ -9,6 +9,14 @@ crate::string_enum! {
         Minimum = "minimum",
         /// Capacity is changing to replace an obsolete launch generation.
         VersionSkew = "version_skew",
+        /// The provider announced a Spot interruption of the worker's instance.
+        SpotInterruption = "spot_interruption",
+        /// The provider recommended rebalancing the worker's instance before an interruption.
+        RebalanceRecommendation = "rebalance_recommendation",
+        /// The worker reported that its retirement had started.
+        Retirement = "retirement",
+        /// A speculative fill missed its cleanup deadline, so its instance was cordoned.
+        BackfillFence = "backfill_fence",
         /// A worker stayed idle past its timeout.
         IdleTimeout = "idle_timeout",
         /// A worker was cordoned because measured fleet load stayed below the waterline for the dwell.

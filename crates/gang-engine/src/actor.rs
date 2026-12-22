@@ -35,7 +35,8 @@ use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
     ExecutionTimes, Fence, InputHydration, KillReason, LearnedHistory, LeaseEpoch, ListingLimits,
     Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError, QueueEnd, Queued,
-    RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
+    RecordVersion, Rejection, ReplacementReason, SchedulerSnapshot, WorkerEvacuation,
+    WorkerRetirementApproval,
 };
 use gang_types::{
     ActionResources, AttemptId, BuildId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
@@ -460,6 +461,8 @@ pub enum ControlMsg {
         instance: InstanceId,
         /// Exact standby session to activate, if the fleet has no free dispatch slots.
         standby: Option<WorkerId>,
+        /// Why the instance is replaced; a swap is always a rollout.
+        reason: ReplacementReason,
         /// Result of installing the replacement intent.
         reply: oneshot::Sender<Result<(), CordonError>>,
     },
@@ -838,6 +841,12 @@ impl WorkerChannel {
     }
 }
 
+/// The reason a worker's own report gives for replacing its instance: the provider's evacuation
+/// signal when it sent one, otherwise the worker's retirement.
+fn reported_replacement(evacuation: Option<WorkerEvacuation>) -> ReplacementReason {
+    evacuation.map_or(ReplacementReason::Retirement, ReplacementReason::from)
+}
+
 fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuation> {
     match reason {
         proto::EvacuationReason::Unspecified => None,
@@ -1161,9 +1170,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 fleet,
                 instance,
                 standby,
+                reason,
                 reply,
             } => {
-                self.replace_instance(now, &fleet, &instance, standby.as_ref(), reply);
+                self.replace_instance(now, &fleet, &instance, standby.as_ref(), reason, reply);
             }
             ControlMsg::RetireWorker {
                 worker,
@@ -1225,6 +1235,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
         fleet: &gang_types::FleetName,
         instance: &InstanceId,
         standby: Option<&WorkerId>,
+        reason: ReplacementReason,
         reply: oneshot::Sender<Result<(), CordonError>>,
     ) {
         let result = if let Some(standby) = standby {
@@ -1232,7 +1243,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 .swap_instance(now, fleet, instance, standby, &mut self.effects)
         } else {
             self.scheduler
-                .replace_instance(now, fleet, instance, &mut self.effects)
+                .replace_instance(now, fleet, instance, reason, &mut self.effects)
         };
         self.drain_effects(now);
         let _ = reply.send(result);
@@ -1352,6 +1363,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 now,
                 &registration.fleet,
                 &registration.instance,
+                reported_replacement(evacuation),
                 &mut self.effects,
             );
         }
@@ -1550,9 +1562,13 @@ impl<C: Clock + 'static> ControllerActor<C> {
         };
         let fleet = worker.fleet_name.clone();
         let instance = Arc::clone(&worker.instance);
-        let _ = self
-            .scheduler
-            .replace_instance(now, &fleet, &instance, &mut self.effects);
+        let _ = self.scheduler.replace_instance(
+            now,
+            &fleet,
+            &instance,
+            reported_replacement(evacuation),
+            &mut self.effects,
+        );
         channel.evacuation = evacuation.or(channel.evacuation);
         self.drain_effects(now);
     }
@@ -1580,7 +1596,13 @@ impl<C: Clock + 'static> ControllerActor<C> {
         let instance = Arc::clone(&worker.instance);
         if self
             .scheduler
-            .replace_instance(now, &fleet, &instance, &mut self.effects)
+            .replace_instance(
+                now,
+                &fleet,
+                &instance,
+                ReplacementReason::from(evacuation),
+                &mut self.effects,
+            )
             .is_ok()
         {
             channel.evacuation = Some(evacuation);
@@ -3742,6 +3764,113 @@ mod tests {
                 bound
             );
         }
+    }
+
+    /// The reasons of the replacement cordons the controller would publish.
+    fn replacement_reasons(
+        actor: &mut ControllerActor<TestClock>,
+    ) -> Vec<Option<ReplacementReason>> {
+        let mut into = SchedulerSnapshot::default();
+        actor.scheduler.snapshot(actor.now(), &mut into);
+        into.cordons.iter().map(|cordon| cordon.replacing).collect()
+    }
+
+    fn replace_for_rollout(actor: &mut ControllerActor<TestClock>, key: WorkerKey) {
+        let worker = actor.scheduler.workers().get(key).expect("worker");
+        let (reply, mut result) = oneshot::channel();
+        actor.handle_control_msg(ControlMsg::ReplaceInstance {
+            fleet: worker.fleet_name.clone(),
+            instance: worker.instance.as_ref().clone(),
+            standby: None,
+            reason: ReplacementReason::Rollout,
+            reply,
+        });
+        result.try_recv().expect("reply").expect("replaced");
+    }
+
+    #[test]
+    fn a_provider_evacuation_cordons_for_the_signal_it_reported() {
+        for (evacuation, reason) in [
+            (
+                WorkerEvacuation::SpotInterruption,
+                ReplacementReason::SpotInterruption,
+            ),
+            (
+                WorkerEvacuation::RebalanceRecommendation,
+                ReplacementReason::RebalanceRecommendation,
+            ),
+        ] {
+            let (mut actor, _, _) = actor();
+            let _keeper = active_retirement_epoch(&mut actor);
+            let worker = register_for_retirement(&mut actor, 1, true, None);
+            assert_eq!(replacement_reasons(&mut actor), []);
+            actor.handle_worker_msg(WorkerMsg::Admission {
+                worker: worker.key,
+                evacuation: Some(evacuation),
+                admission: None,
+            });
+            assert_eq!(replacement_reasons(&mut actor), [Some(reason)]);
+        }
+    }
+
+    #[test]
+    fn a_worker_that_registers_retiring_cordons_for_retirement() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let _worker = register_for_retirement(
+            &mut actor,
+            1,
+            true,
+            Some(proto::AdmissionState {
+                retiring: true,
+                evacuating: proto::EvacuationReason::Unspecified as i32,
+            }),
+        );
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::Retirement)]
+        );
+    }
+
+    #[test]
+    fn a_registration_carrying_an_evacuation_cordons_for_that_signal() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let _worker = register_for_retirement(
+            &mut actor,
+            1,
+            true,
+            Some(proto::AdmissionState {
+                retiring: false,
+                evacuating: proto::EvacuationReason::SpotInterruption as i32,
+            }),
+        );
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::SpotInterruption)]
+        );
+    }
+
+    #[test]
+    fn a_controller_replacement_is_a_rollout_and_never_replaces_an_earlier_reason() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let worker = register_for_retirement(&mut actor, 1, true, None);
+        replace_for_rollout(&mut actor, worker.key);
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::Rollout)]
+        );
+        actor.handle_worker_msg(WorkerMsg::Admission {
+            worker: worker.key,
+            evacuation: Some(WorkerEvacuation::SpotInterruption),
+            admission: None,
+        });
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::Rollout)],
+            "the cordon keeps the reason it began with"
+        );
     }
 
     fn register_candidate(

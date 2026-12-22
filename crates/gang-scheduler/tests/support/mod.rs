@@ -43,7 +43,9 @@ use gang_scheduler::{
     candidate_fleets, cmp_reserved_cpu_fraction, select_worker_for_operation,
     weight_for_reservation,
 };
-use gang_spi::{ActionsView, KillReason, ListingLimits, ObservedCapacity, SchedulerSnapshot};
+use gang_spi::{
+    ActionsView, KillReason, ListingLimits, ObservedCapacity, ReplacementReason, SchedulerSnapshot,
+};
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, BuildId, Bytes, Capability, CpuWeight, Digest,
     FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, FleetSet, InstanceId,
@@ -1176,7 +1178,13 @@ impl Sim {
             if self.rng.chance(1, 8) {
                 self.metrics.replacements += 1;
                 self.scheduler
-                    .replace_instance(now, &fleet_name, &inst, &mut self.effects)
+                    .replace_instance(
+                        now,
+                        &fleet_name,
+                        &inst,
+                        ReplacementReason::Rollout,
+                        &mut self.effects,
+                    )
                     .expect("known fleet");
             } else {
                 self.scheduler
@@ -2181,7 +2189,7 @@ impl Sim {
         assert_eq!(self.snap.cordons.len(), self.scheduler.cordons().len());
         for cordon in &self.snap.cordons {
             assert_eq!(
-                cordon.replacing,
+                cordon.replacing.is_some(),
                 self.scheduler
                     .cordons()
                     .is_replacing(cordon.fleet, &cordon.instance),

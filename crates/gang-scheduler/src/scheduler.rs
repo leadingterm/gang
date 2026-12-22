@@ -15,7 +15,7 @@ use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, ScalingConfig};
 use gang_spi::{
     ActionsView, ControllerDrain, LearnedHistory, ListingLimits, Phase, QueueEnd,
-    SchedulerSnapshot, WorkerCacheStats,
+    ReplacementReason, SchedulerSnapshot, WorkerCacheStats,
 };
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, BuildId, Bytes, FleetCatalog, FleetCountError,
@@ -1444,7 +1444,12 @@ impl Scheduler {
             .workers
             .instance_state(record.fleet, &instance)
             .map_or_else(|| vec![worker], |state| state.generations.clone());
-        if let Err(error) = self.cordons.replace(&fleet, &instance, &mut self.workers) {
+        if let Err(error) = self.cordons.replace(
+            &fleet,
+            &instance,
+            ReplacementReason::BackfillFence,
+            &mut self.workers,
+        ) {
             out.push(Effect::BackfillFenceRefused { worker, error });
         }
         for key in generations {
@@ -1580,7 +1585,8 @@ impl Scheduler {
         self.settle_pins(now, &[], &[], out);
     }
 
-    /// Permanently drains a physical instance for replacement.
+    /// Permanently drains a physical instance for replacement; the instance keeps the first
+    /// reason it was cordoned for.
     ///
     /// # Errors
     /// Returns [`CordonError::UnknownFleet`] if the fleet is not configured.
@@ -1589,9 +1595,12 @@ impl Scheduler {
         now: Now,
         fleet: &FleetName,
         instance: &InstanceId,
+        reason: ReplacementReason,
         out: &mut Effects,
     ) -> Result<(), CordonError> {
-        let affected = self.cordons.replace(fleet, instance, &mut self.workers)?;
+        let affected = self
+            .cordons
+            .replace(fleet, instance, reason, &mut self.workers)?;
         self.emit_draining_updates(&affected, out);
         self.settle_pins(now, &[], &[], out);
         Ok(())
@@ -1633,7 +1642,7 @@ impl Scheduler {
             .ok_or_else(|| CordonError::ReplacementUnavailable {
                 worker: standby.clone(),
             })?;
-        self.replace_instance(now, fleet, instance, out)?;
+        self.replace_instance(now, fleet, instance, ReplacementReason::Rollout, out)?;
         self.fill_dispatch_slots(key.1, Some(key.0), now, out);
         self.settle_pins(now, &[], &[], out);
         Ok(())

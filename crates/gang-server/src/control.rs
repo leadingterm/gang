@@ -16,8 +16,8 @@ use gang_spi::{
     CapacityChange, ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled,
     FleetSupply, InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record,
     RecordId, RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
-    RemovalIntent, ScalingAuditEvent, ScalingEventKind, SchedulerPort, SchedulerSnapshot,
-    StateRepositoryPort, Subject, WorkerState,
+    RemovalIntent, ReplacementReason, ScalingAuditEvent, ScalingEventKind, SchedulerPort,
+    SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
 };
 use gang_state::PassStatus;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
@@ -94,6 +94,12 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     roster_pending: WorkerRoster,
     /// The worker registration and deregistration events of the current pass, before recording.
     worker_changes: Vec<ScalingAuditEvent>,
+    /// Replacement cordons whose start the audit log holds.
+    replacements: ReplacementRoster,
+    /// Scratch roster, committed only after its audit events are recorded.
+    replacements_pending: ReplacementRoster,
+    /// The replacement drain starts of the current pass, before recording.
+    replacement_changes: Vec<ScalingAuditEvent>,
     /// Last recorded launch failure reason for each fleet.
     launch_failures: Vec<Option<String>>,
     configured_fleets: bool,
@@ -176,6 +182,9 @@ where
             roster: WorkerRoster::default(),
             roster_pending: WorkerRoster::default(),
             worker_changes: Vec::new(),
+            replacements: ReplacementRoster::default(),
+            replacements_pending: ReplacementRoster::default(),
+            replacement_changes: Vec::new(),
             launch_failures,
             configured_fleets: false,
             infrastructure_window: settings.infrastructure_window,
@@ -298,6 +307,7 @@ where
         if self.record_infrastructure(time.wall).await {
             self.record_worker_changes(time.wall).await;
         }
+        self.record_replacements(time.wall).await;
         self.record_exits(time.wall).await;
         self.record_launch_failures(time.wall).await;
         self.reconciler
@@ -706,6 +716,30 @@ where
         }
         if recorded && self.fence.holds() {
             std::mem::swap(&mut self.roster, &mut self.roster_pending);
+        }
+    }
+
+    /// Records the replacement cordons that appeared since the previous pass, whoever decided
+    /// them: the reconciler for a rollout, the engine for a worker's own report. The cordon
+    /// carries its reason, so the audit row and its cause derive from the one fact.
+    async fn record_replacements(&mut self, at: Timestamp) {
+        self.replacements_pending.clear();
+        self.replacements.diff(
+            &self.hosted,
+            &self.passes,
+            at,
+            &mut self.replacements_pending,
+            &mut self.replacement_changes,
+        );
+        let mut recorded = true;
+        for event in self.replacement_changes.drain(..) {
+            recorded &=
+                Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
+                    .await
+                    .is_ok();
+        }
+        if recorded && self.fence.holds() {
+            std::mem::swap(&mut self.replacements, &mut self.replacements_pending);
         }
     }
 
@@ -1245,7 +1279,11 @@ where
             }
             Action::ReplaceInstance(instance) => {
                 scheduler
-                    .replace_instance(&configs[step.fleet].policy.name, instance)
+                    .replace_instance(
+                        &configs[step.fleet].policy.name,
+                        instance,
+                        ReplacementReason::Rollout,
+                    )
                     .await
             }
             Action::SwapInstance {
@@ -1296,7 +1334,7 @@ where
         if !fence.holds() {
             return Err(event);
         }
-        crate::events::encode_rollout_cause(&mut event);
+        crate::events::encode_detail_cause(&mut event);
         match repository.record_scaling_event(&event).await {
             Ok(seq) => {
                 if let Some(publisher) = publisher {
@@ -1379,6 +1417,57 @@ fn infrastructure_key(id: &str) -> RecordKey {
     RecordKey {
         kind: RecordKind::InfrastructureEvent,
         id: RecordId::new(bytes),
+    }
+}
+
+/// Replacement cordons the audit log holds a start for, sorted by fleet index and instance.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReplacementRoster {
+    recorded: Vec<(usize, Arc<InstanceId>)>,
+}
+
+impl ReplacementRoster {
+    fn clear(&mut self) {
+        self.recorded.clear();
+    }
+
+    /// Appends a drain start for every replacing cordon not yet recorded and lists the cordons
+    /// this pass accounts for in `next`. A cordon with no connected worker to name is retried
+    /// until one connects or the cordon ends.
+    fn diff(
+        &self,
+        hosted: &HostedSnapshot,
+        passes: &[FleetPass],
+        at: Timestamp,
+        next: &mut Self,
+        into: &mut Vec<ScalingAuditEvent>,
+    ) {
+        for cordon in &hosted.snapshot().cordons {
+            let Some(reason) = cordon.replacing else {
+                continue;
+            };
+            let key = (cordon.fleet, Arc::clone(&cordon.instance));
+            if self.recorded.binary_search(&key).is_ok() {
+                next.recorded.push(key);
+                continue;
+            }
+            let Some(fleet) = passes.get(cordon.fleet).map(|pass| &pass.policy.name) else {
+                continue;
+            };
+            let Some(worker) = hosted.workers_on(fleet, &cordon.instance).next() else {
+                continue;
+            };
+            into.push(ScalingAuditEvent {
+                at,
+                fleet: fleet.clone(),
+                kind: ScalingEventKind::DrainStarted {
+                    worker: hosted.snapshot().workers[worker].id.clone(),
+                    detail: None,
+                },
+                cause: Some(reason.into()),
+            });
+            next.recorded.push(key);
+        }
     }
 }
 
@@ -1677,6 +1766,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rollout_replacement_is_audited_as_version_skew() -> gang_testkit::TestResult {
+        let fleets = crate::test_support::fleets();
+        let provisioner = gang_testkit::FakeProvisioner::default();
+        let scheduler = gang_testkit::FakeScheduler::new()?;
+        let repository = gang_testkit::FakeRepository::default();
+        let clock = crate::test_support::clock_at(1_000_000);
+        let instance = InstanceId::try_new("local-1")?;
+        let fleet = fleets.iter().next().ok_or("no fleet")?.policy.name.clone();
+        scheduler.set_fleets(vec![fleet.clone()]);
+        provisioner.set_supply(
+            &fleet,
+            FleetSupply {
+                desired: 1,
+                instances: vec![FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Stale,
+                    id: instance.clone(),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: clock.wall(),
+                    release_first: false,
+                }],
+                ..FleetSupply::default()
+            },
+        );
+        scheduler.set_snapshot(SchedulerSnapshot {
+            workers: vec![draining_worker_state(
+                gang_testkit::worker_on(&instance)?,
+                fleet,
+                clock.wall(),
+            )?],
+            ..SchedulerSnapshot::default()
+        });
+        let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock);
+        control.plan.steps = vec![PlanStep {
+            fleet: 0,
+            action: Action::ReplaceInstance(instance.clone()),
+        }];
+        assert_eq!(
+            control.apply_plan().await,
+            PassOutcome::Completed {
+                applied: 1,
+                failed: 0
+            }
+        );
+        assert!(
+            repository.scaling_events().is_empty(),
+            "the cordon, not the step, is what gets audited"
+        );
+        control.pass().await;
+        let starts: Vec<_> = repository
+            .recorded_scaling_events()
+            .into_iter()
+            .map(crate::events::wire_event)
+            .filter(|event| matches!(event.change, gang_wire::EventChange::DrainStarted { .. }))
+            .collect();
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(starts[0].cause, Some(gang_wire::Cause::VersionSkew));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn drain_steps_apply_to_the_physical_fleet_and_instance() -> gang_testkit::TestResult {
         use gang_reconciler::{DrainReason, NeedCause};
         let fleets = crate::test_support::fleets_of(vec![("first", 4), ("second", 4)]);
@@ -1788,7 +1937,7 @@ mod tests {
             cordons: vec![InstanceCordon {
                 fleet: 0,
                 instance: Arc::new(instance.clone()),
-                replacing: false,
+                replacing: None,
             }],
             workers: vec![draining_worker_state(worker.clone(), fleet, clock.wall())?],
             ..SchedulerSnapshot::default()

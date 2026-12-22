@@ -664,7 +664,7 @@ mod tests {
             snapshot.cordons.push(gang_spi::InstanceCordon {
                 fleet: 0,
                 instance: Arc::new(member.id.clone()),
-                replacing: true,
+                replacing: Some(gang_spi::ReplacementReason::Rollout),
             });
             fleet.supply.instances.push(member);
         }

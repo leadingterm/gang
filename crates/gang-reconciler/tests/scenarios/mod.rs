@@ -42,7 +42,7 @@ fn draining_member_at_cap_does_not_generate_phantom_scale_out() -> TestResult {
     harness.set_desired_capacity(X86, 12);
     harness.supply_mut(X86)?.requested = Some(12);
     harness.set_draining("worker-0", true)?;
-    harness.snapshot.cordons[0].replacing = true;
+    harness.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
     harness.queue(X86, 12)?;
 
     for _ in 0..3 {
@@ -476,7 +476,12 @@ fn rollout_budget_refills_without_losing_serving_capacity() -> TestResult {
         h.connect(X86, name)?;
         h.run();
         assert_eq!(h.snapshot.cordons.len(), drains);
-        assert!(h.snapshot.cordons.iter().all(|cordon| cordon.replacing));
+        assert!(
+            h.snapshot
+                .cordons
+                .iter()
+                .all(|cordon| cordon.replacing.is_some())
+        );
         assert_eq!(
             h.snapshot
                 .workers
@@ -544,7 +549,7 @@ fn exhausted_rollout_budget_allows_idle_surplus_to_drain() -> TestResult {
     h.set_running("old-draining", 1)?;
     h.set_running("old-serving", 1)?;
     h.set_draining("old-draining", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
     h.queue_sized(
         X86,
         3,
@@ -572,7 +577,7 @@ fn exhausted_rollout_budget_allows_idle_surplus_to_drain() -> TestResult {
         h.snapshot
             .cordons
             .iter()
-            .filter(|cordon| cordon.replacing)
+            .filter(|cordon| cordon.replacing.is_some())
             .count(),
         1
     );
@@ -625,7 +630,7 @@ fn last_stale_replacement_drain_preserves_healthy_worker_while_current_boots() -
     h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
     h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
     h.set_draining("local-draining", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
     h.set_desired_capacity(X86, 3);
     h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
     h.supply_mut(X86)?.instances[2].generation = InstanceGeneration::Current;
@@ -703,7 +708,7 @@ fn pending_surge_preserves_serving_capacity_during_an_existing_replacement() -> 
         instance.generation = InstanceGeneration::Stale;
     }
     h.set_draining("local-draining", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
     h.set_desired_capacity(X86, 3);
     h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
     h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
@@ -1273,7 +1278,7 @@ fn stale_busy_instance_is_replaced_at_max_without_duplicate_purchase() -> TestRe
     serve(&mut h, "local-current", secs(60))?;
     h.set_running("local-old", 1)?;
     h.set_draining("local-old", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
 
     let first = changes(&h.run());
     assert!(
@@ -1284,7 +1289,7 @@ fn stale_busy_instance_is_replaced_at_max_without_duplicate_purchase() -> TestRe
     );
     assert!(first.contains(&Change::Scale(X86, 2, 3, NeedCause::Minimum)));
     assert_eq!(h.outlook(X86)?.workers.running, 1);
-    assert!(h.snapshot.cordons[0].replacing);
+    assert!(h.snapshot.cordons[0].replacing.is_some());
     assert!(
         !changes(&h.run())
             .iter()
@@ -1331,7 +1336,7 @@ fn busy_stale_work_creates_replacement_demand_without_a_minimum() -> TestResult 
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
     h.set_draining("local-old", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
 
     let first = changes(&h.run());
     assert!(
@@ -1384,7 +1389,7 @@ fn replacement_intent_survives_current_reconnect_and_model_restart() -> TestResu
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
     h.set_draining("local-old", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
     h.run();
     h.disconnect("local-old")?;
     h.connect(X86, "local-old")?;
@@ -1418,7 +1423,7 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
     serve(&mut h, "local-old", grace + secs(1))?;
     h.set_running("local-old", 1)?;
     h.set_draining("local-old", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
     h.run();
     h.disconnect("local-old")?;
     h.launch(X86, "local-new", InstanceLifecycle::InService, secs(0))?;
@@ -1459,7 +1464,7 @@ fn replacing_cordon_covers_every_connection_of_the_physical_instance() -> TestRe
         current.running_actions = current_running;
         h.snapshot.workers.push(current);
         h.set_draining("local-old", true)?;
-        h.snapshot.cordons[0].replacing = true;
+        h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
 
         let plan = h.run();
         let steps = changes(&plan);
@@ -1468,7 +1473,7 @@ fn replacing_cordon_covers_every_connection_of_the_physical_instance() -> TestRe
             "expected one replacement for the physical instance: {plan:?}"
         );
         assert!(h.snapshot.workers.iter().all(|worker| worker.draining));
-        assert!(h.snapshot.cordons[0].replacing);
+        assert!(h.snapshot.cordons[0].replacing.is_some());
         let outlook = h.outlook(X86)?;
         assert_eq!(outlook.workers.running, old_running + current_running);
         assert_eq!(
@@ -1494,7 +1499,7 @@ fn idle_replacing_instance_is_destroyed() -> TestResult {
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
     h.set_draining("local-old", true)?;
-    h.snapshot.cordons[0].replacing = true;
+    h.snapshot.cordons[0].replacing = Some(gang_spi::ReplacementReason::Rollout);
 
     let retirement = h.run();
     assert_termination_mode(&retirement, "local-old", TerminationMode::Replace);
@@ -2590,7 +2595,7 @@ fn absent_and_ordered_cordon_registry_entries_do_not_consume_live_budget() -> Te
     w.h.snapshot.cordons.push(gang_spi::InstanceCordon {
         fleet: X86,
         instance: std::sync::Arc::new(InstanceId::try_new("local-absent")?),
-        replacing: false,
+        replacing: None,
     });
     settle_low(&mut w);
     w.h.advance(secs(300));

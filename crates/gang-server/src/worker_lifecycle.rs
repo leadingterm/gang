@@ -906,7 +906,7 @@ pub(crate) mod tests {
                 snapshot.cordons.push(InstanceCordon {
                     fleet: 0,
                     instance: Arc::new(victim.instance.clone()),
-                    replacing: false,
+                    replacing: None,
                 });
             }
             let candidates = gang_types::FleetSet::prefix(1)?;
@@ -1633,7 +1633,7 @@ pub(crate) mod tests {
             cordons: vec![InstanceCordon {
                 fleet: 0,
                 instance: Arc::new(instance.clone()),
-                replacing: true,
+                replacing: Some(gang_spi::ReplacementReason::Rollout),
             }],
             ..SchedulerSnapshot::default()
         };
@@ -1851,7 +1851,7 @@ pub(crate) mod tests {
             snapshot.cordons.push(InstanceCordon {
                 fleet: 0,
                 instance: Arc::new(instance.clone()),
-                replacing: false,
+                replacing: None,
             });
             let mut hosted = HostedSnapshot::default();
             hosted.replace(&mut snapshot);

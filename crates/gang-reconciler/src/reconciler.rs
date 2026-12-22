@@ -1186,7 +1186,6 @@ impl Reconciler {
                 let workers = &pass.hosted.snapshot().workers;
                 Action::SwapInstance {
                     instance,
-                    worker: workers[worker.worker].id.clone(),
                     standby: workers[successor.worker].id.clone(),
                 }
             };
@@ -1613,7 +1612,7 @@ mod tests {
             snapshot.cordons.push(gang_spi::InstanceCordon {
                 fleet: 0,
                 instance: Arc::new(instance),
-                replacing: false,
+                replacing: None,
             });
         }
         let mut hosted = HostedSnapshot::default();

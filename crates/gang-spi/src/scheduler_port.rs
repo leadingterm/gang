@@ -15,13 +15,13 @@ use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
     ActionEnvironment, ActionResources, BuildId, Bytes, Ec2InstanceArn, FleetCatalog, FleetName,
     FleetProperties, FleetSet, InstanceId, InstanceType, NonZeroDuration, OperationId,
-    OperationName, Refusal, Resources, SourceId, Url, WorkerId, WorkerLifetime,
+    OperationName, Refusal, Resources, ScalingCause, SourceId, Url, WorkerId, WorkerLifetime,
 };
 
 use crate::{
     ActionMemoryPool, ActionStore, Authenticated, BoxedError, CompletionRates, ContentStore,
     FleetSupply, LeaseEpoch, ObservationSink, OperationAttribution, Peer, PortError, RecordKey,
-    RecordVersion, port,
+    RecordVersion, WorkerEvacuation, port,
 };
 
 /// Whether a worker session negotiated irreversible retirement with the controller.
@@ -147,7 +147,8 @@ pub trait SchedulerPort: Send + Sync {
         draining: bool,
     ) -> Result<(), PortError>;
 
-    /// Permanently drains an instance for replacement, including future connections.
+    /// Permanently drains an instance for replacement, including future connections. The first
+    /// reason applied to an instance is the one its cordon keeps.
     ///
     /// # Errors
     /// Returns a port error if the intent cannot be applied.
@@ -155,6 +156,7 @@ pub trait SchedulerPort: Send + Sync {
         &self,
         fleet: &FleetName,
         instance: &InstanceId,
+        reason: ReplacementReason,
     ) -> Result<(), PortError>;
 
     /// Cordons the old instance and activates the observed standby atomically.
@@ -403,6 +405,42 @@ pub struct SchedulerSnapshot {
     pub stores: Vec<EngineStore>,
 }
 
+/// Why a physical instance is permanently cordoned for replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplacementReason {
+    /// The instance runs an obsolete launch generation that a rollout replaces.
+    Rollout,
+    /// The provider announced a Spot interruption of the instance.
+    SpotInterruption,
+    /// The provider recommended rebalancing the instance before an interruption.
+    RebalanceRecommendation,
+    /// The worker reported that its retirement had started.
+    Retirement,
+    /// A speculative fill missed its cleanup deadline.
+    BackfillFence,
+}
+
+impl From<WorkerEvacuation> for ReplacementReason {
+    fn from(evacuation: WorkerEvacuation) -> Self {
+        match evacuation {
+            WorkerEvacuation::RebalanceRecommendation => Self::RebalanceRecommendation,
+            WorkerEvacuation::SpotInterruption => Self::SpotInterruption,
+        }
+    }
+}
+
+impl From<ReplacementReason> for ScalingCause {
+    fn from(reason: ReplacementReason) -> Self {
+        match reason {
+            ReplacementReason::Rollout => Self::VersionSkew,
+            ReplacementReason::SpotInterruption => Self::SpotInterruption,
+            ReplacementReason::RebalanceRecommendation => Self::RebalanceRecommendation,
+            ReplacementReason::Retirement => Self::Retirement,
+            ReplacementReason::BackfillFence => Self::BackfillFence,
+        }
+    }
+}
+
 /// One controller-owned cordon, shared across all connections of a physical instance.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InstanceCordon {
@@ -410,8 +448,8 @@ pub struct InstanceCordon {
     pub fleet: usize,
     /// Immutable physical instance identity.
     pub instance: Arc<InstanceId>,
-    /// Whether this cordon permanently replaces an outdated worker build.
-    pub replacing: bool,
+    /// Why this cordon permanently replaces its instance, or `None` for an ordinary drain.
+    pub replacing: Option<ReplacementReason>,
 }
 
 impl Clone for InstanceCordon {
@@ -1051,19 +1089,19 @@ mod tests {
 
     use http_body_util::BodyExt;
 
-    use super::{BoxedError, InstanceCordon, full_body};
+    use super::{BoxedError, InstanceCordon, ReplacementReason, full_body};
 
     #[test]
     fn instance_cordon_clone_from_shares_the_immutable_identity() -> Result<(), BoxedError> {
         let source = InstanceCordon {
             fleet: 3,
             instance: std::sync::Arc::new(gang_types::InstanceId::try_new("instance-a")?),
-            replacing: true,
+            replacing: Some(ReplacementReason::Retirement),
         };
         let mut target = InstanceCordon {
             fleet: 1,
             instance: std::sync::Arc::new(gang_types::InstanceId::try_new("instance-b")?),
-            replacing: false,
+            replacing: None,
         };
         target.clone_from(&source);
         assert_eq!(target, source);

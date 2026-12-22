@@ -2043,7 +2043,7 @@ mod tests {
         world.snapshot.cordons.push(gang_spi::InstanceCordon {
             fleet: 0,
             instance: Arc::new(gang_types::InstanceId::try_new("local-1").unwrap()),
-            replacing: false,
+            replacing: None,
         });
         world.observe(0);
         exact(world.rates.fleet(0).total_load.cpu, 1.0);
