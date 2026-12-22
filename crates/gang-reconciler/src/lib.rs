@@ -83,4 +83,4 @@ pub use pass_time::PassTime;
 pub use plan::{Action, DrainReason, NeedCause, Plan, PlanStep, TerminationCause};
 pub use profile::SourceProfiles;
 pub use reconciler::Reconciler;
-pub use startup::{StartupCause, StartupHold};
+pub use startup::{FailedStart, StartupCause, StartupHold};

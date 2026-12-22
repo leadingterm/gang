@@ -8,10 +8,10 @@ use futures::future::BoxFuture;
 use gang_clock::{Clock, Interval, Tick, Timestamp};
 use gang_config::{Fleets, PluginSet, WorkerLifecycleConfig};
 use gang_spi::{
-    ApplyRecords, ExpiringRecordPort, Fence, FleetIncarnation, Lease, LeaseLapsed, PortError,
-    ProvisionerPort, Record, RecordChange, RecordId, RecordKey, RecordKind, RecordVersion,
-    RecoveryHealth, RecoveryMember, Rejection, RemovalCause, RemovalIntent, RemovalProgress,
-    RetirementSupport, TerminationMode, WorkerAdmission,
+    ApplyRecords, ExpiringRecordPort, Fence, FleetIncarnation, InstanceGeneration, Lease,
+    LeaseLapsed, PortError, ProvisionerPort, Record, RecordChange, RecordId, RecordKey, RecordKind,
+    RecordVersion, RecoveryHealth, RecoveryMember, Rejection, RemovalCause, RemovalIntent,
+    RemovalProgress, RetirementSupport, TerminationMode, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, InstanceType, NonZeroDuration};
 use opentelemetry::KeyValue;
@@ -113,6 +113,7 @@ pub(crate) enum LifecycleError {
 pub(crate) struct NeverRegistered {
     pub(crate) incarnation: FleetIncarnation,
     pub(crate) instance_type: Option<InstanceType>,
+    pub(crate) generation: InstanceGeneration,
 }
 
 pub(crate) struct WorkerLifecycle {
@@ -555,6 +556,7 @@ impl WorkerLifecycle {
         let failed = NeverRegistered {
             incarnation: member.incarnation.clone(),
             instance_type: member.instance_type,
+            generation: member.generation,
         };
         let committed = self
             .retire(
@@ -1354,7 +1356,7 @@ pub(crate) mod tests {
             lifecycle: gang_types::InstanceLifecycle::InService,
             launched_at: now,
             release_first: false,
-            generation: gang_spi::InstanceGeneration::Current,
+            generation: InstanceGeneration::Current,
         });
         Ok(true)
     }
@@ -1372,7 +1374,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refused_current_generation_cancel_finishes_the_surplus_drain() -> TestResult {
         production_drain(ProductionDrain {
-            generation: gang_spi::InstanceGeneration::Current,
+            generation: InstanceGeneration::Current,
             ..ARM_DRAIN
         })
         .await
@@ -1468,6 +1470,7 @@ pub(crate) mod tests {
             },
             health,
             instance_type: None,
+            generation: InstanceGeneration::Current,
         })
     }
 

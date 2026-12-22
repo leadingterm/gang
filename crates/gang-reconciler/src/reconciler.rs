@@ -14,9 +14,7 @@ use gang_spi::{
     FleetInstance, FleetSupply, InstanceGeneration, ObservedCapacity, TerminationMode, WorkerState,
 };
 use gang_types::health::CLIENT_REROUTE_BOUND;
-use gang_types::{
-    InstanceCapacities, InstanceId, InstanceLifecycle, InstanceType, NonZeroBytes, SaturatingInto,
-};
+use gang_types::{InstanceCapacities, InstanceId, InstanceLifecycle, NonZeroBytes, SaturatingInto};
 
 use crate::activity::Activity;
 use crate::demand::place;
@@ -26,7 +24,7 @@ use crate::observations::{Observations, Seen};
 use crate::pass_time::PassTime;
 use crate::plan::{Action, DrainReason, NeedCause, Plan, PlanStep, TerminationCause};
 use crate::profile::SourceProfiles;
-use crate::startup::{self, Startup, StartupCause, StartupHold};
+use crate::startup::{self, FailedStart, Startup, StartupCause, StartupHold};
 use crate::vectors::CapacityVector;
 use crate::wait::{Capacity, WorkPlanner};
 
@@ -243,7 +241,6 @@ pub struct Reconciler {
     readiness: Vec<Option<Duration>>,
     orphan_plan: Plan,
     startup: Startup,
-    removal_reports_failed_starts: bool,
 }
 
 impl Reconciler {
@@ -291,7 +288,6 @@ impl Reconciler {
             readiness: vec![None; fleets.len()],
             orphan_plan: Plan::new(),
             startup: Startup::new(fleets.len()),
-            removal_reports_failed_starts: false,
         }
     }
 
@@ -329,7 +325,9 @@ impl Reconciler {
                 fleets.get(index).map(|fleet| {
                     let capacity = &self.capacities[index];
                     let usable = capacity.reliable.saturating_add(capacity.draining());
-                    // The same ceiling the fleet's purchases obey: what it has, and the probe.
+                    // The same rule the fleet's purchases obey, from a different base: placement
+                    // counts what the fleet can host now (`usable`, and its unhosted instances),
+                    // purchases what the fleet has requested (`desired`, and its unborn ones).
                     let limit = match (&fleet.supply.launch_failure, &fleet.startup) {
                         (Some(_), _) => usable,
                         (None, Some(hold)) => {
@@ -517,18 +515,12 @@ impl Reconciler {
     }
 
     /// Counts an instance of the fleet at `fleet` that ended without a worker ever registering on
-    /// it, as a provider-side removal saw it. The next pass settles it with the others.
-    pub fn failed_start(
-        &mut self,
-        fleet: usize,
-        instance: &InstanceId,
-        launch: (Timestamp, Option<InstanceType>),
-        cause: StartupCause,
-    ) {
-        let (launched_at, instance_type) = launch;
-        let counts = self.launched_this_term(launched_at);
-        self.startup
-            .failed(fleet, instance, instance_type, cause, counts);
+    /// it, as a provider-side removal saw it. The next pass settles it with the others. An
+    /// instance reported twice, here and by the orphan rule, is one attempt and one strike.
+    pub fn failed_start(&mut self, fleet: usize, start: FailedStart) {
+        if self.launched_this_term(start.launched_at) {
+            self.startup.failed(fleet, start);
+        }
     }
 
     /// Forgets a failed termination so the next good pass may retry it.
@@ -560,6 +552,7 @@ impl Reconciler {
             let serving = self.serving.len();
             let orphans = plan.steps.len();
             let mut census = Census::default();
+            self.startup.target(index, &fleet.supply.target_generation);
             for (position, instance) in fleet.supply.instances.iter().enumerate() {
                 let protected = fleet.handover_protected.binary_search(&instance.id).is_ok()
                     && pass
@@ -597,15 +590,9 @@ impl Reconciler {
                     Standing::Retained | Standing::Ordered => {}
                 }
             }
-            fleet.startup = self.startup.settle(
-                index,
-                fleet.policy.boot_grace,
-                (pass.now, pass.wall),
-                (
-                    &fleet.supply.target_generation,
-                    fleet.supply.instances.iter().map(|member| &member.id),
-                ),
-            );
+            fleet.startup =
+                self.startup
+                    .settle(index, fleet.policy.boot_grace, (pass.now, pass.wall));
             let unborn = fleet.supply.desired.saturating_sub(census.live);
             let capacity = &mut self.capacities[index];
             capacity.live = census.live;
@@ -784,29 +771,25 @@ impl Reconciler {
             .map(|_| launched_for);
         self.observations
             .observe_connection(fleet, &instance.id, sample);
-        if instance.generation != InstanceGeneration::Stale {
-            self.startup.served(fleet);
-        }
+        self.startup.served(fleet, instance.generation);
     }
 
-    /// Counts an orphan as a failed start unless a worker ever registered on it, it was launched
-    /// before this term, when nothing here saw its start, or the provisioner's own removal for
-    /// never registering reports its failed starts.
+    /// Counts an orphan as a failed start unless a worker ever registered on it. One the
+    /// provisioner's own removal for never registering reports as well is the same attempt.
     fn note_failed_start(&mut self, fleet: usize, instance: &FleetInstance) {
-        if self.removal_reports_failed_starts
-            || !self.observations.weigh_failed_start(fleet, &instance.id)
-        {
+        if !self.observations.weigh_failed_start(fleet, &instance.id) {
             return;
         }
-        let counts = self.launched_this_term(instance.launched_at);
-        self.startup
-            .failed(fleet, &instance.id, None, StartupCause::Orphan, counts);
-    }
-
-    /// Declares that the provisioner removes instances that never register and reports each through
-    /// [`Reconciler::failed_start`], so the orphan rule leaves their failed starts to it.
-    pub fn leave_failed_starts_to_removal(&mut self) {
-        self.removal_reports_failed_starts = true;
+        self.failed_start(
+            fleet,
+            FailedStart {
+                instance: instance.id.clone(),
+                instance_type: None,
+                launched_at: instance.launched_at,
+                generation: instance.generation,
+                cause: StartupCause::Orphan,
+            },
+        );
     }
 
     /// Whether an instance launched at `launched_at` started under this term's observation.

@@ -4379,6 +4379,8 @@ async fn orphans_hold_the_fleet_until_a_worker_registers() -> TestResult {
 
     let mut requests = Vec::new();
     for round in 0..2 {
+        // A launch follows the pass that bought it.
+        clock.advance(Duration::from_secs(1));
         fleet.set_supply(
             &fleet_name(),
             supply_with(&orphaned(round), clock.wall(), 1),
@@ -4449,7 +4451,69 @@ fn unregistered_member(
         },
         health: gang_spi::RecoveryHealth::Healthy,
         instance_type: Some(InstanceType::try_new(instance_type)?),
+        generation: gang_spi::InstanceGeneration::Current,
     })
+}
+
+/// A fleet whose provisioner removes instances that never register, as the worker lifecycle
+/// task does after `registration_grace`.
+struct ManagedFleet<'a> {
+    clock: &'a Arc<gang_clock::TestClock>,
+    fleets: &'a gang_config::Fleets<gang_testkit::TestPlugins>,
+    provisioner: &'a FakeProvisioner,
+    repository: &'a FakeRepository,
+    lifecycle: &'a crate::worker_lifecycle::WorkerLifecycle,
+    grace: NonZeroDuration,
+}
+
+impl ManagedFleet<'_> {
+    /// The provider launches `name`; no worker registers on it; the lifecycle commits its removal
+    /// after `registration_grace` and the provider detaches the member and then terminates it,
+    /// lowering the group's desired capacity. Nothing sets the supply after the launch.
+    async fn fail(&self, control: &mut TestControl<'_>, name: &str) -> TestResult {
+        let grace = self.grace;
+        // A launch follows the pass that bought it.
+        self.clock.advance(Duration::from_secs(1));
+        self.provisioner
+            .set_supply(&fleet_name(), supply_with(name, self.clock.wall(), 1));
+        control.pass().await;
+        self.clock.advance(grace.get());
+        let member = unregistered_member(name, self.clock.wall() - grace.get(), "r5d.4xlarge")?;
+        let incarnation = member.incarnation.clone();
+        let removed = self
+            .lifecycle
+            .recover(
+                self.repository,
+                member,
+                self.clock.wall(),
+                grace.get(),
+                grace,
+            )
+            .await?;
+        assert_eq!(removed, Some(gang_spi::RemovalCause::NeverRegistered));
+        let record = self
+            .lifecycle
+            .status(self.repository, &incarnation)
+            .await?
+            .ok_or("the removal is committed")?;
+        let crate::worker_lifecycle::State::Retiring(intent) = record.value.state else {
+            return Err("the committed record is retiring".into());
+        };
+        assert_eq!(intent.mode, gang_spi::TerminationMode::ScaleIn);
+        let removing = self.fleets.iter().next().ok_or("one fleet")?.fleet();
+        for _ in 0..2 {
+            self.provisioner
+                .reconcile_removal(
+                    &gang_testkit::fence::valid_fence(),
+                    removing,
+                    &incarnation,
+                    intent,
+                )
+                .await?;
+        }
+        control.pass().await;
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -4485,30 +4549,26 @@ async fn instances_that_never_register_hold_a_generation_that_never_served() -> 
     .with_publisher(publisher(&hub))
     .with_worker_lifecycle(&lifecycle, presence);
 
-    // Each bad instance is removed for never registering, as the lifecycle task does after
-    // `registration_grace`, and its removal leaves the group.
-    let fail = async |control: &mut TestControl<'_>, name: &str| -> TestResult {
-        fleet.set_supply(&fleet_name(), supply_with(name, clock.wall(), 1));
-        control.pass().await;
-        clock.advance(grace.get());
-        let removed = lifecycle
-            .recover(
-                &repository,
-                unregistered_member(name, clock.wall() - grace.get(), "r5d.4xlarge")?,
-                clock.wall(),
-                grace.get(),
-                grace,
-            )
-            .await?;
-        assert_eq!(removed, Some(gang_spi::RemovalCause::NeverRegistered));
-        fleet.set_supply(&fleet_name(), FleetSupply::default());
-        control.pass().await;
-        Ok(())
+    let world = ManagedFleet {
+        clock: &clock,
+        fleets: &fleets,
+        provisioner: &fleet,
+        repository: &repository,
+        lifecycle: &lifecycle,
+        grace,
     };
+    let fail = async |control: &mut TestControl<'_>, name: &str| world.fail(control, name).await;
 
     fail(&mut control, "boot-0").await?;
     let first = fleet.desired_requests().len();
-    assert!(first >= 1, "the first failed attempt is bought again");
+    assert!(
+        first >= 1,
+        "the first failed attempt is bought again: removing the instance lowered the group"
+    );
+    assert_eq!(
+        fleet.termination_calls(),
+        [(instance_id("boot-0"), gang_spi::TerminationMode::ScaleIn)]
+    );
     fail(&mut control, "boot-1").await?;
     assert_eq!(
         fleet.desired_requests().len(),
@@ -4520,25 +4580,6 @@ async fn instances_that_never_register_hold_a_generation_that_never_served() -> 
     assert_eq!(hold.strikes, 2);
     assert_eq!(hold.cause, gang_wire::StartupCause::NeverRegistered);
     assert_eq!(hold.instance_type.as_deref(), Some("r5d.4xlarge"));
-    let events = repository.scaling_events();
-    let named: Vec<_> = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            ScalingEventKind::ExitedEarly { instance, failure } => {
-                Some((instance.as_str(), failure.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(named.len(), 2, "{named:?}");
-    assert!(
-        named
-            .iter()
-            .all(|(_, failure)| failure.contains("registration_grace")
-                && failure.contains("r5d.4xlarge")),
-        "{named:?}"
-    );
-
     // A worker serving on an instance of the current generation proves it: the strikes clear and
     // a later failed start of one bad type holds nothing.
     let good = instance_id("good-0");
