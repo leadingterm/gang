@@ -45,6 +45,12 @@
       if (strcmp(argv[1], "barrier")) return 2;
       addr.sin_port = htons(30000);
       if (bind(fd, (void *)&addr, sizeof(addr)) || listen(fd, 1)) return 2;
+      int peer = socket(AF_INET, SOCK_STREAM, 0);
+      if (peer < 0 || connect(peer, (void *)&addr, sizeof(addr))) return 2;
+      int accepted = accept(fd, NULL, NULL);
+      char token = 'y';
+      if (accepted < 0 || write(peer, &token, 1) != 1 || read(accepted, &token, 1) != 1 ||
+          token != 'y') return 2;
       int control = socket(AF_UNIX, SOCK_STREAM, 0);
       struct sockaddr_un un = {.sun_family = AF_UNIX, .sun_path = "control.sock"};
       char byte = 'x';

@@ -126,6 +126,56 @@ mod linux {
         Ok(())
     }
 
+    /// Two simultaneous actions each bind `127.0.0.1:30000`, connect to themselves and then wait
+    /// for the other to have done the same: both being bound at once proves their loopbacks are
+    /// distinct, with or without a network grant.
+    async fn check_private_loopback(
+        root: &Path,
+        pool: &Path,
+        network: bool,
+        names: [&str; 2],
+    ) -> Result<()> {
+        let dirs = names.map(|name| root.join("work").join(name).join("work"));
+        for dir in &dirs {
+            fs::create_dir_all(dir)?;
+        }
+        let first = UnixListener::bind(dirs[0].join("control.sock"))?;
+        let second = UnixListener::bind(dirs[1].join("control.sock"))?;
+        let a = start(root, pool, names[0], network, "barrier", "127.0.0.1")?;
+        let b = start(root, pool, names[1], network, "barrier", "127.0.0.1")?;
+        let both_bound = format!(
+            "{} and {} did not both bind 127.0.0.1:30000 in time",
+            names[0], names[1]
+        );
+        let ((mut a_control, _), (mut b_control, _)) =
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::try_join!(first.accept(), second.accept())
+            })
+            .await
+            .map_err(|_| both_bound.clone())??;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut a_ready = [0];
+            let mut b_ready = [0];
+            tokio::try_join!(
+                a_control.read_exact(&mut a_ready),
+                b_control.read_exact(&mut b_ready)
+            )?;
+            a_control.write_all(b"x").await?;
+            b_control.write_all(b"x").await
+        })
+        .await
+        .map_err(|_| both_bound)??;
+        a.wait(0).await?;
+        b.wait(0).await?;
+        eprintln!(
+            "action network: {} and {} each bound 127.0.0.1:30000 at once and connected to themselves ({})",
+            names[0],
+            names[1],
+            if network { "granted" } else { "offline" },
+        );
+        Ok(())
+    }
+
     async fn check_granted_termination(root: &Path, pool: &Path) -> Result<()> {
         let work = root.join("work/granted-termination/work");
         fs::create_dir_all(&work)?;
@@ -213,33 +263,12 @@ mod linux {
                 signal(&listener).await?;
             }
         }
-        let dirs =
-            ["parallel-a", "parallel-b"].map(|name| root.join("work").join(name).join("work"));
-        for dir in &dirs {
-            fs::create_dir_all(dir)?;
+        for (network, names) in [
+            (true, ["parallel-granted-a", "parallel-granted-b"]),
+            (false, ["parallel-offline-a", "parallel-offline-b"]),
+        ] {
+            check_private_loopback(&root, pool, network, names).await?;
         }
-        let first = UnixListener::bind(dirs[0].join("control.sock"))?;
-        let second = UnixListener::bind(dirs[1].join("control.sock"))?;
-        let a = start(&root, pool, "parallel-a", true, "barrier", "127.0.0.1")?;
-        let b = start(&root, pool, "parallel-b", true, "barrier", "127.0.0.1")?;
-        let ((mut a_control, _), (mut b_control, _)) =
-            tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::try_join!(first.accept(), second.accept())
-            })
-            .await??;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut a_ready = [0];
-            let mut b_ready = [0];
-            tokio::try_join!(
-                a_control.read_exact(&mut a_ready),
-                b_control.read_exact(&mut b_ready)
-            )?;
-            a_control.write_all(b"x").await?;
-            b_control.write_all(b"x").await
-        })
-        .await??;
-        a.wait(0).await?;
-        b.wait(0).await?;
         check_granted_termination(&root, pool).await?;
         check_prerequisites(&root, pool, &config_path, &text).await?;
         fs::write(root.join("all-done"), b"done")?;
