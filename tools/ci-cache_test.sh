@@ -310,7 +310,7 @@ check 'repository stage fits compressed budget' test "$(compressed_size "$repo_s
 # An action result as Bazel stores it: one output, and the seconds its execution took (1..126).
 action_result() {
   printf '\x12\x49\x0a\x01x\x12\x44\x0a\x40%s\x10\x01\x4a\x08\x3a\x02\x08\x01\x42\x02\x08' "$2"
-  printf "\\x$(printf '%02x' "$(($1 + 1))")"
+  printf '%b' "\\x$(printf '%02x' "$(($1 + 1))")"
 }
 cached_result() { # seconds, output key, result key, stage: a result and its blob, the blob holding payload $5
   mkdir -p "$4/disk/ac/00" "$4/disk/cas/00"
