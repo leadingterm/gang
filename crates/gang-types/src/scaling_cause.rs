@@ -11,7 +11,8 @@ crate::string_enum! {
         VersionSkew = "version_skew",
         /// The provider announced a Spot interruption of the worker's instance.
         SpotInterruption = "spot_interruption",
-        /// The provider recommended rebalancing the worker's instance before an interruption.
+        /// Historical: v0.4.13 cordoned an instance on a provider rebalance recommendation. Later
+        /// releases ignore the recommendation; the cause stays so those rows still decode.
         RebalanceRecommendation = "rebalance_recommendation",
         /// The worker reported that its retirement had started.
         Retirement = "retirement",

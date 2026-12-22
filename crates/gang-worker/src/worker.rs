@@ -672,19 +672,7 @@ async fn preemption<P: NodeLifecyclePort, C, A>(
                     );
                     Some(notice)
                 }
-                Ok(None) => {
-                    if evacuation.borrow().is_none() {
-                        match provisioner.rebalance_recommended().await {
-                            Ok(true) => {
-                                evacuation.send_replace(Some(WorkerEvacuation::RebalanceRecommendation));
-                                tracing::info!("worker rebalance recommended");
-                            }
-                            Ok(false) => {}
-                            Err(error) => tracing::warn!(%error, "rebalance recommendation check failed"),
-                        }
-                    }
-                    None
-                }
+                Ok(None) => None,
                 Err(error) => {
                     tracing::warn!(error = %gang_types::error_chain(&error), "preemption check failed");
                     None

@@ -603,15 +603,7 @@ async fn dispatch_keep_alive(
     controller: &ControllerHandle,
     worker_key: WorkerKey,
 ) -> Result<(), InboundError> {
-    let evacuation = match keep_alive.evacuation() {
-        proto::EvacuationReason::Unspecified => None,
-        proto::EvacuationReason::RebalanceRecommendation => {
-            Some(gang_spi::WorkerEvacuation::RebalanceRecommendation)
-        }
-        proto::EvacuationReason::SpotInterruption => {
-            Some(gang_spi::WorkerEvacuation::SpotInterruption)
-        }
-    };
+    let evacuation = crate::actor::reported_evacuation(keep_alive.evacuation());
     let cache = keep_alive.cache.map(cache_stats_from_proto);
     let memory_capacity = keep_alive.memory_capacity.map(Bytes::new);
     let inflight = keep_alive

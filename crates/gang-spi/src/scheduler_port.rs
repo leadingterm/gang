@@ -412,8 +412,6 @@ pub enum ReplacementReason {
     Rollout,
     /// The provider announced a Spot interruption of the instance.
     SpotInterruption,
-    /// The provider recommended rebalancing the instance before an interruption.
-    RebalanceRecommendation,
     /// The worker reported that its retirement had started.
     Retirement,
     /// A speculative fill missed its cleanup deadline.
@@ -423,7 +421,6 @@ pub enum ReplacementReason {
 impl From<WorkerEvacuation> for ReplacementReason {
     fn from(evacuation: WorkerEvacuation) -> Self {
         match evacuation {
-            WorkerEvacuation::RebalanceRecommendation => Self::RebalanceRecommendation,
             WorkerEvacuation::SpotInterruption => Self::SpotInterruption,
         }
     }
@@ -434,7 +431,6 @@ impl From<ReplacementReason> for ScalingCause {
         match reason {
             ReplacementReason::Rollout => Self::VersionSkew,
             ReplacementReason::SpotInterruption => Self::SpotInterruption,
-            ReplacementReason::RebalanceRecommendation => Self::RebalanceRecommendation,
             ReplacementReason::Retirement => Self::Retirement,
             ReplacementReason::BackfillFence => Self::BackfillFence,
         }

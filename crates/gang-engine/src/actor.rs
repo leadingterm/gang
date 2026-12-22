@@ -847,11 +847,21 @@ fn reported_replacement(evacuation: Option<WorkerEvacuation>) -> ReplacementReas
     evacuation.map_or(ReplacementReason::Retirement, ReplacementReason::from)
 }
 
-fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuation> {
+/// Whether an admission state says the worker already refuses work: it is retiring, or an
+/// earlier release confirmed a rebalance recommendation to it, which that worker latches and never
+/// clears. The controller no longer confirms a recommendation, but such a worker still declines
+/// every assignment, so it is drained like a retiring one.
+fn refuses_work(state: proto::AdmissionState) -> bool {
+    state.retiring || state.evacuating() == proto::EvacuationReason::RebalanceRecommendation
+}
+
+/// The evacuation a worker's request asks for. A rebalance recommendation asks for none: workers
+/// of earlier releases still report it, and acting on it gave up machines the provider never
+/// took. A worker that has already applied one is a state, not a request: see [`refuses_work`].
+pub(crate) fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuation> {
     match reason {
-        proto::EvacuationReason::Unspecified => None,
-        proto::EvacuationReason::RebalanceRecommendation => {
-            Some(WorkerEvacuation::RebalanceRecommendation)
+        proto::EvacuationReason::Unspecified | proto::EvacuationReason::RebalanceRecommendation => {
+            None
         }
         proto::EvacuationReason::SpotInterruption => Some(WorkerEvacuation::SpotInterruption),
     }
@@ -1357,7 +1367,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
         let evacuation = admission
             .as_ref()
             .and_then(|state| reported_evacuation(state.evacuating()));
-        let reported_retiring = admission.as_ref().is_some_and(|state| state.retiring);
+        let reported_retiring = admission.as_ref().is_some_and(|state| refuses_work(*state));
         if reported_retiring || evacuation.is_some() {
             let _ = self.scheduler.replace_instance(
                 now,
@@ -1551,8 +1561,9 @@ impl<C: Clock + 'static> ControllerActor<C> {
             return;
         }
         let evacuation = reported_evacuation(admission.evacuating());
-        let newly_retiring = admission.retiring && !channel.reported_retiring;
-        channel.reported_retiring |= admission.retiring;
+        let refuses = refuses_work(admission);
+        let newly_retiring = refuses && !channel.reported_retiring;
+        channel.reported_retiring |= refuses;
         let evacuation_changed = evacuation.is_some() && channel.evacuation != evacuation;
         if !(newly_retiring && channel.request.is_none() || evacuation_changed) {
             return;
@@ -1607,9 +1618,6 @@ impl<C: Clock + 'static> ControllerActor<C> {
         {
             channel.evacuation = Some(evacuation);
             let reason = match evacuation {
-                WorkerEvacuation::RebalanceRecommendation => {
-                    proto::EvacuationReason::RebalanceRecommendation
-                }
                 WorkerEvacuation::SpotInterruption => proto::EvacuationReason::SpotInterruption,
             };
             self.send_to_worker(
@@ -3789,28 +3797,86 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_evacuation_cordons_for_the_signal_it_reported() {
-        for (evacuation, reason) in [
-            (
-                WorkerEvacuation::SpotInterruption,
-                ReplacementReason::SpotInterruption,
-            ),
-            (
-                WorkerEvacuation::RebalanceRecommendation,
-                ReplacementReason::RebalanceRecommendation,
-            ),
-        ] {
-            let (mut actor, _, _) = actor();
-            let _keeper = active_retirement_epoch(&mut actor);
-            let worker = register_for_retirement(&mut actor, 1, true, None);
-            assert_eq!(replacement_reasons(&mut actor), []);
-            actor.handle_worker_msg(WorkerMsg::Admission {
-                worker: worker.key,
-                evacuation: Some(evacuation),
-                admission: None,
-            });
-            assert_eq!(replacement_reasons(&mut actor), [Some(reason)]);
-        }
+    fn an_interruption_notice_cordons_and_is_confirmed() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let mut worker = register_for_retirement(&mut actor, 1, true, None);
+        assert_eq!(replacement_reasons(&mut actor), []);
+        actor.handle_worker_msg(WorkerMsg::Admission {
+            worker: worker.key,
+            evacuation: reported_evacuation(proto::EvacuationReason::SpotInterruption),
+            admission: None,
+        });
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::SpotInterruption)]
+        );
+        assert!(
+            std::iter::from_fn(|| worker.outbound.try_recv().ok())
+                .any(|message| matches!(message, WorkerOutbound::EvacuationConfirmed(_)))
+        );
+    }
+
+    #[test]
+    fn a_rebalance_recommendation_in_a_keep_alive_installs_no_cordon() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let mut worker = register_for_retirement(&mut actor, 1, true, None);
+        actor.handle_worker_msg(WorkerMsg::Admission {
+            worker: worker.key,
+            evacuation: reported_evacuation(proto::EvacuationReason::RebalanceRecommendation),
+            admission: None,
+        });
+        assert_eq!(replacement_reasons(&mut actor), []);
+        assert!(
+            !std::iter::from_fn(|| worker.outbound.try_recv().ok())
+                .any(|message| matches!(message, WorkerOutbound::EvacuationConfirmed(_))),
+            "a recommendation is not confirmed to the worker"
+        );
+        let member = actor.scheduler.workers().get(worker.key).expect("worker");
+        assert!(actor.can_cancel_drain(&member.fleet_name, &member.instance));
+    }
+
+    #[test]
+    fn a_worker_registering_with_a_latched_recommendation_is_cordoned_as_retiring() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let _worker = register_for_retirement(
+            &mut actor,
+            1,
+            true,
+            Some(proto::AdmissionState {
+                retiring: false,
+                evacuating: proto::EvacuationReason::RebalanceRecommendation as i32,
+            }),
+        );
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::Retirement)],
+            "the worker already refuses work: an earlier release confirmed the recommendation"
+        );
+    }
+
+    #[test]
+    fn a_keep_alive_reporting_a_latched_recommendation_cordons_as_retiring() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let worker = register_for_retirement(&mut actor, 1, true, None);
+        assert_eq!(replacement_reasons(&mut actor), []);
+        actor.handle_worker_msg(WorkerMsg::Admission {
+            worker: worker.key,
+            evacuation: None,
+            admission: Some(proto::AdmissionState {
+                retiring: false,
+                evacuating: proto::EvacuationReason::RebalanceRecommendation as i32,
+            }),
+        });
+        assert_eq!(
+            replacement_reasons(&mut actor),
+            [Some(ReplacementReason::Retirement)]
+        );
+        let member = actor.scheduler.workers().get(worker.key).expect("worker");
+        assert!(!actor.can_cancel_drain(&member.fleet_name, &member.instance));
     }
 
     #[test]

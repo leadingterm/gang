@@ -396,15 +396,6 @@ impl NodeLifecyclePort for Aws {
         Ok(runtime.metadata.preemption_notice().await?)
     }
 
-    async fn rebalance_recommended(&self) -> Result<bool, PortError> {
-        Ok(self
-            .runtime()
-            .await?
-            .metadata
-            .rebalance_recommended()
-            .await?)
-    }
-
     async fn parked(&self) -> Result<bool, PortError> {
         let runtime = self.runtime().await?;
         Ok(runtime.metadata.parked().await?)

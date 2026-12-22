@@ -299,9 +299,6 @@ fn confirmed_evacuation(
 ) -> Option<proto::EvacuationReason> {
     let reason = match signal? {
         gang_spi::WorkerEvacuation::SpotInterruption => proto::EvacuationReason::SpotInterruption,
-        gang_spi::WorkerEvacuation::RebalanceRecommendation => {
-            proto::EvacuationReason::RebalanceRecommendation
-        }
     };
     (epoch == Some(confirmation.epoch) && confirmation.reason == reason as i32).then_some(reason)
 }
@@ -352,9 +349,6 @@ impl TelemetrySource for WorkerTelemetry {
         match self.evacuation.as_ref().and_then(|state| *state.borrow()) {
             Some(gang_spi::WorkerEvacuation::SpotInterruption) => {
                 proto::EvacuationReason::SpotInterruption
-            }
-            Some(gang_spi::WorkerEvacuation::RebalanceRecommendation) => {
-                proto::EvacuationReason::RebalanceRecommendation
             }
             None => proto::EvacuationReason::Unspecified,
         }
@@ -2621,14 +2615,6 @@ pub(crate) mod tests {
         );
         assert_eq!(confirmed_evacuation(None, confirmation, Some(spot)), None);
         assert_eq!(confirmed_evacuation(Some(7), confirmation, None), None);
-        assert_eq!(
-            confirmed_evacuation(
-                Some(7),
-                confirmation,
-                Some(gang_spi::WorkerEvacuation::RebalanceRecommendation),
-            ),
-            None
-        );
     }
 
     #[test]
