@@ -93,8 +93,11 @@ Add new release notes in a uniquely named `changes/<topic>.md` fragment instead
 of appending to the shared Unreleased section. Use one or more headings from
 `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed`,
 `### Security` and `### Upgrade notes`, each followed by nonempty bullets;
-indent continuation lines under their bullet. Fragments may be edited before
-release, but released fragments are immutable and retained as history. The
-root `CHANGELOG.md` is the legacy archive; releases generate the current section
-and reconstruct later history from fragments and tags before appending it.
+indent continuation lines under their bullet. A fragment describes a change of
+product behaviour (what an operator sees and must do, and why), never CI, test
+or release-process work, and never an incident of one deployment: the commit
+history records those. Fragments may be edited before release, but released
+fragments are immutable and retained as history. The root `CHANGELOG.md` is the
+legacy archive; releases generate the current section and reconstruct later
+history from fragments and tags before appending it.
 

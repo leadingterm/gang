@@ -9,6 +9,6 @@
 
 ### Upgrade notes
 
-- v0.4.15 does not start on a `gang.toml` that sets `[dashboard] max_listed_waiters` (unknown keys are rejected). Remove the key before upgrading.
-- A client that reads `actions.running[].waiters` (v0.4.13 and v0.4.14) finds no `waiters` on a v0.4.15 server and answers unknown for every build while an action runs, never not executing. Read `builds[].waiting` instead.
+- v0.4.15 does not start on a `gang.toml` that sets `[dashboard] max_listed_waiters` (unknown keys are rejected). Remove the key before upgrading; a `gang.toml` without it also starts on v0.4.14 and v0.4.13, so the edit can be made first and a rollback needs no further edit.
+- A client that reads `actions.running[].waiters` (v0.4.13 and v0.4.14) finds no `waiters` on a v0.4.15 server and answers unknown for every build while an action runs, never not executing. Read `builds[].waiting` instead. After a rollback to v0.4.14 a client that reads only `waiting` finds none on that server and must treat it as unknown.
 - For `server.stop_timeout` (41 minutes by default) after a controller takes over, a build that does not wait has no `waiting`: its streams can remain on the controller it replaced. A build that waits has its counts at once. At any time a build without a count and active within `client_action_timeout` has none either.
