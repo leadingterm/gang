@@ -139,34 +139,41 @@ setup=.github/actions/setup-bazel/action.yml
 promotion=.github/workflows/cache-promotion.yml
 save_action=.github/actions/save-bazel-cache/action.yml
 yq -o=json '.' "$promotion" | jq -e '
-  .on.push.branches == ["main"] and
-  .concurrency.group == "cache-promotion-${{ github.ref }}" and
-  .concurrency["cancel-in-progress"] == false and
-  .permissions == {"contents":"read","actions":"read"} and
-  .jobs.promote.permissions == {"contents":"read","actions":"write"} and
-  .jobs.promote.strategy["max-parallel"] == 1 and
-  ([.jobs.promote.steps[] | select(.uses == "./.github/actions/setup-nix") | .with["cache-save"]] == [null]) and
-  ([.jobs.promote.strategy.matrix.include[] | [.arch, .["compilation-mode"], .["snapshot-budget"]]] ==
-    [["x86","opt","1000000000"],["arm","opt","1000000000"],["x86","fastbuild","2250000000"],["arm","fastbuild","2000000000"]]) and
-  ([.jobs.select.steps[] | select(.name == "Select qualified queue run") | .run | contains("tools/queue_ci.py cache ")] == [true]) and
-  ([.jobs.promote.steps[] | .run // "" | select(test("bazel (build|test)"))] | length == 0)
+  def require($ok; $message): if $ok then . else error($message) end;
+  require(.on.push.branches == ["main"]; "promotion runs only for pushes to main") |
+  require(.concurrency.group == "cache-promotion-${{ github.ref }}"; "promotion serializes per ref") |
+  require(.concurrency["cancel-in-progress"] == false; "promotion never cancels a running promotion") |
+  require(.permissions == {"contents":"read","actions":"read"}; "promotion reads by default") |
+  require(.jobs.promote.permissions == {"contents":"read","actions":"write"}; "only the promote job writes actions") |
+  require(.jobs.promote.strategy["max-parallel"] == 1; "promotions run one at a time") |
+  require([.jobs.promote.steps[] | select(.uses == "./.github/actions/setup-nix") | .with["cache-save"]] == [null]; "promotion does not save the Nix cache") |
+  require([.jobs.promote.strategy.matrix.include[] | [.arch, .["compilation-mode"], .["snapshot-budget"]]] ==
+    [["x86","opt","1000000000"],["arm","opt","1000000000"],["x86","fastbuild","2250000000"],["arm","fastbuild","2000000000"]]; "promotion budgets per architecture and mode") |
+  require([.jobs.select.steps[] | select(.name == "Select qualified queue run") | .run | contains("tools/queue_ci.py cache ")] == [true]; "promotion selects the queue run with queue_ci.py cache") |
+  require([.jobs.promote.steps[] | .run // "" | select(test("bazel (build|test)"))] | length == 0; "promotion builds and tests nothing")
 ' >/dev/null
 yq -o=json '.runs.steps' "$setup" | jq -e '
-  [.[] | select((.uses // "") | startswith("actions/cache/"))] |
-  length == 1 and (.[0].uses | startswith("actions/cache/restore@")) and
-  .[0].with["restore-keys"] == "${{ steps.name.outputs.default-inputs }}"
+  def require($ok; $message): if $ok then . else error($message) end;
+  [.[] | select((.uses // "") | startswith("actions/cache/"))] as $caches |
+  require($caches | length == 1; "setup-bazel uses one cache action, found \($caches | length)") |
+  require($caches[0].uses | startswith("actions/cache/restore@"); "setup-bazel only restores, found \($caches[0].uses)") |
+  require($caches[0].with["restore-keys"] == "${{ steps.name.outputs.default-inputs }}"; "setup-bazel restores by the input fingerprint, found \($caches[0].with["restore-keys"])")
 ' >/dev/null
 yq -o=json '.runs.steps' "$save_action" | jq -e '
-  ([.[] | select((.uses // "") | startswith("actions/cache/save@")) | .if] == ["steps.admit.outcome == '\''success'\''"]) and
-  ([.[] | select(.name == "Verify publication and retire the previous generation") | .if] == ["steps.verify.outcome == '\''success'\''"]) and
-  ([.[] | select(.id == "admit") | .if] == ["steps.current.outputs.current == '\''true'\''"]) and
-  ([.[] | select(.name == "Retire caches that no job can restore") | .if] == ["steps.current.outputs.current == '\''true'\''"]) and
-  ([.[] | select(.name == "Prepare snapshot") | .shell] == ["nix develop -c bash --noprofile --norc -euo pipefail {0}"])
+  def require($ok; $message): if $ok then . else error($message) end;
+  def expect($found; $wanted; $message): require($found == $wanted; "\($message): expected \($wanted | tojson), found \($found | tojson)");
+  expect([.[] | select((.uses // "") | startswith("actions/cache/save@")) | .if]; ["steps.admit.outcome == '\''success'\''"]; "the cache is saved only after admission") |
+  expect([.[] | select(.name == "Verify publication and retire the previous generation") | .if]; ["steps.verify.outcome == '\''success'\''"]; "the previous generation is retired only after verification") |
+  expect([.[] | select(.id == "admit") | .if]; ["steps.current.outputs.current == '\''true'\''"]; "admission runs only for the current generation") |
+  expect([.[] | select(.name == "Retire caches that no job can restore") | .if]; ["steps.current.outputs.current == '\''true'\''"]; "retirement runs only for the current generation") |
+  expect([.[] | select(.name == "Prepare snapshot") | .shell]; ["nix develop -c bash --noprofile --norc -euo pipefail {0}"]; "the snapshot is prepared in the devShell")
 ' >/dev/null
 
 bazel=$(yq -er '.runs.steps[] | select(.name == "Mark the start of the build") | .env.SAVE' "$setup")
 yq -o=json '.runs.steps' .github/actions/setup-nix/action.yml | jq -e '
-  [.[] | select((.uses // "") | startswith("nix-community/cache-nix-action@")) | .with.save] == ["false","false"]
+  def require($ok; $message): if $ok then . else error($message) end;
+  [.[] | select((.uses // "") | startswith("nix-community/cache-nix-action@")) | .with.save] as $saves |
+  require($saves == ["false","false"]; "both Nix cache actions must not save: expected [\"false\",\"false\"], found \($saves | tojson)")
 ' >/dev/null
 bazel=$(translate "$bazel")
 restore=$(yq -er '.runs.steps[] | select(.id == "restore") | .if' "$setup")

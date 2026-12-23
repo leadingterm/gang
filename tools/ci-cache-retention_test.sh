@@ -13,7 +13,8 @@ gh() {
     'api repos/example/gang/actions/caches?per_page=100 --paginate') jq -c '{actions_caches: .}' "$INVENTORY" ;;
     'api --method DELETE repos/example/gang/actions/caches/'*' --silent')
       local cache_id=${4##*/}
-      jq -e --argjson id "$cache_id" 'any(.[]; .id == $id)' "$INVENTORY" >/dev/null
+      jq -e --argjson id "$cache_id" 'any(.[]; .id == $id)' "$INVENTORY" >/dev/null ||
+        { echo "deleted cache $cache_id, which the inventory does not hold: $(jq -c 'map(.id)' "$INVENTORY")" >&2; return 1; }
       jq --argjson id "$cache_id" 'map(select(.id != $id))' "$INVENTORY" > "$INVENTORY.new"
       mv "$INVENTORY.new" "$INVENTORY"
       printf '%s\n' "$cache_id" >> "$DELETIONS"
@@ -22,6 +23,12 @@ gh() {
   esac
 }
 export -f gh
+
+inventory_ids() { # JSON array of the cache ids the inventory must hold, in order
+  local found
+  found=$(jq -c 'map(.id)' "$INVENTORY")
+  [[ $found == "$1" ]] || { echo "expected the inventory to hold cache ids $1, found $found" >&2; exit 1; }
+}
 
 reset_inventory() {
   : > "$DELETIONS"
@@ -49,7 +56,7 @@ if retention replace; then exit 1; fi
 publish 900000000
 retention replace
 [[ $(<"$DELETIONS") == 1 ]]
-jq -e 'map(.id) == [2,3,4,5]' "$INVENTORY" >/dev/null
+inventory_ids '[2,3,4,5]'
 
 reset_inventory
 retention reject
@@ -58,7 +65,7 @@ publish 900000000
 if retention admit; then exit 1; fi
 retention reject
 [[ $(<"$DELETIONS") == 5 ]]
-jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
+inventory_ids '[1,2,3,4]'
 
 # `limit` owns the snapshot's budget; GitHub stores a few hundredths of a percent more than it measures (run 51013394035:
 # 1000079198 stored against 999890095 measured), and only the totals decide whether the replacement holds.
@@ -66,14 +73,14 @@ reset_inventory
 publish 1009999999
 retention replace
 [[ $(<"$DELETIONS") == 1 ]]
-jq -e 'map(.id) == [2,3,4,5]' "$INVENTORY" >/dev/null
+inventory_ids '[2,3,4,5]'
 
 # A refusal names the condition that failed and deletes only the published generation.
 refused() { # message fragment: the replacement is refused for it, and only generation 5 goes
   if retention replace 2>"$scratch/refusal"; then echo "replacement must be refused: $1" >&2; exit 1; fi
   grep -qF -- "$1" "$scratch/refusal" || { echo "refusal does not say '$1':" >&2; cat "$scratch/refusal" >&2; exit 1; }
   [[ $(<"$DELETIONS") == 5 ]]
-  jq -e 'map(.id) == [1,2,3,4]' "$INVENTORY" >/dev/null
+  inventory_ids '[1,2,3,4]'
 }
 reset_inventory
 publish 0
@@ -124,7 +131,7 @@ jq -n --arg ref "$ref" --arg prefix "$prefix" '[
 if retention admit; then echo 'a repository full of unrestorable caches must refuse admission before the purge' >&2; exit 1; fi
 retention purge
 [[ $(<"$DELETIONS") == $'21\n22\n23\n24\n25' ]]
-jq -e 'map(.id) == [26,27,28,29]' "$INVENTORY" >/dev/null
+inventory_ids '[26,27,28,29]'
 retention admit
 : > "$DELETIONS"
 retention purge

@@ -86,12 +86,14 @@ for s in x86_64-linux aarch64-linux aarch64-darwin; do
 done
 [[ $(wc -l <"$sums" | tr -d ' ') == 3 ]] || fail "unexpected entries in $sums"
 yq -o=json '.' "$action_dir/action.yml" | jq -e '
+  def require($ok; $message): if $ok then . else error($message) end;
   [.runs.steps[] | select(.id == "nix-archive")] as $fetch
   | [.runs.steps[] | select((.uses // "") | startswith("nixbuild/nix-quick-install-action@"))] as $install
-  | ($fetch | length == 1) and ($install | length == 1)
-  and $fetch[0].env.NIX_VERSION == "2.34.7"
-  and $install[0].with.nix_version == "${{ steps.nix-archive.outputs.version }}"
-  and $install[0].with.nix_archives_url == "${{ steps.nix-archive.outputs.url }}"
-  and ([.runs.steps[].id // ""] | index("nix-archive")) < ([.runs.steps[] | (.uses // "") | startswith("nixbuild/")] | index(true))
+  | require($fetch | length == 1; "one nix-archive step, found \($fetch | length)")
+  | require($install | length == 1; "one nix-quick-install step, found \($install | length)")
+  | require($fetch[0].env.NIX_VERSION == "2.34.7"; "the fetch step pins Nix 2.34.7, found \($fetch[0].env.NIX_VERSION)")
+  | require($install[0].with.nix_version == "${{ steps.nix-archive.outputs.version }}"; "the install takes the verified version, found \($install[0].with.nix_version)")
+  | require($install[0].with.nix_archives_url == "${{ steps.nix-archive.outputs.url }}"; "the install unpacks the verified archive, found \($install[0].with.nix_archives_url)")
+  | require(([.runs.steps[].id // ""] | index("nix-archive")) < ([.runs.steps[] | (.uses // "") | startswith("nixbuild/")] | index(true)); "the fetch step runs before the install")
 ' >/dev/null || fail "the install does not unpack what the fetch step verified"
 echo "setup-nix: the pinned Nix archive is verified, retried on a bad response, and the only thing the install unpacks"

@@ -67,7 +67,8 @@ skopeo() {
     'login --authfile '*'/auth.json --username AWS --password-stdin 000000000000.dkr.ecr.eu-north-1.amazonaws.com')
       local password; IFS= read -r password; [[ $password == password ]] ;;
     '--policy '*'/local-source-policy.json copy --authfile '*'/auth.json --preserve-digests oci-archive:'*" docker://$REPO:${DIGEST#sha256:}")
-      jq -e '. == {"default":[{"type":"reject"}],"transports":{"oci-archive":{"":[{"type":"insecureAcceptAnything"}]}}}' "$2" >/dev/null || return 1
+      jq -e '. == {"default":[{"type":"reject"}],"transports":{"oci-archive":{"":[{"type":"insecureAcceptAnything"}]}}}' "$2" >/dev/null ||
+        { echo "skopeo policy: expected reject by default and oci-archive accepted only, found $(jq -c . "$2")" >&2; return 1; }
       [[ $CASE != failed_push ]] || return 1
       : >"$RUNNER_TEMP/pushed" ;;
     *) return 1 ;;
