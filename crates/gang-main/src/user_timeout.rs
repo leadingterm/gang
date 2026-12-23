@@ -31,7 +31,12 @@ impl gang_tls::Listener for UserTimeoutListener {
 
     async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
         let (stream, address) = gang_tls::Listener::accept(&mut self.listener).await?;
-        gang_os::set_tcp_user_timeout(&stream, self.timeout)?;
+        // A failure costs only this connection its kernel abort: hyper's keepalive still covers a
+        // peer that reads. Failing `accept` would instead make the accept loop back off and delay
+        // every other client.
+        if let Err(error) = gang_os::set_tcp_user_timeout(&stream, self.timeout) {
+            tracing::warn!(%error, %address, "serving a connection without a TCP user timeout");
+        }
         Ok((stream, address))
     }
 
@@ -59,6 +64,20 @@ mod tests {
         let _client = TcpStream::connect(address).await?;
         let (server, _) = listener.accept().await?;
         assert_eq!(rustix::net::sockopt::tcp_user_timeout(&server)?, 1500);
+        Ok(())
+    }
+
+    /// A timeout the kernel will not take stands in for any failure to set the option: the
+    /// connection must still be accepted, because failing `accept` makes the accept loop back off
+    /// and delay every other client.
+    #[tokio::test]
+    async fn a_connection_is_accepted_when_the_user_timeout_cannot_be_set() -> TestResult {
+        let bound = TcpListener::bind("127.0.0.1:0").await?;
+        let address = bound.local_addr()?;
+        let mut listener = UserTimeoutListener::new(bound, Duration::ZERO);
+        let _client = TcpStream::connect(address).await?;
+        let (server, _) = listener.accept().await?;
+        assert!(server.nodelay()?, "the connection is served as any other");
         Ok(())
     }
 
