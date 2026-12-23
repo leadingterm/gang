@@ -2,8 +2,8 @@
 """Select every visible lint test and every visible test affected by the diff for PR preflight.
 
 A changed file that no rule in the Bazel graph lists, or that the graph cannot place, selects every test.
-The manifest also says whether the e2e scenarios run: they do when a changed file reaches the e2e harness
-bundle, which the merge queue runs, and the manifest states why they do or do not."""
+The manifest also says whether the e2e scenarios and the VFS VM test run, each of which the merge queue runs: they
+do when a changed file reaches the target they run on, and the manifest states why they do or do not."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ VISIBLE_TESTS = (
 )
 # The e2e scenarios run on this target's output, so a change that reaches it can fail them.
 E2E_BUNDLE = "//crates/gang-e2e:bundle"
+# The lazy VFS test in the privileged VM is this target: its dependencies are the files that can fail it.
+VFS_VM_TEST = "//e2e:vfs_linux_vm"
 # OpenTofu contracts need only the OpenTofu toolchain, which has its own seed, not the gang binary.
 OPENTOFU_TESTS = 'attr("tags", "(^|, |\\[)opentofu(, |\\]$)", //...)'
 
@@ -73,11 +75,21 @@ def select(base: str, head: str) -> dict[str, list[str] | bool | str]:
     tests = {label for label in visible if not LINT.search(label)}
     opentofu = query(OPENTOFU_TESTS)
 
-    def manifest(selected: set[str], build_binary: bool, e2e: bool, reason: str) -> dict[str, list[str] | bool | str]:
-        return {"lint": lint, "tests": sorted(selected), "build_binary": build_binary, "e2e": e2e, "e2e_reason": reason}
+    def manifest(
+        selected: set[str], build_binary: bool, e2e: tuple[bool, str], vfs_vm: tuple[bool, str],
+    ) -> dict[str, list[str] | bool | str]:
+        return {
+            "lint": lint, "tests": sorted(selected), "build_binary": build_binary,
+            "e2e": e2e[0], "e2e_reason": e2e[1], "vfs_vm": vfs_vm[0], "vfs_vm_reason": vfs_vm[1],
+        }
 
     def all_tests() -> dict[str, list[str] | bool | str]:
-        return manifest(tests, True, True, "the change cannot be attributed to a part of the graph")
+        unattributed = (True, "the change cannot be attributed to a part of the graph")
+        return manifest(tests, True, unattributed, unattributed)
+
+    def gate(target: str, affected: set[str]) -> tuple[bool, str]:
+        reaches = target in affected
+        return reaches, f"a changed file reaches {target}" if reaches else f"no changed file reaches {target}"
 
     seeds: list[str] = []
     sources: dict[str, str] | None = None
@@ -98,7 +110,11 @@ def select(base: str, head: str) -> dict[str, list[str] | bool | str]:
             return all_tests()
         seeds.append(label)
     if not seeds:
-        return manifest(set(), False, False, "documentation only: no changed file reaches the e2e harness")
+        return manifest(
+            set(), False,
+            (False, "documentation only: no changed file reaches the e2e harness"),
+            (False, "documentation only: no changed file reaches the VFS VM test"),
+        )
     seed_set = " ".join(sorted(set(seeds)))
     # A seed that no rule in the graph lists is consumed outside it: by a repository rule or a module
     # extension, like modules.lock.json or a patch series. Its tests are unknowable here, so run them all.
@@ -107,9 +123,10 @@ def select(base: str, head: str) -> dict[str, list[str] | bool | str]:
         return all_tests()
     affected = query(f"rdeps(//..., set({seed_set}))")
     selected = tests & affected
-    reaches = E2E_BUNDLE in affected
-    reason = f"a changed file reaches {E2E_BUNDLE}" if reaches else f"no changed file reaches {E2E_BUNDLE}"
-    return manifest(selected, bool(selected - opentofu) or "//:gang" in affected, reaches, reason)
+    return manifest(
+        selected, bool(selected - opentofu) or "//:gang" in affected,
+        gate(E2E_BUNDLE, affected), gate(VFS_VM_TEST, affected),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
