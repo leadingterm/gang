@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use rustix::fs::{
     AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, fchmod, futimens, openat, utimensat,
 };
+use tokio::sync::Semaphore;
 use vfs_store::{BlockingScope, Flights};
 
 use crate::disk::{DiskCas, WriteOutcome};
@@ -500,7 +501,7 @@ impl TreeCache {
     }
 
     /// Like [`Self::get_or_materialize`], but fetches any file blobs missing from [`DiskCas`]
-    /// through `tiered` first, with at most `concurrency` file fetches in flight.
+    /// through `tiered` first, within `window`.
     ///
     /// Returns `Ok(None)` if any file in the subtree cannot be retained in [`DiskCas`]
     /// or if cache caps cannot be satisfied without evicting leased trees.
@@ -514,7 +515,7 @@ impl TreeCache {
         root: Digest,
         directories: &HashMap<Digest, Directory>,
         tiered: &Tiered<F, S>,
-        concurrency: NonZeroUsize,
+        window: DownloadWindow,
     ) -> Result<Option<TreeLease>, PortError>
     where
         F: std::borrow::Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
@@ -536,7 +537,7 @@ impl TreeCache {
         let pins = tokio::select! {
             biased;
             () = self.inner.scope.cancelled() => return Err(PortError::unavailable("tree fetch cancelled")),
-            pins = fetch_tree_files(&plan, tiered, concurrency) => pins?,
+            pins = fetch_tree_files(&plan, tiered, &window) => pins?,
         };
         let Some(staging_pins) = pins else {
             return Ok(None);
@@ -599,10 +600,29 @@ impl TreeCache {
     }
 }
 
+/// The file fetches in flight at once for the trees of one attempt. Trees fetched together draw
+/// from one window, so whichever has files to fetch uses what the others leave free.
+#[derive(Debug, Clone)]
+pub struct DownloadWindow {
+    slots: Arc<Semaphore>,
+    size: NonZeroUsize,
+}
+
+impl DownloadWindow {
+    /// A window of `size` fetches in flight.
+    #[must_use]
+    pub fn new(size: NonZeroUsize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(size.get())),
+            size,
+        }
+    }
+}
+
 async fn fetch_tree_files<F, S>(
     plan: &TreePlan,
     tiered: &Tiered<F, S>,
-    concurrency: NonZeroUsize,
+    window: &DownloadWindow,
 ) -> Result<Option<Vec<CasPin>>, PortError>
 where
     F: std::borrow::Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
@@ -620,6 +640,8 @@ where
     });
     let mut fetched = futures::stream::iter(keys)
         .map(|key| async move {
+            // The window is never closed.
+            let _slot = window.slots.acquire().await;
             (
                 key.digest,
                 tiered
@@ -627,7 +649,7 @@ where
                     .await,
             )
         })
-        .buffer_unordered(concurrency.get());
+        .buffer_unordered(window.size.get());
     while let Some((digest, outcome)) = fetched.next().await {
         match outcome? {
             FetchOutcome::Empty => {}
@@ -1408,7 +1430,7 @@ mod tests {
     use parking_lot::Mutex;
     use prost::Message as _;
 
-    use super::{EvictedTree, TreeCache, TreeCacheConfig};
+    use super::{DownloadWindow, EvictedTree, TreeCache, TreeCacheConfig};
     use crate::disk::DiskCas;
     use crate::layout::{DETERMINISTIC_MTIME_SECS, blob_path};
     use crate::lru::{BlobMode, CacheKey};
@@ -1786,7 +1808,12 @@ mod tests {
         let digest = Digest::from_bytes(b"missing file");
         let (root, directories) = build_single_file_tree("file", digest, false)?;
         let result = cache
-            .get_or_materialize_from(root, &directories, &tiered, std::num::NonZeroUsize::MIN)
+            .get_or_materialize_from(
+                root,
+                &directories,
+                &tiered,
+                DownloadWindow::new(std::num::NonZeroUsize::MIN),
+            )
             .await;
         assert!(
             matches!(result, Err(gang_spi::PortError::NotFound(gang_spi::Subject::Blob(found))) if found == digest)

@@ -2486,6 +2486,7 @@ fn store_error_status(error: &PortError) -> rpc_proto::Status {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use gang_cas::DownloadWindow;
     use std::collections::HashMap;
     use std::fs;
     use std::num::NonZeroUsize;
@@ -3830,7 +3831,7 @@ pub(crate) mod tests {
                 None
             };
             let mut first = Box::pin(trees.get_or_materialize_from(
-                root, &directories, &tiered_a, NonZeroUsize::MIN,
+                root, &directories, &tiered_a, DownloadWindow::new(NonZeroUsize::MIN),
             ));
             if blocked_probe.is_some() {
                 assert!(futures::poll!(first.as_mut()).is_pending());
@@ -3845,7 +3846,7 @@ pub(crate) mod tests {
                 assert_eq!(a.usage().promised, 0);
             }
             let mut second = Box::pin(trees.get_or_materialize_from(
-                root, &directories, &tiered_b, NonZeroUsize::MIN,
+                root, &directories, &tiered_b, DownloadWindow::new(NonZeroUsize::MIN),
             ));
             assert!(futures::poll!(second.as_mut()).is_pending());
             drop(first);
@@ -3993,7 +3994,7 @@ pub(crate) mod tests {
                 stalled_root,
                 &stalled_dirs,
                 &tiered,
-                NonZeroUsize::MIN,
+                DownloadWindow::new(NonZeroUsize::MIN),
             ));
             tokio::select! {
                 () = stalled.notified() => {},

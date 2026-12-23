@@ -51,4 +51,4 @@ pub use stats::CasStats;
 pub use tiered::{
     FetchOutcome, OwnedInput, RELAYED_READS_PER_ATTEMPT, ReadStats, SharedPortError, Tiered,
 };
-pub use trees::{EvictedTree, TreeCache, TreeCacheConfig, TreeLease};
+pub use trees::{DownloadWindow, EvictedTree, TreeCache, TreeCacheConfig, TreeLease};
