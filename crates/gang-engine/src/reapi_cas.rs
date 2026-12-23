@@ -1186,11 +1186,16 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             .budget
             .acquire(retained_bytes + workspace_bytes.max(framed_len(retained_bytes)))
             .await?;
-        let responses: Vec<_> = stream::iter(digests)
-            .map(|(proto, digest)| read_batch_item(&*self.store, use_zstd, proto, digest))
-            .buffered(BATCH_IO_CONCURRENCY)
-            .collect()
-            .await;
+        let store = Arc::clone(&self.store);
+        let responses: Vec<_> = tokio::spawn(async move {
+            stream::iter(digests)
+                .map(|(proto, digest)| read_batch_item(&*store, use_zstd, proto, digest))
+                .buffered(BATCH_IO_CONCURRENCY)
+                .collect()
+                .await
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?;
 
         let response = BatchReadBlobsResponse { responses };
         let encoded = response.encoded_len() as u64;
