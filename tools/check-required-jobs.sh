@@ -2,21 +2,23 @@
 # Guard the PR preflight and the merge-queue validation graph.
 set -euo pipefail
 
-if (( $# > 3 )); then
-  echo "usage: $0 [ci.yml [pr.yml [e2e.yml]]]" >&2
+if (( $# > 4 )); then
+  echo "usage: $0 [ci.yml [pr.yml [e2e.yml [vfs-vm.yml]]]]" >&2
   exit 2
 fi
 script_dir=$(cd "$(dirname "$0")" && pwd)
 ci=${1-"$script_dir/../.github/workflows/ci.yml"}
 pr=${2-"$script_dir/../.github/workflows/pr.yml"}
 e2e=${3-"$script_dir/../.github/workflows/e2e.yml"}
+vfs=${4-"$script_dir/../.github/workflows/vfs-vm.yml"}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 yq -o=json '.' "$ci" >"$scratch/ci.json"
 yq -o=json '.' "$pr" >"$scratch/pr.json"
 yq -o=json '.' "$e2e" >"$scratch/e2e.json"
+yq -o=json '.' "$vfs" >"$scratch/vfs.json"
 
-jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slurpfile e2e "$scratch/e2e.json" '
+jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slurpfile e2e "$scratch/e2e.json" --slurpfile vfs "$scratch/vfs.json" '
   def require($ok; $message): if $ok then . else error($message) end;
   def deps: (.needs // [] | if type == "string" then [.] else . end | sort);
   def scope: (.if // "" | gsub("^\\$\\{\\{\\s*|\\s*\\}\\}$"; "") | gsub("^\\s+|\\s+$"; ""));
@@ -60,10 +62,15 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
     | require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.if == "env.BAZEL_BASELINE_KEY == '\'''\''" and .with.name == "preflight-dependencies-${{ matrix.seed }}" and .with."if-no-files-found" == "error")] | length == 1; "cold seeds must publish");
   "e2e-published-upgrades" as $upgrades
   | ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "darwin-check", "macos", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
-  | $ci[0] as $c | $pr[0] as $p | $e2e[0] as $e
+  | $ci[0] as $c | $pr[0] as $p | $e2e[0] as $e | $vfs[0] as $v
   | {"e2e-gate-1-shards":"gate-1","e2e-gate-2-shards":"gate-2",($upgrades):"published-upgrades"} as $callers
+  # A caller of the shared VFS VM workflow calls it with nothing else, and runs only in its own event.
+  | def vfs_caller($event; $needs_):
+      require(.uses == "./.github/workflows/vfs-vm.yml" and .with == null and (.steps == null) and (.["runs-on"] == null) and (.strategy == null) and (.secrets == null) and .permissions == null; "a VFS VM caller must call the shared workflow and nothing else")
+      | require(deps == $needs_ and scope == $event; "a VFS VM caller must run only in its own event, after what decides it")
+      | no_continue;
   # A caller of the shared e2e workflow runs exactly one gate of it, needs the bundle that produced the harness, and nothing else.
-  | def e2e_caller($gate; $event; $needs_):
+  def e2e_caller($gate; $event; $needs_):
       require(.uses == "./.github/workflows/e2e.yml" and .with == {"gate":$gate} and (.steps == null) and (.["runs-on"] == null) and (.strategy == null) and (.secrets == null) and .permissions == null; "an e2e caller must call the shared workflow with its gate and nothing else")
       | require(deps == $needs_ and scope == $event; "an e2e caller must wait for the bundle that built the harness and run only in its own event")
       | no_continue;
@@ -73,7 +80,8 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | .jobs as $jobs
   | reduce $critical[] as $id (.;
       $jobs[$id] | require(type == "object"; "missing critical job " + $id)
-      | if $callers[$id] != null then e2e_caller($callers[$id]; "github.event_name == '\''merge_group'\''"; ["linux-x86_64-bundle"]) else
+      | if $callers[$id] != null then e2e_caller($callers[$id]; "github.event_name == '\''merge_group'\''"; ["linux-x86_64-bundle"])
+        elif $id == "vfs-linux-vm" then vfs_caller("github.event_name == '\''merge_group'\''"; []) else
       require(scope == (if $id == "macos" then "github.event_name == '\''merge_group'\'' && !github.event.repository.private" else "github.event_name == '\''merge_group'\''" end); "unsafe event scope for " + $id)
       | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "critical job must check out the queue SHA")
       | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (.uses == "./.github/actions/download-artifact" or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
@@ -91,7 +99,13 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
       $jobs[$job.id] | ("queue-workspace-" + $job.arch) as $name
       | require(deps == ["linux-workspace-seeds"] and artifact_downloads == [[$name,null,null,null,null]]; "queue checks must consume their workspace seed")
       | require([.steps[] | select(cold and (.with.name == $name or .run == "tools/ci-seeds.sh install-workspace"))] | length == 2; "queue checks must install the workspace seed on a baseline miss"))
-  | $jobs["vfs-linux-vm"]
+  | $v | require((.on | keys) == ["workflow_call"]; "the VFS VM workflow must be callable and nothing else")
+  | require(.permissions == {"contents":"read","actions":"read"}; "VFS VM permissions must be read-only")
+  | require(.defaults.run.shell == "nix develop -c bash --noprofile --norc -euo pipefail {0}"; "VFS VM must run in the default devshell")
+  | require((.jobs | keys) == ["vfs-linux-vm"]; "the VFS VM workflow must define exactly its job")
+  | .jobs["vfs-linux-vm"] | no_continue
+  | require(.if == null; "the VFS VM job must run whenever it is called")
+  | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "VFS VM must check out the SHA of its caller")
   | require(."runs-on" == $jobs["nix-vm"]."runs-on" and ."timeout-minutes" == 60 and .strategy == null; "VFS VM must use the bounded x86 KVM runner")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with == {"kvm":"true"})] | length == 1; "VFS VM must enable KVM")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with == {"cache-job":"linux-x86_64", "restore-only":"true"})] | length == 1; "VFS VM must restore the x86 cache")
@@ -171,7 +185,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
   | $p | require((.on | keys) == ["pull_request"]; "PR workflow must trigger only on pull_request")
   | require(.permissions == {"contents":"read","actions":"read"}; "PR permissions must be read-only")
-  | require((.jobs | keys | sort) == ["binary", "darwin", "dependencies", "e2e-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-published-upgrades", "foundations", "preflight", "readiness"]; "unexpected or missing PR job")
+  | require((.jobs | keys | sort) == ["binary", "darwin", "dependencies", "e2e-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-published-upgrades", "foundations", "preflight", "readiness", "vfs-linux-vm"]; "unexpected or missing PR job")
   | require(all(.jobs[].steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish persistent cache state")
   | $p.jobs.foundations | seed_job([]; ["aws-common","tofu"])
   | require(artifact_downloads == []; "foundation seeds must not restore run artifacts")
@@ -180,7 +194,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "AWS seed builds must restore shared dependencies")
   | $p.jobs.binary | pr_job(["dependencies"])
   | pr_phase("Run binary preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" binary\n")
-  | require(.outputs == {"e2e":"${{ steps.binary-preflight.outputs.e2e }}"} and ([.steps[] | select(.name == "Run binary preflight" and .id == "binary-preflight")] | length) == 1; "the binary job must publish whether the e2e scenarios run")
+  | require(.outputs == {"e2e":"${{ steps.binary-preflight.outputs.e2e }}","vfs_vm":"${{ steps.binary-preflight.outputs.vfs_vm }}"} and ([.steps[] | select(.name == "Run binary preflight" and .id == "binary-preflight")] | length) == 1; "the binary job must publish whether the e2e scenarios and the VFS VM test run")
   | require([.steps[] | select(.name == "Run binary preflight" and (.run | contains("tools/ci-seeds.sh verify \"$GANG_CI_EXECUTION_LOG\"")))] | length == 1; "cold binary must prove SDK cache hits")
   | require(artifact_downloads == [[null,"preflight-dependencies-aws-*",null,null,null]]; "binary may consume only AWS seeds")
   | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common aws-ec2 aws-storage" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "binary must restore all AWS seeds")
@@ -206,19 +220,20 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | $p.jobs["e2e-gate-1-shards"] | e2e_caller("gate-1"; "github.event_name == '\''pull_request'\''"; ["e2e-bundle"])
   | $p.jobs["e2e-gate-2-shards"] | e2e_caller("gate-2"; "github.event_name == '\''pull_request'\''"; ["e2e-bundle"])
   | $p.jobs["e2e-published-upgrades"] | e2e_caller("published-upgrades"; "github.event_name == '\''pull_request'\''"; ["e2e-bundle"])
+  | $p.jobs["vfs-linux-vm"] | vfs_caller("github.event_name == '\''pull_request'\'' && needs.binary.outputs.vfs_vm == '\''true'\''"; ["binary"])
   | $p.jobs.readiness
-  | require(deps == ["binary", "darwin", "e2e-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-published-upgrades", "preflight"]; "readiness must wait for every PR gate, including the e2e jobs")
+  | require(deps == ["binary", "darwin", "e2e-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-published-upgrades", "preflight", "vfs-linux-vm"]; "readiness must wait for every PR gate, including the e2e jobs and the VFS VM test")
   | require(scope == "always() && github.event_name == '\''pull_request'\''"; "readiness condition is unsafe")
   | require(.name == "${{ matrix.check }}" and .strategy.matrix == {"check": ["lint", "cross", "linux-x86_64", "linux-arm64", "e2e-gate-1", "e2e-gate-2"]}; "readiness must expose exactly the six required checks")
-  | require((.steps | length) == 1 and .steps[0].uses == null and .steps[0].if == null and .steps[0].shell == "bash" and .steps[0].env == {"CHECK":"${{ matrix.check }}","PREFLIGHT":"${{ needs.preflight.result }}","DARWIN":"${{ needs.darwin.result }}","E2E_SELECTED":"${{ needs.binary.outputs.e2e }}","BUNDLE":"${{ needs.e2e-bundle.result }}","GATE_1":"${{ needs.e2e-gate-1-shards.result }}","GATE_2":"${{ needs.e2e-gate-2-shards.result }}","UPGRADES":"${{ needs.e2e-published-upgrades.result }}"}; "readiness must read the real result of every PR gate")
+  | require((.steps | length) == 1 and .steps[0].uses == null and .steps[0].if == null and .steps[0].shell == "bash" and .steps[0].env == {"CHECK":"${{ matrix.check }}","PREFLIGHT":"${{ needs.preflight.result }}","DARWIN":"${{ needs.darwin.result }}","E2E_SELECTED":"${{ needs.binary.outputs.e2e }}","BUNDLE":"${{ needs.e2e-bundle.result }}","GATE_1":"${{ needs.e2e-gate-1-shards.result }}","GATE_2":"${{ needs.e2e-gate-2-shards.result }}","UPGRADES":"${{ needs.e2e-published-upgrades.result }}","VFS_SELECTED":"${{ needs.binary.outputs.vfs_vm }}","VFS_VM":"${{ needs.vfs-linux-vm.result }}"}; "readiness must read the real result of every PR gate")
   | no_continue
   | true
 ' >/dev/null
 # Exercise the PR readiness body: a PR passes a check only with the results of the gates it was selected to run.
 jq -r '.jobs.readiness.steps[0].run' "$scratch/pr.json" >"$scratch/pr-readiness.sh"
 pr_ready() {
-  # CHECK E2E_SELECTED PREFLIGHT DARWIN BUNDLE GATE_1 GATE_2 UPGRADES
-  CHECK=$1 E2E_SELECTED=$2 PREFLIGHT=$3 DARWIN=$4 BUNDLE=$5 GATE_1=$6 GATE_2=$7 UPGRADES=$8 \
+  # CHECK E2E_SELECTED PREFLIGHT DARWIN BUNDLE GATE_1 GATE_2 UPGRADES [VFS_SELECTED VFS_VM]; the VFS VM test is not selected unless said
+  CHECK=$1 E2E_SELECTED=$2 PREFLIGHT=$3 DARWIN=$4 BUNDLE=$5 GATE_1=$6 GATE_2=$7 UPGRADES=$8 VFS_SELECTED=${9-false} VFS_VM=${10-skipped} \
     bash --noprofile --norc -e -u -o pipefail "$scratch/pr-readiness.sh"
 }
 for check in lint cross linux-x86_64 linux-arm64; do
@@ -245,6 +260,19 @@ pr_ready e2e-gate-1 true success success success success success failure || { ec
 if pr_ready e2e-gate-1 true success success success failure success success; then echo "e2e-gate-1 accepted a failed gate 1" >&2; exit 1; fi
 if pr_ready e2e-gate-2 true success success success success failure success; then echo "e2e-gate-2 accepted a failed gate 2" >&2; exit 1; fi
 if pr_ready e2e-gate-2 true success success success success success cancelled; then echo "e2e-gate-2 accepted cancelled upgrades" >&2; exit 1; fi
+# The VFS VM test belongs to the linux-x86_64 check: a selected run must have passed, an unselected one must have been skipped,
+# and a skip nobody decided on is a failure.
+pr_ready linux-x86_64 true success success success success success success true success || { echo "PR readiness rejects linux-x86_64 with the VFS VM test green" >&2; exit 1; }
+pr_ready linux-x86_64 false success success skipped skipped skipped skipped false skipped || { echo "PR readiness rejects linux-x86_64 of a PR that skips the VFS VM test" >&2; exit 1; }
+for bad in failure cancelled skipped ""; do
+  if pr_ready linux-x86_64 true success success success success success success true "$bad"; then echo "PR readiness accepted a $bad VFS VM result for linux-x86_64" >&2; exit 1; fi
+done
+if pr_ready linux-x86_64 true success success success success success success false success; then echo "PR readiness accepted a VFS VM run nobody selected" >&2; exit 1; fi
+if pr_ready linux-x86_64 true success success success success success success "" skipped; then echo "PR readiness accepted a missing VFS VM selection" >&2; exit 1; fi
+# The other checks do not wait on the VFS VM test, and the e2e checks do not either.
+for check in lint cross linux-arm64 e2e-gate-1 e2e-gate-2; do
+  pr_ready "$check" true success success success success success success true failure || { echo "$check must not depend on the VFS VM test" >&2; exit 1; }
+done
 # Exercise the workflow's actual release result check, not a copy of its logic.
 jq -r '.jobs["release-validation"].steps[0].run' "$scratch/ci.json" >"$scratch/release.sh"
 release() { MACOS_RESULT=$1 PRIVATE=$2 NEEDS_RESULTS=$3 bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; }
