@@ -886,9 +886,13 @@ fn hold_blocked(
     if queue.held_by(fleet, entry).is_some() {
         return true;
     }
-    let blocked = reason.is_capacity()
+    // A head that fits a worker only past a lower tier's old hold is refused by that hold, not by
+    // capacity; it holds like any other head that cannot start.
+    let behind_old_hold = matches!(reason, Block::HeldBy { head, .. }
+        if entry.tier() > head.tier() && !queue.hold_is_young(fleet, head));
+    let blocked = (reason.is_capacity() && select_worker_for_operation(op, workers).is_none()
+        || behind_old_hold)
         && !already_held(queue, entry, op)
-        && select_worker_for_operation(op, workers).is_none()
         && workers
             .fleet_workers(fleet)
             .iter()
@@ -2143,6 +2147,84 @@ mod tests {
         assert!(
             !admits(&fleet, head, gate),
             "closed a wait after the new hold"
+        );
+    }
+
+    /// An aged Gate action that fits only the worker an Interactive head has held for more than a
+    /// wait is refused by that hold, which is not a capacity block. It still takes a hold itself, and
+    /// with it the lower tier's hold beyond its share.
+    #[test]
+    fn an_aged_gate_action_behind_an_old_lower_tier_hold_takes_a_hold() {
+        let (mut fleet, keys) = PinFleet::new(6);
+        fleet.run(keys[0], resources(6_500, 1, 1), 100);
+        fleet.run(keys[1], resources(6_500, 1, 1), 200);
+        for (worker, runtime) in keys[2..].iter().zip([300, 400, 500, 600]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        fleet.at = now(31);
+        let first = fleet.admit(100, resources(6_000, 1, 1));
+        let second = fleet.admit(100, resources(6_000, 1, 1));
+        for entry in [first, second] {
+            assert!(fleet.place(entry).is_none());
+        }
+        assert_eq!(
+            [first, second].map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[0]), Some(keys[1])],
+            "two Interactive holds, each on a worker the Gate action below fits"
+        );
+        let gate = fleet.admit(200, resources(1_000, 1, 1));
+        fleet.at = now(70);
+        assert!(
+            fleet.place(gate).is_none(),
+            "the old holds keep Gate off the workers it fits"
+        );
+        assert!(
+            fleet.queue.held_by(0, gate).is_some(),
+            "the aged Gate action takes a hold"
+        );
+        assert_eq!(
+            fleet.queue.held_by(0, first),
+            Some(keys[0]),
+            "Interactive's first hold, within its share, stays"
+        );
+        assert_eq!(
+            fleet.queue.held_by(0, gate),
+            Some(keys[1]),
+            "Gate takes the worker of the Interactive hold beyond that tier's share"
+        );
+        assert_eq!(
+            fleet.queue.held_by(0, second),
+            Some(keys[2]),
+            "which moves aside to the earliest-draining unheld worker"
+        );
+    }
+
+    /// The same Gate action behind a hold within the lower tier's share still waits for it: the hold
+    /// is that tier's guarantee, and the Gate action takes a hold on another worker.
+    #[test]
+    fn an_aged_gate_action_does_not_displace_a_lower_tier_hold_within_its_share() {
+        let (mut fleet, keys) = PinFleet::new(3);
+        fleet.run(keys[0], resources(6_500, 1, 1), 100);
+        fleet.run(keys[1], resources(8_000, 1, 1), 200);
+        fleet.run(keys[2], resources(8_000, 1, 1), 300);
+        fleet.at = now(31);
+        let interactive = fleet.admit(100, resources(6_000, 1, 1));
+        assert!(fleet.place(interactive).is_none());
+        assert_eq!(fleet.queue.held_by(0, interactive), Some(keys[0]));
+        let gate = fleet.admit(200, resources(1_000, 1, 1));
+        fleet.at = now(70);
+        assert!(fleet.place(gate).is_none());
+        assert_eq!(
+            fleet.queue.held_by(0, interactive),
+            Some(keys[0]),
+            "within its share, kept"
+        );
+        assert!(
+            fleet
+                .queue
+                .held_by(0, gate)
+                .is_some_and(|worker| worker != keys[0]),
+            "Gate holds another worker"
         );
     }
 
