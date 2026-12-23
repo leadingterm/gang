@@ -85,8 +85,8 @@ pub use cache::S3Cache;
 pub use config::{
     AwsConfig, AwsFleetOptions, Capacity, CooldownPolicy, KmsSignerConfig, RetrySpotAfter,
     S3CacheConfig, S3Chunking, S3Compression, S3Tuning, S3TuningError, SinglePutMax,
-    SinglePutMaxError, SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm,
-    WorkloadTokenConfig, WorkloadTokenTtl,
+    SinglePutMaxError, SmallBlobShare, SpotFallback, UsageInterval, UsageIntervalError,
+    WorkloadTokenAlgorithm, WorkloadTokenConfig, WorkloadTokenTtl,
 };
 pub use emf::EmfExporter;
 pub use errors::{AwsError, ScratchError};

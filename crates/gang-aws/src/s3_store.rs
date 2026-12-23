@@ -668,15 +668,15 @@ impl S3ContentStore {
     }
 
     pub(crate) fn controller(backend: Arc<S3Backend>) -> Self {
-        let capacity = backend.config.tuning.small_blob_cache_bytes.get();
+        let share = backend.config.tuning.small_blob_share();
         let max = backend.config.tuning.small_blob_max_bytes.get();
         let mut store = Self::new(backend);
-        if capacity > 0 && max > 0 {
-            store.small = Some(store.backend.existence.small_cache(capacity, max));
-            let fill = usize::try_from(store.backend.config.tuning.small_blob_fill_bytes().get())
+        if share.cache > 0 && max > 0 {
+            store.small = Some(store.backend.existence.small_cache(share.cache, max));
+            let fills = usize::try_from(share.fills)
                 .unwrap_or(usize::MAX)
                 .min(Semaphore::MAX_PERMITS);
-            store.fill_budget = Arc::new(Semaphore::new(fill));
+            store.fill_budget = Arc::new(Semaphore::new(fills));
         }
         store
     }
@@ -4867,6 +4867,11 @@ mod tests {
             (
                 json!({"small_blob_cache_bytes": "4MiB", "small_blob_max_bytes": "2MiB"}),
                 2 * 1024 * 1024,
+            ),
+            // The cache holds three quarters of a 1 MiB setting; the limit follows what it holds.
+            (
+                json!({"small_blob_cache_bytes": "1MiB", "small_blob_max_bytes": "2MiB"}),
+                768 * 1024 - 640,
             ),
             (json!({"small_blob_cache_bytes": "0B"}), 0),
             (json!({"small_blob_max_bytes": "0B"}), 0),

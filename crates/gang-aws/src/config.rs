@@ -570,7 +570,9 @@ pub struct S3Tuning {
     /// Maximum duration a positive existence entry remains fresh in memory. Defaults to `1h`.
     #[worker_reads(worker)]
     pub existence_ttl: NonZeroDuration,
-    /// Controller small-blob payload capacity; zero disables it.
+    /// All the memory small blobs may take on the controller, kept or being read; zero disables
+    /// them. A quarter of it is for reads that finish after their caller has gone, so the cache
+    /// warms (see [`S3Tuning::small_blob_share`]), the rest holds blobs.
     #[serde(skip_serializing_if = "is_default_small_blob_cache_bytes")]
     #[worker_reads(
         controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:615)"
@@ -649,13 +651,19 @@ impl S3Tuning {
 }
 
 impl S3Tuning {
-    /// Bytes of small blobs the controller reads from S3 for the cache after their callers have
-    /// gone: a quarter of the cache. Such a read finishes so the cache warms for the next caller,
-    /// and is the only read that outlives its caller; with no budget left, a read stays with its
-    /// caller and ends when the caller does.
+    /// Splits `small_blob_cache_bytes` into what the cache holds and what the reads that finish
+    /// after their caller has gone may hold. Such a read is the only one that outlives its caller,
+    /// so the cache warms for the next one; with no budget left, a read stays with its caller and
+    /// ends when the caller does. The two parts never exceed the setting, so the declared memory
+    /// stays one number.
     #[must_use]
-    pub fn small_blob_fill_bytes(&self) -> Bytes {
-        Bytes::new(self.small_blob_cache_bytes.get() / 4)
+    pub fn small_blob_share(&self) -> SmallBlobShare {
+        let total = self.small_blob_cache_bytes.get();
+        let fills = total / 4;
+        SmallBlobShare {
+            cache: total - fills,
+            fills,
+        }
     }
 
     /// What `upload_buffer_bytes` must at least fund: the largest share any upload path asks for
@@ -665,6 +673,16 @@ impl S3Tuning {
     pub fn minimum_upload_buffer_bytes(&self) -> u64 {
         UploadSizes::new(self, true).largest(self.small_blob_max_bytes.get())
     }
+}
+
+/// How `small_blob_cache_bytes` is shared between the blobs the cache holds and the blobs being
+/// read for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmallBlobShare {
+    /// Bytes of blobs the cache keeps.
+    pub cache: u64,
+    /// Bytes of blobs read for the cache after their callers have gone.
+    pub fills: u64,
 }
 
 /// Why [`S3Tuning`] is not consistent.

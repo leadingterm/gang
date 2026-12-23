@@ -761,7 +761,7 @@ variable "s3_cache_tuning" {
     upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, a nonzero byte size that must fund the largest upload the controller makes, about 129 MiB at the default concurrency (default 256MiB).
     existence_cache_entries: positive existence entries kept in memory, a whole number of at least 1, each 64 bytes plus 17 bytes of table per bucket (default 1048576).
     existence_ttl: how long a positive existence entry stays fresh, a nonzero duration (default 1h).
-    small_blob_cache_bytes: payloads of small blobs kept in memory, a byte size; 0B disables the cache (default 256MiB).
+    small_blob_cache_bytes: payloads of small blobs kept in memory or being read for the cache, a byte size, a quarter of it for the reads and the rest for the blobs; 0B disables the cache (default 256MiB).
     small_blob_max_bytes: largest blob the small-blob cache admits, a byte size, at most single_put_max (default 256KiB).
     existence_snapshot: persist the existence cache across restarts (default true).
   EOT
