@@ -140,6 +140,8 @@ struct Crate {
     inherits_lints: bool,
     dependencies: BTreeSet<String>,
     files: BTreeMap<PathBuf, String>,
+    /// Rust sources outside `src` and `tests` that no manifest target names, so Cargo never compiles them.
+    undeclared: BTreeSet<PathBuf>,
 }
 
 /// Workspace manifests and Rust sources loaded from disk.
@@ -222,6 +224,71 @@ fn collect_sources(
         }
     }
     Ok(())
+}
+
+/// The workspace-relative Rust files below `dir`, outside its `src` and `tests`, that `manifest` does not name as a
+/// target root: a library, binary, test, example or benchmark path, or the build script.
+fn undeclared_sources(
+    root: &Path,
+    dir: &Path,
+    manifest: &toml::Table,
+) -> Result<BTreeSet<PathBuf>, Error> {
+    let section_paths = |section: &str| -> Vec<&str> {
+        manifest
+            .get(section)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|target| target.get("path").and_then(toml::Value::as_str))
+            .collect()
+    };
+    let declared: BTreeSet<PathBuf> = ["bin", "test", "example", "bench"]
+        .into_iter()
+        .flat_map(section_paths)
+        .chain(
+            manifest
+                .get("lib")
+                .and_then(|lib| lib.get("path"))
+                .and_then(toml::Value::as_str),
+        )
+        .chain(
+            manifest
+                .get("package")
+                .and_then(|package| package.get("build"))
+                .and_then(toml::Value::as_str),
+        )
+        .map(|path| dir.join(path))
+        .collect();
+    let mut found = BTreeSet::new();
+    let mut pending = vec![root.join(dir)];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current).map_err(|source| Error::Io {
+            path: current.clone(),
+            source,
+        })? {
+            let path = entry
+                .map_err(|source| Error::Io {
+                    path: current.clone(),
+                    source,
+                })?
+                .path();
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| Error::Input(format!("source outside workspace: {}", path.display())))?
+                .to_owned();
+            if relative == dir.join("src") || relative == dir.join("tests") {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !declared.contains(&relative)
+            {
+                found.insert(relative);
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn production_dependencies(
@@ -317,6 +384,7 @@ impl Workspace {
                     });
                 }
             }
+            let undeclared = undeclared_sources(root, &path, &parsed)?;
             if crates
                 .insert(
                     name.clone(),
@@ -326,6 +394,7 @@ impl Workspace {
                         inherits_lints,
                         dependencies,
                         files,
+                        undeclared,
                     },
                 )
                 .is_some()
@@ -425,6 +494,13 @@ pub enum Violation {
         /// Explanation of the invalid override.
         reason: &'static str,
     },
+    /// Rust source that no Cargo target names, so Cargo-based checks (the Darwin cross-check) never compile it.
+    UndeclaredSource {
+        /// Package name.
+        name: String,
+        /// Workspace-relative file path.
+        file: PathBuf,
+    },
     /// A library root contains an item outside the facade vocabulary.
     FacadeItem {
         /// Package name.
@@ -473,6 +549,11 @@ impl std::fmt::Display for Violation {
             Self::UnsafeConfinement { name, file, reason } => {
                 write!(f, "{name}: {}: {reason}", file.display())
             }
+            Self::UndeclaredSource { name, file } => write!(
+                f,
+                "{name}: {}: Rust source that no Cargo target names; declare it as a [[bin]] or move it under src or tests",
+                file.display()
+            ),
             Self::FacadeItem { name, file, item } => write!(
                 f,
                 "{name}: {}: disallowed facade item {item}",
@@ -627,6 +708,12 @@ pub fn check(plan: &Plan, workspace: &Workspace) -> Result<Vec<Violation>, Error
                     });
                 }
             }
+        }
+        for file in &krate.undeclared {
+            violations.push(Violation::UndeclaredSource {
+                name: name.clone(),
+                file: file.clone(),
+            });
         }
         for (file, text) in &krate.files {
             let src = krate.path.join("src");
