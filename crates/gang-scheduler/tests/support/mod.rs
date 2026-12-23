@@ -794,6 +794,16 @@ impl Sim {
             && self.scheduler.workers().drainable_workers(before.fleet) <= 1
     }
 
+    /// Whether `head`'s hold in `fleet` is younger than `[actions.headroom] wait`; a hold that is
+    /// gone counts as young, since its release is judged by `verify_hold_releases`.
+    pub(crate) fn hold_is_young(&self, fleet: usize, head: QueueKey) -> bool {
+        let wait = self.scheduler.policy().actions.headroom.wait.get();
+        self.scheduler
+            .queue()
+            .headroom_age(fleet, head, self.now().tick)
+            .is_none_or(|age| age < wait)
+    }
+
     pub(crate) fn verify_operation_driven_placement(&self, op_key: OperationKey) {
         let Some(op) = self.scheduler.operations().get(op_key) else {
             return;
@@ -819,7 +829,9 @@ impl Sim {
                 self.scheduler
                     .queue()
                     .headrooms(fleet)
-                    .find_map(|(head, held)| (held == worker).then_some(head))
+                    .find_map(|(head, held)| {
+                        (held == worker).then_some((head, self.hold_is_young(fleet, head)))
+                    })
             },
         );
         if let Some((worker, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }))) =
@@ -1728,7 +1740,8 @@ impl Sim {
     }
 
     /// Judges an assignment to a worker held before this step, so a hold released and retaken
-    /// inside one scan cannot hide a refill. The holder and higher tiers pass, a speculative
+    /// inside one scan cannot hide a refill. The holder and, while the hold is younger than
+    /// `wait`, higher tiers pass, a speculative
     /// fill must end inside its shadow, and a singleton hold yields to lower tiers. Any other
     /// refill needs that very hold to be gone after the step; `verify_hold_releases` then
     /// requires a counted release for it.
@@ -1754,7 +1767,10 @@ impl Sim {
             Some(gang_scheduler::BackfillKind::Speculative { shadow, .. })
                 if self.now().tick < shadow && shadow < deadline
         );
-        if operation == head.key || tier > held_tier || speculative {
+        if operation == head.key
+            || (tier > held_tier && self.hold_is_young(before.fleet, head))
+            || speculative
+        {
             return;
         }
         // Re-planning gives a younger head's worker to an older head of its tier that can
@@ -2561,7 +2577,7 @@ pub(crate) fn expected_best_worker(
     candidates: FleetSet,
     reservation: ActionResources,
     entry: QueueKey,
-    held: impl Fn(usize, WorkerKey) -> Option<QueueKey>,
+    held: impl Fn(usize, WorkerKey) -> Option<(QueueKey, bool)>,
 ) -> Option<WorkerKey> {
     for fleet in candidates {
         let mut best: Option<(WorkerKey, &WorkerPreState, bool)> = None;
@@ -2569,10 +2585,12 @@ pub(crate) fn expected_best_worker(
             if state.fleet != fleet || !state.available || state.environment.as_ref() != Some(pin) {
                 continue;
             }
-            let other = held(fleet, key).filter(|&head| head != entry);
-            if other.is_some_and(|head| {
-                PriorityTier::from_priority(entry.priority.0)
-                    <= PriorityTier::from_priority(head.priority.0)
+            // A higher tier passes a hold only while it is younger than `wait`.
+            let other = held(fleet, key).filter(|&(head, _)| head != entry);
+            if other.is_some_and(|(head, young)| {
+                !(PriorityTier::from_priority(entry.priority.0)
+                    > PriorityTier::from_priority(head.priority.0)
+                    && young)
             }) {
                 continue;
             }

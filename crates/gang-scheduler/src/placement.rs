@@ -260,9 +260,16 @@ fn other_head(
 
 /// Whether `head`'s hold on a worker in `fleet` lets `entry` use that worker.
 ///
-/// Higher tiers always pass. While the holder has spent its tier credit, a singleton fleet's
-/// hold yields to lower tiers that still have credit. Same-tier work never passes. A yield never
-/// releases the hold: every placement is checked against it again.
+/// A higher tier may use a held worker until the hold is one `[actions.headroom] wait` old; after
+/// that the worker takes only its head, and the backfill that provably ends before the head could
+/// start (the speculation rules). So a stream of higher-tier work cannot refill a worker as fast as
+/// it drains: a hold within its tier's share that has not moved starts its head within one `wait`
+/// plus the drain of the work running then, plus the CPU and disk admission of the head. A hold
+/// beyond the share can be evicted, and a hold that moves keeps its age.
+///
+/// While the holder has spent its tier credit, a singleton fleet's hold yields to lower tiers that
+/// still have credit. Same-tier work never passes. A yield never releases the hold: every
+/// placement is checked against it again.
 fn hold_admits(
     queue: &OperationQueue,
     workers: &WorkerRegistry,
@@ -270,7 +277,7 @@ fn hold_admits(
     head: QueueKey,
     entry: QueueKey,
 ) -> bool {
-    entry.tier() > head.tier()
+    (entry.tier() > head.tier() && queue.hold_is_young(fleet, head))
         || (entry.tier() < head.tier()
             && is_singleton_fleet(fleet, workers)
             && !queue.allows_dispatch_on_fleet(fleet, head.priority.0)
@@ -2038,6 +2045,104 @@ mod tests {
             fleet.queue.held_by(0, capped),
             None,
             "a six-worker fleet holds at most three workers"
+        );
+    }
+
+    /// An Interactive head holds a worker at 31 s on three busy workers; returns the fleet, the head,
+    /// a Gate action that would fit once the worker drains, and the tick the hold started at.
+    fn old_enough_hold() -> (PinFleet, Vec<WorkerKey>, QueueKey, QueueKey, Tick) {
+        let (mut fleet, keys) = PinFleet::new(3);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        fleet.at = now(31);
+        let head = fleet.admit(100, resources(6_000, 1, 1));
+        assert!(fleet.place(head).is_none());
+        assert!(fleet.queue.held_by(0, head).is_some());
+        let gate = fleet.admit(200, resources(1_000, 1, 1));
+        (fleet, keys, head, gate, now(31).tick)
+    }
+
+    fn admits(fleet: &PinFleet, head: QueueKey, entry: QueueKey) -> bool {
+        hold_admits(&fleet.queue, &fleet.workers, 0, head, entry)
+    }
+
+    /// A higher tier uses a held worker for one `wait` after the hold started: open a millisecond
+    /// before the age reaches `wait`, closed at it, and Gate work is not an exception.
+    #[test]
+    fn a_hold_admits_a_higher_tier_until_it_is_one_wait_old() {
+        let (mut fleet, _, head, gate, started) = old_enough_hold();
+        let wait = gang_config::HeadroomTuning::default().wait.get();
+        fleet.queue.advance_headroom(
+            started
+                + wait
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("wait exceeds a millisecond"),
+        );
+        assert!(
+            admits(&fleet, head, gate),
+            "a millisecond younger than wait"
+        );
+        fleet.queue.advance_headroom(started + wait);
+        assert!(!admits(&fleet, head, gate), "exactly one wait old");
+        let same_tier = fleet.admit(100, resources(1_000, 1, 1));
+        assert!(!admits(&fleet, head, same_tier), "same tier never passes");
+    }
+
+    /// A hold that moves keeps its age: the new worker is closed when the old hold would have been.
+    #[test]
+    fn a_hold_that_moves_keeps_its_age() {
+        let (mut fleet, keys, head, gate, started) = old_enough_hold();
+        let wait = gang_config::HeadroomTuning::default().wait.get();
+        let from = fleet.queue.held_by(0, head).unwrap();
+        let to = *keys.iter().rev().find(|&&key| key != from).unwrap();
+        fleet
+            .queue
+            .advance_headroom(started + Duration::from_secs(20));
+        fleet.queue.move_headroom(0, head, to, None);
+        assert_eq!(fleet.queue.held_by(0, head), Some(to));
+        fleet.queue.advance_headroom(
+            started
+                + wait
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("wait exceeds a millisecond"),
+        );
+        assert!(
+            admits(&fleet, head, gate),
+            "still open at wait - 1 ms after a move"
+        );
+        fleet.queue.advance_headroom(started + wait);
+        assert!(
+            !admits(&fleet, head, gate),
+            "closed at wait, the move did not restart it"
+        );
+    }
+
+    /// A hold that is released and taken again starts over: its worker is open for another `wait`.
+    #[test]
+    fn a_hold_released_and_taken_again_starts_its_age_over() {
+        let (mut fleet, _, head, gate, started) = old_enough_hold();
+        let wait = gang_config::HeadroomTuning::default().wait.get();
+        fleet.queue.advance_headroom(started + wait);
+        assert!(!admits(&fleet, head, gate), "closed once a wait old");
+        fleet
+            .queue
+            .clear_headroom(0, head, HeadroomRelease::Capacity);
+        fleet.at = now(61);
+        assert!(fleet.place(head).is_none());
+        assert!(fleet.queue.held_by(0, head).is_some(), "taken again");
+        let again = now(61).tick;
+        fleet.queue.advance_headroom(
+            again
+                + wait
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("wait exceeds a millisecond"),
+        );
+        assert!(admits(&fleet, head, gate), "open again for a wait");
+        fleet.queue.advance_headroom(again + wait);
+        assert!(
+            !admits(&fleet, head, gate),
+            "closed a wait after the new hold"
         );
     }
 
