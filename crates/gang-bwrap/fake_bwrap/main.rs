@@ -359,7 +359,6 @@ fn action(arguments: &[OsString]) -> ! {
 /// and fails when that parent is already gone.
 ///
 /// The death signal survives the `exec` of the action.
-#[cfg(target_os = "linux")]
 fn die_with(pid: &OsStr) {
     rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
         .unwrap_or_else(|error| fail(format!("setting the death signal: {error}")));
@@ -367,13 +366,6 @@ fn die_with(pid: &OsStr) {
     if parent.as_deref() != pid.to_str() {
         fail("the process this one dies with is already gone");
     }
-}
-
-/// Only Linux has the parent-death signal that `exec-session` ends with its launcher through, and
-/// the report goes through `/proc` there too.
-#[cfg(not(target_os = "linux"))]
-fn die_with(_pid: &OsStr) {
-    fail("exec-session needs Linux")
 }
 
 /// Starts a new-session leader running `operands`, reports its pid on `info_fd`, and exits with
