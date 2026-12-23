@@ -319,7 +319,9 @@ async fn lazy_worker_sigkill() -> TestResult {
         for fd in descendants {
             wait_dead(fd).await?;
         }
-        fault.cancelled.notified().await;
+        fault
+            .dropped("worker_death: the worker was killed during a demand read")
+            .await?;
         assert!(matches!(cached_result(&channel, &action.digest).await, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound)));
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
         let mut restarted = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id, &worker_leaf)?;

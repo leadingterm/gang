@@ -76,6 +76,9 @@ pub struct WorkerServiceConfig {
     pub keepalive_interval: NonZeroDuration,
     /// Maximum time allowed for the worker to send its initial `Register` frame.
     pub registration_timeout: NonZeroDuration,
+    /// Largest blob this controller serves from its small-blob cache, advertised in
+    /// `ControllerMessage::Registered`; zero when it keeps none.
+    pub small_blob_max_bytes: u64,
 }
 
 impl Default for WorkerServiceConfig {
@@ -83,6 +86,7 @@ impl Default for WorkerServiceConfig {
         Self {
             keepalive_interval: DEFAULT_WORKER_KEEPALIVE_INTERVAL,
             registration_timeout: DEFAULT_REGISTRATION_TIMEOUT,
+            small_blob_max_bytes: 0,
         }
     }
 }
@@ -100,7 +104,15 @@ impl WorkerServiceConfig {
         Self {
             keepalive_interval,
             registration_timeout: worker_timeout,
+            small_blob_max_bytes: 0,
         }
+    }
+
+    /// Advertises the largest blob the controller's content store serves from memory.
+    #[must_use]
+    pub const fn with_small_blob_max_bytes(mut self, bytes: u64) -> Self {
+        self.small_blob_max_bytes = bytes;
+        self
     }
 }
 
@@ -373,6 +385,7 @@ impl WorkerService for WorkerGrpcService {
                 worker_id: registered.worker_id.as_str().to_owned(),
                 keepalive_interval: Some(duration_to_proto(self.config.keepalive_interval.get())),
                 leader_epoch: registered.leader_epoch,
+                small_blob_max_bytes: self.config.small_blob_max_bytes,
             })),
         };
 
@@ -686,6 +699,8 @@ fn parse_reported_completion(
             local_bytes = stats.local_bytes,
             remote_blobs = stats.remote_blobs,
             remote_bytes = stats.remote_bytes,
+            relayed_blobs = stats.relayed_blobs,
+            relayed_bytes = stats.relayed_bytes,
             remote_source,
             completion_code,
             executed_exit_code = parsed.0.execution_timestamps.map(|_| parsed.1.exit_code),
@@ -697,6 +712,8 @@ fn parse_reported_completion(
             local_bytes: stats.local_bytes,
             remote_blobs: stats.remote_blobs,
             remote_bytes: stats.remote_bytes,
+            relayed_blobs: stats.relayed_blobs,
+            relayed_bytes: stats.relayed_bytes,
             source: match proto::InputFetchSource::try_from(stats.remote_source) {
                 Ok(proto::InputFetchSource::Direct) => InputSource::Direct,
                 Ok(proto::InputFetchSource::Controller) => InputSource::Controller,
@@ -2179,6 +2196,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         }
@@ -2355,6 +2373,8 @@ mod tests {
                     local_bytes: 100,
                     remote_blobs: 1,
                     remote_bytes: 50,
+                    relayed_blobs: 3,
+                    relayed_bytes: 700,
                     remote_source: proto::InputFetchSource::Direct.into(),
                 }),
                 attempt,
@@ -2418,6 +2438,8 @@ mod tests {
                 local_bytes: 100,
                 remote_blobs: 1,
                 remote_bytes: 50,
+                relayed_blobs: 3,
+                relayed_bytes: 700,
                 source: InputSource::Direct,
             })
         );
@@ -2448,6 +2470,7 @@ mod tests {
         let svc_config = WorkerServiceConfig {
             keepalive_interval: NonZeroDuration::from_secs(3),
             registration_timeout: NonZeroDuration::from_secs(5),
+            small_blob_max_bytes: 0,
         };
         let (addr, server_task) =
             spawn_worker_server(WorkerGrpcService::new(controller.clone(), svc_config)).await?;
@@ -2494,6 +2517,36 @@ mod tests {
         let snap = wait_for_snapshot(&controller, |s| s.workers.is_empty()).await?;
         assert!(snap.workers.is_empty());
 
+        controller.shutdown().await?;
+        actor_task.await?;
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registration_hands_the_controllers_small_blob_limit_to_the_worker() -> TestResult {
+        let (controller, actor_task) = spawn_controller(
+            make_scheduler(test_policy()),
+            SystemClock::new(),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            crate::actor::test_runtime(),
+        );
+        let config = WorkerServiceConfig::default().with_small_blob_max_bytes(4096);
+        let (addr, server_task) =
+            spawn_worker_server(WorkerGrpcService::new(controller.clone(), config)).await?;
+        let mut worker = LiveSessionClient::spawn(addr, session_config("inst-small"));
+
+        let SessionEvent::Registered {
+            small_blob_max_bytes,
+            ..
+        } = recv_event(&mut worker.events).await?
+        else {
+            return Err("expected SessionEvent::Registered".into());
+        };
+
+        assert_eq!(small_blob_max_bytes, 4096);
+        worker.stop_and_join().await?;
         controller.shutdown().await?;
         actor_task.await?;
         server_task.abort();
@@ -2893,6 +2946,7 @@ mod tests {
         let svc_config = WorkerServiceConfig {
             keepalive_interval: NonZeroDuration::from_secs(5),
             registration_timeout: NonZeroDuration::from_secs(2),
+            small_blob_max_bytes: 0,
         };
         let svc_clock = Arc::clone(&test_clock);
         let dyn_clock: Arc<dyn Clock> = svc_clock;

@@ -128,6 +128,13 @@ pub struct StagingTelemetry {
     pub remote_blobs: u64,
     /// Logical bytes read remotely.
     pub remote_bytes: u64,
+    /// Number of blobs the controller served from its small-blob cache instead of the worker
+    /// reading the store directly; not counted in `remote_blobs`. Absent from older controllers.
+    #[serde(default)]
+    pub relayed_blobs: u64,
+    /// Logical bytes of the relayed blobs.
+    #[serde(default)]
+    pub relayed_bytes: u64,
     /// How the worker reached the remote cache.
     pub source: StagingSource,
 }

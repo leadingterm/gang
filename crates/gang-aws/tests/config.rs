@@ -855,3 +855,44 @@ fn configuration_round_trips() -> TestResult {
     )?)?;
     Ok(())
 }
+
+#[test]
+fn the_cache_and_the_reads_for_it_never_take_more_than_the_setting() {
+    for total in [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7,
+        1023,
+        1024,
+        1025,
+        256 << 20,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        let tuning = S3Tuning {
+            small_blob_cache_bytes: gang_types::Bytes::new(total),
+            ..S3Tuning::default()
+        };
+        let share = tuning.small_blob_share();
+        assert_eq!(
+            share.cache.checked_add(share.fills),
+            Some(total),
+            "{total}B is split into {share:?}"
+        );
+        assert!(
+            share.fills <= share.cache,
+            "the cache gets the larger part: {share:?}"
+        );
+    }
+    assert_eq!(
+        S3Tuning::default().small_blob_share(),
+        gang_aws::SmallBlobShare {
+            cache: 192 << 20,
+            fills: 64 << 20,
+        }
+    );
+}

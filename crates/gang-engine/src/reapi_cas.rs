@@ -496,6 +496,40 @@ pub struct CasService<C> {
     config: CasConfig,
 }
 
+/// Reads one blob of a `BatchReadBlobs` request into its response item.
+async fn read_batch_item<C: ContentStore>(
+    store: &C,
+    use_zstd: bool,
+    proto: ProtoDigest,
+    digest: Digest,
+) -> batch_read_blobs_response::Response {
+    let result = if digest.is_empty() {
+        Ok((Bytes::new(), compressor::Value::Identity as i32))
+    } else {
+        match store.read(digest, ByteRange::FULL).await {
+            Ok(None) => Err(not_found_rpc_status(format!("blob {digest} not found"))),
+            Ok(Some(stream)) => match stream.collect().await {
+                Ok(raw) if use_zstd => zstd::bulk::compress(&raw, DEFAULT_ZSTD_LEVEL)
+                    .map(|data| (Bytes::from(data), compressor::Value::Zstd as i32))
+                    .map_err(|err| port_error_to_rpc_status(&PortError::backend(err))),
+                Ok(raw) => Ok((raw, compressor::Value::Identity as i32)),
+                Err(err) => Err(port_error_to_rpc_status(&err)),
+            },
+            Err(err) => Err(port_error_to_rpc_status(&err)),
+        }
+    };
+    let (data, compressor, status) = match result {
+        Ok((data, compressor)) => (data, compressor, ok_rpc_status()),
+        Err(status) => (Bytes::new(), compressor::Value::Identity as i32, status),
+    };
+    batch_read_blobs_response::Response {
+        digest: Some(proto),
+        data,
+        compressor,
+        status: Some(bound_batch_status(status)),
+    }
+}
+
 impl<C: ContentStore> CasService<C> {
     /// Creates a [`CasService`] backed by `store`, `budget`, and `config`.
     #[must_use]
@@ -1152,34 +1186,8 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             .budget
             .acquire(retained_bytes + workspace_bytes.max(framed_len(retained_bytes)))
             .await?;
-        let responses = stream::iter(digests)
-            .map(|(proto, digest)| async move {
-                let result = if digest.is_empty() {
-                    Ok((Bytes::new(), compressor::Value::Identity as i32))
-                } else {
-                    match self.store.read(digest, ByteRange::FULL).await {
-                        Ok(None) => Err(not_found_rpc_status(format!("blob {digest} not found"))),
-                        Ok(Some(stream)) => match stream.collect().await {
-                            Ok(raw) if use_zstd => zstd::bulk::compress(&raw, DEFAULT_ZSTD_LEVEL)
-                                .map(|data| (Bytes::from(data), compressor::Value::Zstd as i32))
-                                .map_err(|err| port_error_to_rpc_status(&PortError::backend(err))),
-                            Ok(raw) => Ok((raw, compressor::Value::Identity as i32)),
-                            Err(err) => Err(port_error_to_rpc_status(&err)),
-                        },
-                        Err(err) => Err(port_error_to_rpc_status(&err)),
-                    }
-                };
-                let (data, compressor, status) = match result {
-                    Ok((data, compressor)) => (data, compressor, ok_rpc_status()),
-                    Err(status) => (Bytes::new(), compressor::Value::Identity as i32, status),
-                };
-                batch_read_blobs_response::Response {
-                    digest: Some(proto),
-                    data,
-                    compressor,
-                    status: Some(bound_batch_status(status)),
-                }
-            })
+        let responses: Vec<_> = stream::iter(digests)
+            .map(|(proto, digest)| read_batch_item(&*self.store, use_zstd, proto, digest))
             .buffered(BATCH_IO_CONCURRENCY)
             .collect()
             .await;
@@ -1868,6 +1876,100 @@ mod tests {
         let budget = InflightBlobBudget::new(cap);
         let svc = CasService::with_defaults(store, budget.clone());
         (svc, budget)
+    }
+
+    /// A store whose reads wait for a permit from `gate`.
+    #[derive(Debug)]
+    struct GatedStore {
+        inner: MemoryContentStore,
+        gate: tokio::sync::Semaphore,
+        entered: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    /// Counts a read that was dropped before it finished.
+    struct DropCount<'a>(&'a AtomicUsize, bool);
+
+    impl Drop for DropCount<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl ContentStore for GatedStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<BlobStream>, PortError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let mut unfinished = DropCount(&self.dropped, false);
+            let _permit = self.gate.acquire().await.map_err(PortError::backend)?;
+            let read = self.inner.read(digest, range).await;
+            unfinished.1 = true;
+            read
+        }
+
+        async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<gang_spi::EngineStore> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_read_its_caller_abandons_is_cancelled_and_returns_its_budget() {
+        let inner = MemoryContentStore::new();
+        let digest = inner.insert(vec![42; 400]);
+        let store = Arc::new(GatedStore {
+            inner,
+            gate: tokio::sync::Semaphore::new(0),
+            entered: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+        });
+        let capacity =
+            super::response_space(2 * (digest.size() + super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD));
+        let cap = NonZeroBytes::new(gang_types::Bytes::new(capacity)).expect("nonzero budget");
+        let budget = InflightBlobBudget::new(cap);
+        let svc = CasService::with_defaults(Arc::clone(&store), budget.clone());
+        let mut call = Box::pin(svc.batch_read_blobs(Request::new(BatchReadBlobsRequest {
+            digests: vec![to_proto(&digest).expect("digest")],
+            digest_function: digest_function::Value::Sha256 as i32,
+            ..Default::default()
+        })));
+        let deadline = std::time::Duration::from_secs(30);
+        tokio::time::timeout(deadline, async {
+            while store.entered.load(Ordering::SeqCst) == 0 {
+                assert!(futures::poll!(call.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the read reached the store");
+        assert!(budget.available() < capacity, "the read holds its bytes");
+
+        drop(call);
+
+        // A worker that kills its supervisor or cancels an attempt drops the call; the store read
+        // blocked behind it must be dropped with it, as a hung read would otherwise never end.
+        assert_eq!(
+            store.dropped.load(Ordering::SeqCst),
+            1,
+            "the read was cancelled"
+        );
+        assert_eq!(budget.available(), capacity, "the budget came back at once");
     }
 
     #[tokio::test]

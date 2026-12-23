@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gang_cas::{
-    AttemptReservation, Compression, DiskCas, RemoteCas, RemoteCasConfig, ScratchLedger, Tiered,
-    TreeCache, TreeCacheConfig,
+    AttemptReservation, Compression, DiskCas, ReadStats, Relay, RemoteCas, RemoteCasConfig,
+    ScratchLedger, Tiered, TreeCache, TreeCacheConfig,
 };
 use gang_clock::Tick;
 use gang_clock::{Clock, Timestamp};
@@ -279,15 +279,56 @@ impl<A: ActionStore> ActionStore for WorkerActionStore<A> {
     }
 }
 
+/// Exports what became of the reads asked of the controller as `gang.worker.relay.reads`, by
+/// `result`: `served`, `missed`, `failed` or `overtaken`.
+fn observe_relay(meter: &Meter, relay: &Arc<Relay>) {
+    let relay = Arc::clone(relay);
+    meter
+        .u64_observable_counter("gang.worker.relay.reads")
+        .with_description("Blob reads asked of the controller before S3, by what became of them.")
+        .with_callback(move |observer| {
+            let counts = relay.counts();
+            for (result, count) in [
+                ("served", counts.served),
+                ("missed", counts.missed),
+                ("failed", counts.failed),
+                ("overtaken", counts.overtaken),
+            ] {
+                observer.observe(count, &[KeyValue::new("result", result)]);
+            }
+        })
+        .build();
+}
+
+/// Keeps the relay in step with the session: the controller that registered sets the limit, and
+/// between sessions nobody is asked.
+fn follow_session(relay: Option<&Relay>, event: &SessionEvent) {
+    let Some(relay) = relay else {
+        return;
+    };
+    match event {
+        SessionEvent::Registered {
+            small_blob_max_bytes,
+            ..
+        } => relay.adopt(*small_blob_max_bytes),
+        SessionEvent::Disconnected { .. } => relay.adopt(0),
+        _ => {}
+    }
+}
+
 struct ChannelCapturingConnector<Conn> {
     inner: Conn,
     shared: Arc<Mutex<Option<Channel>>>,
+    relay: Option<Arc<Relay>>,
 }
 
 impl<Conn: SessionConnector> SessionConnector for ChannelCapturingConnector<Conn> {
     async fn connect(&mut self) -> Result<ConnectedChannel, ConnectError> {
         let connected = self.inner.connect().await?;
         *self.shared.lock() = Some(connected.channel.clone());
+        if let Some(relay) = &self.relay {
+            relay.set_channel(connected.relay.clone());
+        }
         Ok(connected)
     }
 }
@@ -394,6 +435,8 @@ struct WorkerRuntime<C, A, K> {
     sampling: SamplingRegistry,
     disk_reservations: ScratchLedger,
     shared_channel: Arc<Mutex<Option<Channel>>>,
+    /// Small-blob reads through the controller, for workers that read the store directly.
+    relay: Option<Arc<Relay>>,
     via_controller: bool,
     active_kills: Arc<Mutex<HashMap<String, KillTrigger>>>,
     executing_attempts: Arc<AtomicUsize>,
@@ -675,6 +718,14 @@ where
             max_batch_bytes: self.spec.worker.batch_blob_max.get().as_usize(),
             ..RemoteCasConfig::default()
         };
+        let relay = matches!(stores, WorkerStores::Direct { .. }).then(|| {
+            let relay = Arc::new(Relay::new(
+                self.spec.instance_name.clone(),
+                Arc::new(self.clock.clone()),
+            ));
+            observe_relay(&opentelemetry::global::meter("gang.worker.relay"), &relay);
+            relay
+        });
         let (slow_content, action_store, via_controller) = match stores {
             WorkerStores::Direct { content, actions } => (
                 WorkerContentStore::Direct(content),
@@ -721,7 +772,7 @@ where
         let runtime = Arc::new(WorkerRuntime {
             spec: self.spec.clone(),
             clock: self.clock.clone(),
-            tiered: Tiered::new(self.disk_cas.clone(), slow_content),
+            tiered: Tiered::with_relay(self.disk_cas.clone(), slow_content, relay.clone()),
             action_store,
             tree_cache: self.tree_cache.clone(),
             dir_cache: self.dir_cache.clone(),
@@ -729,6 +780,7 @@ where
             sampling,
             disk_reservations: self.disk_reservations.clone(),
             shared_channel,
+            relay,
             via_controller,
             active_kills: Arc::new(Mutex::new(HashMap::new())),
             executing_attempts: Arc::new(AtomicUsize::new(0)),
@@ -758,6 +810,7 @@ where
         let mut wrapped_connector = ChannelCapturingConnector {
             inner: connector,
             shared: Arc::clone(&generation.runtime.shared_channel),
+            relay: generation.runtime.relay.clone(),
         };
 
         let sampler_stop = Arc::new(Notify::new());
@@ -1064,6 +1117,7 @@ where
                 let Some(event) = event else {
                     break;
                 };
+                follow_session(runtime.relay.as_deref(), &event);
                 match event {
                     SessionEvent::Registered {
                         worker_id,
@@ -1390,11 +1444,7 @@ async fn execute_assigned_attempt<C, A, K>(
     )
     .await;
     drain_staged_attempt(&mut staged, &tiered).await;
-    let reads = tiered.read_stats();
-    input_fetch.local_blobs = reads.local_blobs;
-    input_fetch.local_bytes = reads.local_bytes;
-    input_fetch.remote_blobs = reads.remote_blobs;
-    input_fetch.remote_bytes = reads.remote_bytes;
+    record_reads(&mut input_fetch, tiered.read_stats());
     outcome.input_fetch = Some(input_fetch);
     let _ = retire_guard.retire_now();
     release_reservation(&runtime, &attempt_id, reservation);
@@ -1723,17 +1773,23 @@ where
     } else {
         proto::InputFetchSource::Direct
     };
-    (
-        staged,
-        proto::InputFetchStats {
-            elapsed_millis: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            local_blobs: reads.local_blobs,
-            local_bytes: reads.local_bytes,
-            remote_blobs: reads.remote_blobs,
-            remote_bytes: reads.remote_bytes,
-            remote_source: remote_source.into(),
-        },
-    )
+    let mut stats = proto::InputFetchStats {
+        elapsed_millis: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        remote_source: remote_source.into(),
+        ..proto::InputFetchStats::default()
+    };
+    record_reads(&mut stats, reads);
+    (staged, stats)
+}
+
+/// Copies an attempt's read tally into its report.
+fn record_reads(stats: &mut proto::InputFetchStats, reads: ReadStats) {
+    stats.local_blobs = reads.local_blobs;
+    stats.local_bytes = reads.local_bytes;
+    stats.remote_blobs = reads.remote_blobs;
+    stats.remote_bytes = reads.remote_bytes;
+    stats.relayed_blobs = reads.relayed_blobs;
+    stats.relayed_bytes = reads.relayed_bytes;
 }
 
 fn remote_tree_source<C, A, K>(runtime: &WorkerRuntime<C, A, K>) -> Option<RemoteTreeSource> {
@@ -2834,6 +2890,7 @@ pub(crate) mod tests {
             async move {
                 let endpoint = Endpoint::from_shared(uri)
                     .map_err(|err| ConnectError::Transient(Box::new(err)))?;
+                let relay = endpoint.clone().connect_lazy();
                 let channel = endpoint
                     .connect()
                     .await
@@ -2841,6 +2898,7 @@ pub(crate) mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: Some(relay),
                 })
             }
         }
@@ -2923,10 +2981,18 @@ pub(crate) mod tests {
     }
 
     fn registered_frame(worker_id: &str) -> proto::ControllerMessage {
+        registered_frame_advertising(worker_id, 0)
+    }
+
+    fn registered_frame_advertising(
+        worker_id: &str,
+        small_blob_max_bytes: u64,
+    ) -> proto::ControllerMessage {
         proto::ControllerMessage {
             kind: Some(ControllerKind::Registered(proto::Registered {
                 worker_id: worker_id.to_owned(),
                 leader_epoch: None,
+                small_blob_max_bytes,
                 keepalive_interval: Some(prost_types::Duration {
                     seconds: 30,
                     nanos: 0,
@@ -3091,6 +3157,14 @@ pub(crate) mod tests {
         sessions: &mut mpsc::Receiver<MockSession>,
         worker_id: &str,
     ) -> TestResult<(MockSession, proto::Register)> {
+        expect_register_and_ack_advertising(sessions, worker_id, 0).await
+    }
+
+    async fn expect_register_and_ack_advertising(
+        sessions: &mut mpsc::Receiver<MockSession>,
+        worker_id: &str,
+        small_blob_max_bytes: u64,
+    ) -> TestResult<(MockSession, proto::Register)> {
         let mut session = tokio::time::timeout(Duration::from_secs(5), sessions.recv())
             .await?
             .ok_or("missing session")?;
@@ -3099,7 +3173,10 @@ pub(crate) mod tests {
         };
         session
             .outbound_tx
-            .send(Ok(registered_frame(worker_id)))
+            .send(Ok(registered_frame_advertising(
+                worker_id,
+                small_blob_max_bytes,
+            )))
             .await?;
         Ok((session, reg))
     }
@@ -3488,6 +3565,7 @@ pub(crate) mod tests {
                 generation_id: worker_id.clone(),
                 worker_id,
                 leader_epoch: None,
+                small_blob_max_bytes: 0,
                 outbound: SessionOutbound::new(outbound),
                 keepalive_interval: Duration::from_secs(1),
             })
@@ -4606,6 +4684,189 @@ pub(crate) mod tests {
         })
     }
 
+    /// A store that, when `hang` is set, never answers a read of a blob it holds.
+    #[derive(Debug)]
+    struct HangsOnHeldBlobs {
+        inner: Arc<MemoryContentStore>,
+        hang: bool,
+    }
+
+    impl ContentStore for HangsOnHeldBlobs {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<BlobStream>, PortError> {
+            if self.hang && self.inner.contains(digest) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            None
+        }
+    }
+
+    /// What the controller says in `Registered` decides whether the worker asks it for blobs: the
+    /// two inputs' directories are read through the controller exactly when it advertised a limit.
+    #[test]
+    fn the_limit_a_controller_registers_with_decides_where_a_direct_worker_reads() -> TestResult {
+        run_gated(async {
+            for (advertised, relayed) in [(0_u64, 0_u64), (1024 * 1024, 2)] {
+                let tmp = TempDir::new()?;
+                let root = tmp.path().canonicalize()?;
+                let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+                spec.worker.tree_cache_min_files = NonZeroUsize::MIN;
+                let content = Arc::new(MemoryContentStore::new());
+                let actions = Arc::new(MemoryActionStore::new());
+                let (_, action_bytes, command) = seed_action_in_store(
+                    &content,
+                    WRITE_OUTPUT_CHILD,
+                    Vec::new(),
+                    Vec::new(),
+                    vec![("input".to_owned(), Bytes::from_static(b"missing-input"))],
+                )
+                .await?;
+                let mut action = reapi::Action::decode(action_bytes)?;
+                let directory = from_proto(action.input_root_digest.as_ref().ok_or("root")?)?;
+                let parent = reapi::Directory {
+                    directories: vec![reapi::DirectoryNode {
+                        name: "sub".to_owned(),
+                        digest: Some(to_proto(&directory)?),
+                    }],
+                    ..Default::default()
+                };
+                let parent_digest = content.insert(Bytes::from(parent.encode_to_vec()));
+                action.input_root_digest = Some(to_proto(&parent_digest)?);
+                // The input file is absent, so staging ends after reading the two directories.
+                let _ = content.remove(Digest::from_bytes(b"missing-input"));
+                let action_digest = Digest::from_bytes(&action.encode_to_vec());
+                let (controller, mut sessions) = MockController::new();
+                let (addr, server) = spawn_mock_server(
+                    controller,
+                    Some((Arc::clone(&content), Arc::clone(&actions))),
+                )
+                .await?;
+                let (stop_tx, stop_rx) = oneshot::channel();
+                // With a limit advertised, the store never answers for a blob it holds: only the
+                // controller can, so the read cannot be won by timing.
+                let store = Arc::new(HangsOnHeldBlobs {
+                    inner: content,
+                    hang: advertised > 0,
+                });
+                let worker = spawn_direct_worker(spec, store, actions, addr, stop_rx);
+                let (mut session, _) = expect_register_and_ack_advertising(
+                    &mut sessions,
+                    "inst-e5-00000000-0000-4000-8000-000000000001",
+                    advertised,
+                )
+                .await?;
+                session
+                    .outbound_tx
+                    .send(Ok(assign_frame(
+                        "00000000-0000-4000-8000-000000000101",
+                        action_digest,
+                        Some(Bytes::from(action.encode_to_vec())),
+                        Some(command),
+                        1024,
+                    )?))
+                    .await?;
+                assert!(matches!(
+                    next_non_keepalive(&mut session.inbound_rx).await?,
+                    WorkerKind::Accept(_)
+                ));
+                let WorkerKind::Completed(completed) =
+                    next_non_keepalive(&mut session.inbound_rx).await?
+                else {
+                    return Err("expected failed completion".into());
+                };
+                let fetch = completed.input_fetch.ok_or("no input fetch telemetry")?;
+                assert_eq!(
+                    (fetch.relayed_blobs, fetch.remote_blobs),
+                    (relayed, 2 - relayed),
+                    "advertised {advertised}"
+                );
+                let _ = stop_tx.send(());
+                worker.await??;
+                server.abort();
+            }
+            Ok(())
+        })
+    }
+
+    /// The limit in force follows the session: the controller that registered sets it, and between
+    /// sessions nobody is asked.
+    #[test]
+    fn the_relay_limit_is_the_registered_controllers_and_zero_between_sessions() -> TestResult {
+        let relay = Relay::new(String::new(), Arc::new(SystemClock::new()));
+        let (outbound, _inbound) = mpsc::channel(1);
+        let registered = SessionEvent::Registered {
+            worker_id: WorkerId::try_new("inst-follow-00000000-0000-4000-8000-000000000001")?,
+            generation_id: WorkerId::try_new("inst-follow-00000000-0000-4000-8000-000000000002")?,
+            keepalive_interval: Duration::from_secs(1),
+            leader_epoch: None,
+            small_blob_max_bytes: 4096,
+            outbound: SessionOutbound::new(outbound),
+        };
+        let (ack, _acked) = oneshot::channel();
+        let disconnected = SessionEvent::Disconnected { reason: None, ack };
+
+        follow_session(Some(&relay), &registered);
+        assert_eq!(relay.limit(), 4096);
+        follow_session(Some(&relay), &disconnected);
+        assert_eq!(relay.limit(), 0);
+        follow_session(None, &registered);
+        Ok(())
+    }
+
+    /// A session connects once: the relay's connection comes with it and dials on first use.
+    #[tokio::test]
+    async fn a_session_connect_dials_once_and_hands_the_relay_a_channel_that_dials_later()
+    -> TestResult {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let inner = {
+            let dials = Arc::clone(&dials);
+            move || {
+                let dials = Arc::clone(&dials);
+                async move {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    let channel = Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+                    Ok(ConnectedChannel {
+                        channel: channel.clone(),
+                        revoked: None,
+                        relay: Some(channel),
+                    })
+                }
+            }
+        };
+        let mut connector = ChannelCapturingConnector {
+            inner,
+            shared: Arc::new(Mutex::new(None)),
+            relay: Some(Arc::new(Relay::new(
+                String::new(),
+                Arc::new(SystemClock::new()),
+            ))),
+        };
+
+        connector.connect().await?;
+
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[test]
     fn missing_inputs_produce_rich_worker_status() -> TestResult {
         run_gated(async {
@@ -5482,6 +5743,7 @@ pub(crate) mod tests {
                         Ok(ConnectedChannel {
                             channel,
                             revoked: None,
+                            relay: None,
                         })
                     }
                 }

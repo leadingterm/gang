@@ -110,6 +110,9 @@ pub struct ConnectedChannel {
     pub channel: Channel,
     /// Optional live TLS revocation signal raised if the controller sends `certificate_revoked`.
     pub revoked: Option<RevokedAlert>,
+    /// A channel of its own for small-blob reads that dials when first used, so a worker that never
+    /// relays, or whose controller refuses the connection, costs its session nothing.
+    pub relay: Option<Channel>,
 }
 
 /// Why dialing a fresh controller channel failed.
@@ -299,6 +302,8 @@ pub enum SessionEvent {
         keepalive_interval: Duration,
         /// Lease epoch associated with this connection, when advertised by the controller.
         leader_epoch: Option<u64>,
+        /// Largest blob the controller serves from its small-blob cache; zero when it keeps none.
+        small_blob_max_bytes: u64,
         /// Outbound sender bound to this session generation.
         outbound: SessionOutbound,
     },
@@ -599,7 +604,13 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
             config.keepalive_interval.get(),
         ),
     );
-    let (mut inbound, worker_id, keepalive_interval, leader_epoch) = tokio::select! {
+    let Handshake {
+        mut inbound,
+        worker_id,
+        keepalive_interval,
+        leader_epoch,
+        small_blob_max_bytes,
+    } = tokio::select! {
         biased;
         revoked = wait_revoked(connected.revoked.as_ref()) => {
             return Err(SessionError::CertificateRevoked(revoked));
@@ -624,6 +635,7 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
             generation_id: generation_id.clone(),
             keepalive_interval,
             leader_epoch,
+            small_blob_max_bytes,
             outbound: SessionOutbound::new(out_tx.clone()),
         })
         .await
@@ -812,19 +824,20 @@ enum HandshakeError {
     Transient(String),
 }
 
+/// The controller's answer to `Register`, with the stream that carries the rest of the session.
+struct Handshake {
+    inbound: tonic::Streaming<proto::ControllerMessage>,
+    worker_id: WorkerId,
+    keepalive_interval: Duration,
+    leader_epoch: Option<u64>,
+    small_blob_max_bytes: u64,
+}
+
 async fn connect_and_register(
     client: &mut WorkerServiceClient<Channel>,
     outbound_stream: impl futures::Stream<Item = proto::WorkerMessage> + Send + 'static,
     default_keepalive: Duration,
-) -> Result<
-    (
-        tonic::Streaming<proto::ControllerMessage>,
-        WorkerId,
-        Duration,
-        Option<u64>,
-    ),
-    HandshakeError,
-> {
+) -> Result<Handshake, HandshakeError> {
     let response = client
         .connect(outbound_stream)
         .await
@@ -842,7 +855,13 @@ async fn connect_and_register(
     let worker_id = WorkerId::try_new(&registered.worker_id)
         .map_err(|err| HandshakeError::Transient(format!("invalid worker_id: {err}")))?;
     let keepalive = effective_keepalive(registered.keepalive_interval.as_ref(), default_keepalive);
-    Ok((inbound, worker_id, keepalive, registered.leader_epoch))
+    Ok(Handshake {
+        inbound,
+        worker_id,
+        keepalive_interval: keepalive,
+        leader_epoch: registered.leader_epoch,
+        small_blob_max_bytes: registered.small_blob_max_bytes,
+    })
 }
 
 fn classify_status(status: Status) -> HandshakeError {
@@ -1233,6 +1252,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         }
@@ -1243,6 +1263,7 @@ mod tests {
             kind: Some(ControllerKind::Registered(proto::Registered {
                 worker_id: worker_id.to_owned(),
                 leader_epoch: None,
+                small_blob_max_bytes: 0,
                 keepalive_interval: Some(prost_types::Duration {
                     seconds: i64::try_from(keepalive.as_secs()).expect("seconds"),
                     nanos: i32::try_from(keepalive.subsec_nanos()).expect("nanos"),
@@ -1776,6 +1797,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         };
@@ -1871,6 +1893,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: None,
+                    relay: None,
                 })
             }
         };
@@ -2067,6 +2090,7 @@ mod tests {
                 Ok(ConnectedChannel {
                     channel,
                     revoked: Some(alert),
+                    relay: None,
                 })
             }
         };

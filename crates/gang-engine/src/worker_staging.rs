@@ -2172,7 +2172,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use gang_cas::{DiskCas, Tiered, TreeCache, TreeCacheConfig};
+    use gang_cas::{DiskCas, RELAYED_READS_PER_ATTEMPT, Tiered, TreeCache, TreeCacheConfig};
     use gang_reapi::build::bazel::remote::execution::v2 as reapi;
     use gang_reapi::leadingterm::gang::worker::v1 as worker_proto;
     use gang_reapi::to_proto;
@@ -2188,6 +2188,7 @@ mod tests {
         BlockingScope, DirectoryCache, StageConfig, StagingError, stage_attempt,
         stage_attempt_with_scope,
     };
+    use crate::cas_fixture::CasFixture;
 
     fn store_proto<M: prost::Message>(store: &MemoryContentStore, msg: &M) -> Digest {
         let bytes = Bytes::from(msg.encode_to_vec());
@@ -2459,6 +2460,144 @@ mod tests {
             u64::from(unique_reads)
         );
         assert_eq!(warm_store.read_stats(), gang_cas::ReadStats::default());
+        Ok(())
+    }
+
+    /// A directory chain `depth` levels deep ending in `files` files, in the store a worker reads
+    /// directly and in a controller that holds the same blobs.
+    fn mirrored_chain(
+        direct: &MemoryContentStore,
+        controller: &CasFixture,
+        depth: usize,
+        files: usize,
+    ) -> TestResult<Digest> {
+        let mirror = |digest: Digest| -> TestResult<Digest> {
+            let bytes = direct.get_bytes(digest).ok_or("blob was just stored")?;
+            assert_eq!(controller.insert(bytes), digest);
+            Ok(digest)
+        };
+        let names: Vec<String> = (0..files).map(|index| format!("leaf{index}")).collect();
+        let mut leaves = Vec::with_capacity(files);
+        for name in &names {
+            let digest = mirror(direct.insert(name.clone().into_bytes()))?;
+            leaves.push((name.as_str(), digest, false));
+        }
+        let mut current = mirror(make_dir(direct, leaves, vec![], vec![])?)?;
+        for _ in 0..depth {
+            current = mirror(make_dir(direct, vec![], vec![("d", current)], vec![])?)?;
+        }
+        Ok(current)
+    }
+
+    /// A staging whose reads of the store go through a controller that holds the same blobs.
+    struct RelayedStaging {
+        tmp: TempDir,
+        direct: MemoryContentStore,
+        server: CasFixture,
+        tiered: Tiered<DiskCas, MemoryContentStore>,
+        assign: worker_proto::Assign,
+    }
+
+    impl RelayedStaging {
+        async fn new(depth: usize, files: usize) -> TestResult<Self> {
+            let tmp = TempDir::new()?;
+            let direct = MemoryContentStore::new();
+            let server = CasFixture::start().await?;
+            let root = mirrored_chain(&direct, &server, depth, files)?;
+            let command = reapi::Command {
+                arguments: vec!["true".to_owned()],
+                ..Default::default()
+            };
+            let action = reapi::Action {
+                command_digest: Some(to_proto(&store_proto(&direct, &command))?),
+                input_root_digest: Some(to_proto(&root)?),
+                ..Default::default()
+            };
+            let assign = make_assign(
+                AttemptId::generate()?.as_str(),
+                store_proto(&direct, &action),
+                Some(&action),
+                Some(&command),
+            )?;
+            let relay = Arc::new(gang_cas::Relay::new(
+                String::new(),
+                Arc::new(gang_clock::TestClock::default()),
+            ));
+            relay.set_channel(Some(server.channel()));
+            relay.adopt(256 * 1024);
+            let disk = open_test_cas(tmp.path(), 1024 * 1024).await?;
+            let tiered = Tiered::with_relay(disk, direct.clone(), Some(relay)).track_reads();
+            Ok(Self {
+                tmp,
+                direct,
+                server,
+                tiered,
+                assign,
+            })
+        }
+
+        async fn stage(&self) -> TestResult<gang_cas::ReadStats> {
+            let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
+            stage_attempt(
+                &self.assign,
+                &self.tmp.path().join("work"),
+                &self.tiered,
+                None,
+                &dir_cache,
+                None,
+                &simple_config(1_000),
+            )
+            .await?;
+            Ok(self.tiered.read_stats())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deep_tree_stages_through_the_controller_without_a_store_read() -> TestResult {
+        let staging = RelayedStaging::new(7, 1).await?;
+
+        let reads = staging.stage().await?;
+
+        // The root, seven levels and the file: nine blobs, none read from the store.
+        assert_eq!(staging.direct.read_calls(), 0, "no store read");
+        assert_eq!(staging.server.reads(), 9);
+        assert_eq!((reads.relayed_blobs, reads.remote_blobs), (9, 0));
+        assert!(reads.relayed_bytes > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_controller_lost_in_the_middle_of_a_staging_hands_the_rest_to_the_store() -> TestResult
+    {
+        let staging = RelayedStaging::new(7, 1).await?;
+        staging.server.refuse_after(3);
+
+        let reads = staging.stage().await?;
+
+        assert_eq!(reads.relayed_blobs, 3, "the controller served three blobs");
+        assert_eq!(reads.remote_blobs, 6, "the store served the other six");
+        assert_eq!(staging.direct.read_calls(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_attempt_with_thousands_of_blobs_relays_exactly_its_budget() -> TestResult {
+        let files = 200;
+        let staging = RelayedStaging::new(1, files).await?;
+
+        let reads = staging.stage().await?;
+
+        let total = u64::try_from(files + 2)?;
+        assert_eq!(
+            reads.relayed_blobs, RELAYED_READS_PER_ATTEMPT,
+            "64 means 64"
+        );
+        assert_eq!(reads.remote_blobs, total - RELAYED_READS_PER_ATTEMPT);
+        assert_eq!(
+            staging.server.reads(),
+            usize::try_from(RELAYED_READS_PER_ATTEMPT)?,
+            "the controller is not asked about the rest"
+        );
         Ok(())
     }
 

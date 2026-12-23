@@ -273,6 +273,10 @@ async fn vfs_overlap_duplicate_reads_fail_without_the_peer() -> TestResult {
     Ok(())
 }
 
+/// How long one step of the VFS VM test waits for the store to see a cancelled read.
+#[cfg(target_os = "linux")]
+const VFS_STEP_LIMIT: Duration = Duration::from_secs(30);
+
 #[cfg(target_os = "linux")]
 const VFS_FAULT_PAYLOAD: &[u8] = b"vfs unique fault payload";
 
@@ -294,6 +298,20 @@ impl VfsFault {
             corrupt: tokio::sync::watch::Sender::new(false),
             cancelled: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Waits until the blocked read was dropped, which is how a cancelled call reaches the store,
+    /// and names `step` when it is not within [`VFS_STEP_LIMIT`]: without it the only symptom is
+    /// the whole test's own timeout.
+    async fn dropped(&self, step: &str) -> TestResult {
+        tokio::time::timeout(VFS_STEP_LIMIT, self.cancelled.notified())
+            .await
+            .map_err(|_| {
+                format!(
+                    "step `{step}`: the store read blocked on the fault was not dropped within {VFS_STEP_LIMIT:?}"
+                )
+            })?;
+        Ok(())
     }
 
     async fn wait_to_corrupt(&self) {

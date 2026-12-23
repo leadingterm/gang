@@ -105,6 +105,12 @@ pub trait ContentStore: fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    /// Largest blob, in bytes, that this store serves from memory for repeated reads; zero when
+    /// it keeps none. Readers use it to send small reads through a store that holds them.
+    fn small_blob_limit(&self) -> u64 {
+        0
+    }
+
     /// Clears `missing`, then pushes each digest of `digests` the store lacks, in input order.
     /// [`Digest::EMPTY`] is never missing.
     ///

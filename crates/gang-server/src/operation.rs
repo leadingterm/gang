@@ -82,6 +82,8 @@ const fn staging(staging: InputHydration) -> StagingTelemetry {
         local_bytes: staging.local_bytes,
         remote_blobs: staging.remote_blobs,
         remote_bytes: staging.remote_bytes,
+        relayed_blobs: staging.relayed_blobs,
+        relayed_bytes: staging.relayed_bytes,
         source: match staging.source {
             InputSource::Unknown => StagingSource::Unknown,
             InputSource::Direct => StagingSource::Direct,

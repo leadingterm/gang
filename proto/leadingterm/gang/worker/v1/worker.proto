@@ -147,6 +147,11 @@ message InputFetchStats {
   uint64 remote_bytes = 5;
   // Remote source used by this worker.
   InputFetchSource remote_source = 6;
+  // Of the remote reads, blobs the controller served from its small-blob cache instead of the
+  // worker reading the store directly; counted in neither `remote_blobs` nor `local_blobs`.
+  uint64 relayed_blobs = 7;
+  // Logical size of the relayed reads.
+  uint64 relayed_bytes = 8;
 }
 
 // Periodic worker liveness message carrying cache statistics and memory capacity.
@@ -251,6 +256,10 @@ message Registered {
   google.protobuf.Duration keepalive_interval = 2;
   // Lease epoch of this controller; absent on controllers without retirement support.
   optional uint64 leader_epoch = 3;
+  // Largest blob in bytes this controller serves from its small-blob cache; zero when it keeps
+  // none. A worker with direct store access reads blobs up to this size through the controller
+  // first. Absent (zero) from controllers that predate the field.
+  uint64 small_blob_max_bytes = 4;
 }
 
 // Correlates a retirement directive and acknowledgement on the same authenticated session.
