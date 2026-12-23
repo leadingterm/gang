@@ -14,12 +14,15 @@ trap 'rm -rf "$scratch"' EXIT
 fail() { echo "$1" >&2; exit 1; }
 
 yq -o=json '.' "$workflow" | jq -e '
-  (.on | keys) == ["schedule", "workflow_dispatch", "workflow_run"]
-  and .on.workflow_run == {"workflows": ["CI"], "types": ["requested"]}
-  and .permissions == {} and (.jobs | keys) == ["cancel"]
-  and .jobs.cancel.permissions == {"actions": "write", "contents": "read"}
-  and ([.jobs.cancel.steps[] | select(has("uses"))] == [])
-  and (.jobs.cancel.steps | length == 1)
+  def require($ok; $message): if $ok then . else error($message) end;
+  def expect($found; $wanted; $message): require($found == $wanted; "\($message): expected \($wanted | tojson), found \($found | tojson)");
+  expect(.on | keys; ["schedule", "workflow_dispatch", "workflow_run"]; "the workflow runs on a schedule, by hand and when a CI run is requested") |
+  expect(.on.workflow_run; {"workflows": ["CI"], "types": ["requested"]}; "the workflow_run trigger") |
+  expect(.permissions; {}; "no workflow-level permissions") |
+  expect(.jobs | keys; ["cancel"]; "one job") |
+  expect(.jobs.cancel.permissions; {"actions": "write", "contents": "read"}; "the permissions of the job") |
+  expect([.jobs.cancel.steps[] | select(has("uses"))]; []; "no step uses an action") |
+  expect(.jobs.cancel.steps | length; 1; "one step")
 ' >/dev/null || fail "queue-cancel workflow shape is wrong"
 yq -er '.jobs.cancel.steps[0].run' "$workflow" >"$scratch/step.sh"
 

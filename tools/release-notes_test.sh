@@ -12,12 +12,14 @@ yq -er '.jobs.publish.steps[] | select(.name == "Render changelog") | .run' "$wo
 yq -er '.jobs.publish.steps[] | select(.name == "Write SHA256SUMS") | .run' "$workflow" >"$sums"
 yq -er '.jobs.publish.steps[] | select(.name == "Publish the release") | .run' "$workflow" >"$publish"
 yq -o=json '.jobs.publish.steps' "$workflow" | jq -e '
-  ([.[] | select((.uses // "") | startswith("actions/checkout@")) | .with] == [{"ref":"${{ github.sha }}", "path":".source", "fetch-depth":0, "persist-credentials":false}])
-  and ([.[] | select(.name == "Render changelog") | [.env.RELEASE_COMMIT, .env.TAG, .env.SECTION]] == [["${{ github.sha }}", "${{ github.ref_name }}", "${{ runner.temp }}/release-section.md"]])
-  and ([.[] | select(.name == "Publish the release") | [.env.SECTION, .env.NOTES, .env.RUN_URL]] == [["${{ runner.temp }}/release-section.md", "${{ runner.temp }}/release-notes.md", "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.locate.outputs.run-id }}"]])
-  and ([.[] | select((.uses // "") | startswith("actions/attest-build-provenance@")) | .with["subject-checksums"]] == ["dist/SHA256SUMS"])
-  and (([.[] | .name] | index("Render changelog")) < ([.[] | .name] | index("Write SHA256SUMS")))
-  and (([.[] | .name] | index("Write SHA256SUMS")) < ([.[] | .name] | index("Publish the release")))
+  def require($ok; $message): if $ok then . else error($message) end;
+  def expect($found; $wanted; $message): require($found == $wanted; "\($message): expected \($wanted | tojson), found \($found | tojson)");
+  expect([.[] | select((.uses // "") | startswith("actions/checkout@")) | .with]; [{"ref":"${{ github.sha }}", "path":".source", "fetch-depth":0, "persist-credentials":false}]; "publish checks out the release commit into .source with history") |
+  expect([.[] | select(.name == "Render changelog") | [.env.RELEASE_COMMIT, .env.TAG, .env.SECTION]]; [["${{ github.sha }}", "${{ github.ref_name }}", "${{ runner.temp }}/release-section.md"]]; "the changelog is rendered for the release commit and tag") |
+  expect([.[] | select(.name == "Publish the release") | [.env.SECTION, .env.NOTES, .env.RUN_URL]]; [["${{ runner.temp }}/release-section.md", "${{ runner.temp }}/release-notes.md", "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ needs.locate.outputs.run-id }}"]]; "the release is published with its section, notes and run URL") |
+  expect([.[] | select((.uses // "") | startswith("actions/attest-build-provenance@")) | .with["subject-checksums"]]; ["dist/SHA256SUMS"]; "provenance attests the checksums") |
+  require(([.[] | .name] | index("Render changelog")) < ([.[] | .name] | index("Write SHA256SUMS")); "the changelog is rendered before the checksums are written") |
+  require(([.[] | .name] | index("Write SHA256SUMS")) < ([.[] | .name] | index("Publish the release")); "the checksums are written before the release is published")
 ' >/dev/null
 export RELEASE_COMMIT=0123456789012345678901234567890123456789
 export RUN_URL=https://github.com/example-org/gang/actions/runs/123

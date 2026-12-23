@@ -515,11 +515,9 @@ expect_local_selections 'local gate follows actual CI selections'
 ci_selections=$expected
 listed_selections=$actual
 cases=$((cases + 1))
-if ! yq -o=json '.jobs' "$local_workflow" | jq -e '
-  [.["gate-1"], .["gate-2"] |
-   .strategy.matrix.shard[]] | length == 16
-' >/dev/null; then
-  fail 'actual CI must have sixteen selections'
+shards=$(yq -o=json '.jobs' "$local_workflow" | jq '[.["gate-1"], .["gate-2"] | .strategy.matrix.shard[]] | length')
+if [[ $shards != 16 ]]; then
+  fail "actual CI must have sixteen selections, found $shards"
 fi
 cases=$((cases + 1))
 if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 17 ]]; then

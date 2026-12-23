@@ -7,18 +7,25 @@ trap 'rm -rf "$scratch"' EXIT
 ln -s "$root" "$scratch/.gang"
 workflow="$root/.github/workflows/deploy.yml"
 yq -o=json 'explode(.) | .jobs' "$workflow" | jq -e '
-  [.apply.steps[], .apply_without_environment.steps[] | select(.name == "Verify server version and controller targets")]
-  | length == 2 and all(.[]; .run == ".gang/infra/scripts/verify-deployment.sh --controller-only" and .["timeout-minutes"] == 360 and .env.GANG_WORKFLOW_REF == "${{ job.workflow_ref }}")
+  def require($ok; $message): if $ok then . else error($message) end;
+  [.apply.steps[], .apply_without_environment.steps[] | select(.name == "Verify server version and controller targets")] as $verify
+  | require($verify | length == 2; "both apply jobs verify the controller, found \($verify | length) steps")
+  | require(all($verify[]; .run == ".gang/infra/scripts/verify-deployment.sh --controller-only"); "the controller verification runs verify-deployment.sh --controller-only, found \($verify | map(.run) | tojson)")
+  | require(all($verify[]; .["timeout-minutes"] == 360); "the controller verification is bounded to 360 minutes, found \($verify | map(.["timeout-minutes"]) | tojson)")
+  | require(all($verify[]; .env.GANG_WORKFLOW_REF == "${{ job.workflow_ref }}"); "the controller verification names its workflow ref, found \($verify | map(.env.GANG_WORKFLOW_REF) | tojson)")
 ' >/dev/null
 yq -o=json 'explode(.) | .jobs' "$workflow" | jq -e '
-  [.apply.steps, .apply_without_environment.steps] | all(.[];
-    map(select(.id == "controller" or .uses == "./.gang/.github/actions/login" or .name == "Verify worker rollout"))
-    | length == 3 and .[0].id == "controller" and .[1].uses == "./.gang/.github/actions/login"
-      and .[1].with.server == "${{ steps.controller.outputs.server }}"
-      and .[1].with["ca-pin"] == "${{ steps.controller.outputs.ca-pin }}"
-      and .[1].with.gang == "${{ env.GANG }}"
-      and .[1].with.audience == "gang" and .[1].with.provider == "github-actions"
-      and .[2].run == ".gang/infra/scripts/verify-deployment.sh --workers-only")
+  def require($ok; $message): if $ok then . else error($message) end;
+  [.apply.steps, .apply_without_environment.steps][] as $steps
+  | ($steps | map(select(.id == "controller" or .uses == "./.gang/.github/actions/login" or .name == "Verify worker rollout"))) as $rollout
+  | require($rollout | length == 3; "each apply job has the controller, login and worker rollout steps, found \($rollout | length)")
+  | require($rollout[0].id == "controller"; "the controller step comes first, found \($rollout[0].id)")
+  | require($rollout[1].uses == "./.gang/.github/actions/login"; "the login step comes second, found \($rollout[1].uses)")
+  | require($rollout[1].with.server == "${{ steps.controller.outputs.server }}"; "login uses the controller server, found \($rollout[1].with.server)")
+  | require($rollout[1].with["ca-pin"] == "${{ steps.controller.outputs.ca-pin }}"; "login uses the controller CA pin, found \($rollout[1].with["ca-pin"])")
+  | require($rollout[1].with.gang == "${{ env.GANG }}"; "login uses the pinned gang, found \($rollout[1].with.gang)")
+  | require($rollout[1].with.audience == "gang" and $rollout[1].with.provider == "github-actions"; "login uses audience gang and provider github-actions, found \($rollout[1].with.audience) and \($rollout[1].with.provider)")
+  | require($rollout[2].run == ".gang/infra/scripts/verify-deployment.sh --workers-only"; "the worker rollout runs verify-deployment.sh --workers-only, found \($rollout[2].run)")
 ' >/dev/null
 yq -er 'explode(.) | .jobs.apply.steps[] | select(.name == "Verify server version and controller targets") | .run' "$workflow" >"$scratch/step"
 yq -er 'explode(.) | .jobs.apply.steps[] | select(.name == "Verify worker rollout") | .run' "$workflow" >"$scratch/worker-step"
@@ -132,7 +139,8 @@ aws() {
       echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]},{"containerInstanceArn":"container-two","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]}]}' ;;
     '--region region-1 ssm send-command '*)
       [[ $5 == --instance-ids && $7 == --document-name && $8 == AWS-RunShellScript && $9 == --parameters && ${11} == --output && ${12} == json ]] || return 1
-      jq -e '.commands | length == 1 and (.[0] | contains("systemctl show gang-worker.service -p MainPID --value") and contains("/proc/$pid/exe") and contains("-V") and contains("kill -0"))' <<<"${10}" >/dev/null || return 1
+      jq -e '.commands | length == 1 and (.[0] | contains("systemctl show gang-worker.service -p MainPID --value") and contains("/proc/$pid/exe") and contains("-V") and contains("kill -0"))' <<<"${10}" >/dev/null ||
+        { echo "ssm send-command: expected one command that reads the worker's MainPID, its /proc/\$pid/exe, -V and kill -0, found ${10}" >&2; return 1; }
       if [[ $CASE == worker_registration && ! -e $PENDING_MARKER-registration ]]; then
         : >"$PENDING_MARKER-registration"
         echo 'An error occurred (InvalidInstanceId) when calling the SendCommand operation' >&2
@@ -191,7 +199,8 @@ aws() {
 }
 gang() {
   if [[ $* == get ]]; then
-    jq -e '.uri == "https://gang.example.com/"' >/dev/null || return 1
+    jq -e '.uri == "https://gang.example.com/"' >/dev/null ||
+      { echo 'gang get: expected the request uri https://gang.example.com/' >&2; return 1; }
     if [[ $CASE == worker_no_credentials ]]; then return 1; fi
     if [[ $CASE == worker_transient_credentials && $(<"$CLOCK") == 0 ]]; then return 1; fi
     echo '{"headers":{"authorization":["Bearer fixture-secret-token"]}}'
