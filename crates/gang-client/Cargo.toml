@@ -37,3 +37,11 @@ hyper-util = { workspace = true, features = ["http2", "server-auto", "tokio"] }
 parking_lot = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bin]]
+name = "fake_bazel"
+path = "fake_bazel/main.rs"
+
+[[bin]]
+name = "fake_credential_helper"
+path = "fake_credential_helper/main.rs"

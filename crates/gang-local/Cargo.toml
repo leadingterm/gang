@@ -35,3 +35,7 @@ tracing = { workspace = true }
 gang-testkit = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[bin]]
+name = "fake_launcher"
+path = "fake_launcher/main.rs"

@@ -167,9 +167,10 @@ def declare(ctx):
     for binary in query_results["bins"]:
         binary_name = binary["name"]
         target_name = binary_name + "_bin" if binary_name == lib_name else binary_name
-        # With a library the binary reaches workspace crates through it.
-        binary_deps = [":" + lib_name] if has_library else imports(dependency_names, LIBRARY_PROVIDER)
-        binary_proc_macro_deps = [] if has_library else imports(dependency_names, PROC_MACRO_PROVIDER)
+        # Cargo gives every binary the package's library and all its dependencies, whatever the binary's path:
+        # a helper binary beside the library uses them directly, and so does Bazel.
+        binary_deps = ([":" + lib_name] if has_library else []) + imports(dependency_names, LIBRARY_PROVIDER)
+        binary_proc_macro_deps = imports(dependency_names, PROC_MACRO_PROVIDER)
         ctx.targets.add(
             name = target_name,
             kind = BINARY,
