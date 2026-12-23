@@ -49,6 +49,10 @@ class SelectorTest(unittest.TestCase):
 filegroup(name = "bundle", srcs = ["//shared:lib", "harness-only.txt"])
 ''')
         self.put("crates/gang-e2e/harness-only.txt", "harness\n")
+        self.put("e2e/BUILD.bazel", '''# Stands for the lazy VFS test in the privileged VM, which depends on more than the harness bundle does.
+filegroup(name = "vfs_linux_vm", srcs = ["//shared:lib", "vm-only.txt"])
+''')
+        self.put("e2e/vm-only.txt", "vm\n")
         self.put("infra/BUILD.bazel", 'exports_files(["settings.tf"])\n')
         self.put("infra/settings.tf", "infra\n")
         self.put("bazel/BUILD.bazel", 'exports_files(["modules.lock.json"])\n')
@@ -175,6 +179,8 @@ fixture_test(name = "other_clippy_test")
         self.assertTrue(manifest["build_binary"])
         self.assertTrue(manifest["e2e"], "an unattributable change must run the e2e scenarios")
         self.assertIn("cannot be attributed", manifest["e2e_reason"])
+        self.assertTrue(manifest["vfs_vm"], "an unattributable change must run the VFS VM test")
+        self.assertIn("cannot be attributed", manifest["vfs_vm_reason"])
 
     def test_shared_source_reaches_downstream_tests_of_every_kind_and_visible_manual_child(self):
         self.put("shared/src/lib.rs", "changed\n")
@@ -206,6 +212,36 @@ fixture_test(name = "other_clippy_test")
         manifest = self.manifest()
         self.assertFalse(manifest["e2e"])
         self.assertEqual(manifest["e2e_reason"], "documentation only: no changed file reaches the e2e harness")
+
+    def test_a_change_that_reaches_the_vfs_vm_test_runs_it_and_says_why(self):
+        self.put("shared/src/lib.rs", "changed\n")
+        manifest = self.manifest()
+        self.assertTrue(manifest["vfs_vm"])
+        self.assertEqual(manifest["vfs_vm_reason"], "a changed file reaches //e2e:vfs_linux_vm")
+
+    def test_a_file_only_the_vfs_vm_test_depends_on_runs_it_and_not_the_e2e_scenarios(self):
+        self.put("e2e/vm-only.txt", "changed\n")
+        manifest = self.manifest()
+        self.assertTrue(manifest["vfs_vm"])
+        self.assertFalse(manifest["e2e"])
+
+    def test_a_file_only_the_harness_depends_on_runs_the_e2e_scenarios_and_not_the_vfs_vm_test(self):
+        self.put("crates/gang-e2e/harness-only.txt", "changed\n")
+        manifest = self.manifest()
+        self.assertTrue(manifest["e2e"])
+        self.assertFalse(manifest["vfs_vm"])
+
+    def test_a_change_the_vfs_vm_test_does_not_depend_on_skips_it_and_says_why(self):
+        self.put("other/data.rs", "changed\n")
+        manifest = self.manifest()
+        self.assertFalse(manifest["vfs_vm"])
+        self.assertEqual(manifest["vfs_vm_reason"], "no changed file reaches //e2e:vfs_linux_vm")
+
+    def test_a_documentation_only_change_skips_the_vfs_vm_test_and_says_why(self):
+        self.put("docs/guide.md", "changed\n")
+        manifest = self.manifest()
+        self.assertFalse(manifest["vfs_vm"])
+        self.assertEqual(manifest["vfs_vm_reason"], "documentation only: no changed file reaches the VFS VM test")
 
     def test_template_alone_selects_the_contracts_that_render_it_and_no_binary(self):
         self.put("infra/module/gang.toml.tftpl", "changed\n")

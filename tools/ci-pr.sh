@@ -30,7 +30,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 python3 tools/ci_pr_targets.py "$1" "$2" > "$scratch/manifest.json"
 # Parse data, never shell code; validate the entire manifest before invoking Bazel.
-python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/tests" "$scratch/build" "$scratch/e2e" "$scratch/e2e-reason" <<'PY'
+python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/tests" "$scratch/build" "$scratch/e2e" "$scratch/e2e-reason" "$scratch/vfs-vm" "$scratch/vfs-vm-reason" <<'PY'
 import json
 import re
 import sys
@@ -48,18 +48,19 @@ def object_without_duplicates(pairs):
 
 with open(sys.argv[1], encoding="utf-8") as stream:
     manifest = json.load(stream, object_pairs_hook=object_without_duplicates)
-if not isinstance(manifest, dict) or set(manifest) != {"lint", "tests", "build_binary", "e2e", "e2e_reason"}:
-    raise ValueError("manifest must contain lint, tests, build_binary, e2e and e2e_reason")
+if not isinstance(manifest, dict) or set(manifest) != {"lint", "tests", "build_binary", "e2e", "e2e_reason", "vfs_vm", "vfs_vm_reason"}:
+    raise ValueError("manifest must contain lint, tests, build_binary, e2e, e2e_reason, vfs_vm and vfs_vm_reason")
 if not isinstance(manifest["build_binary"], bool):
     raise ValueError("invalid build_binary")
-if not isinstance(manifest["e2e"], bool):
-    raise ValueError("invalid e2e")
-reason = manifest["e2e_reason"]
-if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z0-9 :/.,_-]{1,200}", reason):
-    raise ValueError("invalid e2e_reason")
 Path(sys.argv[4]).write_text("1" if manifest["build_binary"] else "0", encoding="utf-8")
-Path(sys.argv[5]).write_text("true" if manifest["e2e"] else "false", encoding="utf-8")
-Path(sys.argv[6]).write_text(reason, encoding="utf-8")
+for gate, decision, reason_file in (("e2e", 5, 6), ("vfs_vm", 7, 8)):
+    if not isinstance(manifest[gate], bool):
+        raise ValueError(f"invalid {gate}")
+    reason = manifest[f"{gate}_reason"]
+    if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z0-9 :/.,_-]{1,200}", reason):
+        raise ValueError(f"invalid {gate}_reason")
+    Path(sys.argv[decision]).write_text("true" if manifest[gate] else "false", encoding="utf-8")
+    Path(sys.argv[reason_file]).write_text(reason, encoding="utf-8")
 label_pattern = re.compile(r"(?:@@?[A-Za-z0-9._+~-]+)?//([A-Za-z0-9._+/-]*):([A-Za-z0-9._+@=-]+(?:/[A-Za-z0-9._+@=-]+)*)")
 for key in ("lint", "tests"):
     labels = manifest[key]
@@ -76,15 +77,18 @@ PY
 
 bazel=${BAZEL:-bazel}
 if [[ $phase == binary ]]; then
-  # The e2e scenarios are a separate set of jobs: say here whether they run and why, so a skip is never silent.
-  e2e=$(<"$scratch/e2e")
-  e2e_reason=$(<"$scratch/e2e-reason")
-  printf 'e2e=%s\n' "$e2e" >> "${GITHUB_OUTPUT:-/dev/null}"
-  if [[ $e2e == true ]]; then
-    printf 'E2E scenarios: run (%s).\n' "$e2e_reason" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-  else
-    printf 'E2E scenarios: skipped (%s). The merge queue still runs them.\n' "$e2e_reason" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-  fi
+  # The e2e scenarios and the VFS VM test are separate jobs: say here whether each runs and why, so a skip is never silent.
+  for gate in e2e:E2E\ scenarios:e2e vfs-vm:VFS\ VM\ test:vfs_vm; do
+    IFS=: read -r file title output <<<"$gate"
+    run=$(<"$scratch/$file")
+    reason=$(<"$scratch/$file-reason")
+    printf '%s=%s\n' "$output" "$run" >> "${GITHUB_OUTPUT:-/dev/null}"
+    if [[ $run == true ]]; then
+      printf '%s: run (%s).\n' "$title" "$reason" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+    else
+      printf '%s: skipped (%s). The merge queue still runs it.\n' "$title" "$reason" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+    fi
+  done
   if [[ $(<"$scratch/build") == 1 ]]; then
     log_args=()
     if [[ -n ${GANG_CI_EXECUTION_LOG:-} ]]; then log_args+=(--execution_log_compact_file="$GANG_CI_EXECUTION_LOG"); fi

@@ -59,25 +59,10 @@ jobs:
           NIX_CHECK_RESULTS: ${{ runner.temp }}/nix-check-results
         run: tools/lint.sh --nix-vm
 
+  # The lazy VFS test in the privileged VM is defined once, in vfs-vm.yml, which pull requests call as well.
   vfs-linux-vm:
     if: github.event_name == 'merge_group'
-    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/family=m8i/image=ubuntu24-full-x64/nested-virt', github.run_id) || 'ubuntu-24.04' }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup-nix
-        with:
-          kvm: 'true'
-      - uses: ./.github/actions/setup-bazel
-        with:
-          cache-job: linux-x86_64
-          restore-only: 'true'
-      - name: Test VFS in Linux VM
-        timeout-minutes: 55
-        run: bazel test --config=local --test_env=VFS_NIX="$(command -v nix)" //e2e:vfs_linux_vm
+    uses: ./.github/workflows/vfs-vm.yml
 
   lint-checks:
     if: github.event_name == 'merge_group'

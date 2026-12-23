@@ -89,6 +89,8 @@ jobs:
     outputs:
       # Whether a changed file reaches the e2e harness; the e2e jobs below run only then (tools/ci_pr_targets.py).
       e2e: ${{ steps.binary-preflight.outputs.e2e }}
+      # Whether a changed file reaches the lazy VFS test in the privileged VM; the job below runs only then.
+      vfs_vm: ${{ steps.binary-preflight.outputs.vfs_vm }}
     steps:
       - &preflight-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,6 +227,12 @@ jobs:
     with:
       gate: published-upgrades
 
+  # The lazy VFS test in the privileged VM, defined once in vfs-vm.yml, which the merge queue calls on every group.
+  vfs-linux-vm:
+    if: github.event_name == 'pull_request' && needs.binary.outputs.vfs_vm == 'true'
+    needs: [binary]
+    uses: ./.github/workflows/vfs-vm.yml
+
   # Cross-checks the macOS-only cfg code on Linux. It needs neither the gang binary nor a Bazel seed, so it starts with the first jobs.
   darwin:
     if: github.event_name == 'pull_request'
@@ -242,7 +250,7 @@ jobs:
 
   readiness:
     name: ${{ matrix.check }}
-    needs: [binary, preflight, darwin, e2e-bundle, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades]
+    needs: [binary, preflight, darwin, e2e-bundle, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades, vfs-linux-vm]
     if: always() && github.event_name == 'pull_request'
     strategy:
       fail-fast: false
@@ -251,7 +259,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
-      - name: Require PR preflight and the e2e scenarios it selected
+      - name: Require PR preflight and the e2e scenarios and VFS VM test it selected
         shell: bash
         env:
           CHECK: ${{ matrix.check }}
@@ -262,16 +270,19 @@ jobs:
           GATE_1: ${{ needs.e2e-gate-1-shards.result }}
           GATE_2: ${{ needs.e2e-gate-2-shards.result }}
           UPGRADES: ${{ needs.e2e-published-upgrades.result }}
+          VFS_SELECTED: ${{ needs.binary.outputs.vfs_vm }}
+          VFS_VM: ${{ needs.vfs-linux-vm.result }}
         run: |
           # A gate that was skipped without a decision to skip it is a failure, never a pass.
           test "$PREFLIGHT" = success
           test "$DARWIN" = success
           case $CHECK in
-            e2e-gate-1) results=("$BUNDLE" "$GATE_1") ;;
-            e2e-gate-2) results=("$BUNDLE" "$GATE_2" "$UPGRADES") ;;
+            e2e-gate-1) results=("$BUNDLE" "$GATE_1") selected=$E2E_SELECTED ;;
+            e2e-gate-2) results=("$BUNDLE" "$GATE_2" "$UPGRADES") selected=$E2E_SELECTED ;;
+            linux-x86_64) results=("$VFS_VM") selected=$VFS_SELECTED ;;
             *) exit 0 ;;
           esac
-          case $E2E_SELECTED in
+          case $selected in
             true) wanted=success ;;
             false) wanted=skipped ;;
             *) exit 1 ;;

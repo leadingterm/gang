@@ -1,0 +1,35 @@
+name: VFS VM
+
+# The lazy VFS test in the privileged Linux VM, defined once. The merge queue (ci.yml) calls it on every group, and a
+# pull request (pr.yml) calls it when a changed file reaches //e2e:vfs_linux_vm, so a change to what the test covers
+# meets it before the queue (tools/ci_pr_targets.py).
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  vfs-linux-vm:
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/family=m8i/image=ubuntu24-full-x64/nested-virt', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          kvm: 'true'
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          restore-only: 'true'
+      - name: Test VFS in Linux VM
+        timeout-minutes: 55
+        run: bazel test --config=local --test_env=VFS_NIX="$(command -v nix)" //e2e:vfs_linux_vm
