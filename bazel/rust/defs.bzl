@@ -93,7 +93,9 @@ def _package_sources():
             srcs = native.glob([
                 "Cargo.toml",
                 "src/**/*.rs",
-            ]) + native.glob(["tests/**/*.rs"], allow_empty = True),
+            ]) + native.glob(["tests/**/*.rs"], allow_empty = True)
+            # Other Rust files, which the architecture test requires a manifest target to name.
+            + native.glob(["**/*.rs"], exclude = ["src/**", "tests/**"], allow_empty = True),
             visibility = ["//visibility:public"],
         )
 

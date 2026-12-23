@@ -393,3 +393,28 @@ fn unsafe_lint_overrides_require_designated_file_and_reason() -> Result<(), Box<
     );
     Ok(())
 }
+
+#[test]
+fn rust_source_outside_src_and_tests_must_be_a_cargo_target() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    setup(temp.path())?;
+    fs::create_dir_all(temp.path().join("a/fake_tool"))?;
+    fs::write(temp.path().join("a/fake_tool/main.rs"), "fn main() {}\n")?;
+    let undeclared = check(&plan(CLEAN)?, &Workspace::load(temp.path())?)?;
+    assert_eq!(
+        undeclared,
+        vec![Violation::UndeclaredSource {
+            name: "a".into(),
+            file: "a/fake_tool/main.rs".into(),
+        }]
+    );
+    package(temp.path(), "a", "", "mod child;\npub use child::Thing;\n")?;
+    let manifest = temp.path().join("a/Cargo.toml");
+    let declared = format!(
+        "{}\n[[bin]]\nname = \"fake_tool\"\npath = \"fake_tool/main.rs\"\n",
+        fs::read_to_string(&manifest)?
+    );
+    fs::write(&manifest, declared)?;
+    assert!(check(&plan(CLEAN)?, &Workspace::load(temp.path())?)?.is_empty());
+    Ok(())
+}
