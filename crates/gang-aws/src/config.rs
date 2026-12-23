@@ -649,6 +649,15 @@ impl S3Tuning {
 }
 
 impl S3Tuning {
+    /// Bytes of small blobs the controller reads from S3 for the cache after their callers have
+    /// gone: a quarter of the cache. Such a read finishes so the cache warms for the next caller,
+    /// and is the only read that outlives its caller; with no budget left, a read stays with its
+    /// caller and ends when the caller does.
+    #[must_use]
+    pub fn small_blob_fill_bytes(&self) -> Bytes {
+        Bytes::new(self.small_blob_cache_bytes.get() / 4)
+    }
+
     /// What `upload_buffer_bytes` must at least fund: the largest share any upload path asks for
     /// at once with these settings, assuming zstd compression and chunking, which the tuning
     /// alone does not say.

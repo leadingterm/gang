@@ -638,6 +638,8 @@ pub struct S3ContentStore {
     small: Option<Arc<SmallBlobCache>>,
     /// Misses of the small-blob cache in flight, one S3 read per blob however many callers ask.
     small_fills: Arc<SingleFlight<(Digest, u64), SmallFill>>,
+    /// Bytes of blobs being filled for the cache; a fill that outlives its caller holds its size.
+    fill_budget: Arc<Semaphore>,
 }
 
 /// The outcome of one coalesced fill of the small-blob cache.
@@ -649,6 +651,8 @@ enum SmallFill {
     Absent,
     /// The read failed; every caller that shared it sees the same failure.
     Failed(SharedPortError),
+    /// There was no budget to read it past its caller; each caller reads it for itself.
+    Unfilled,
 }
 
 impl S3ContentStore {
@@ -659,6 +663,7 @@ impl S3ContentStore {
             prefix,
             small: None,
             small_fills: Arc::new(SingleFlight::new()),
+            fill_budget: Arc::new(Semaphore::new(0)),
         }
     }
 
@@ -668,6 +673,10 @@ impl S3ContentStore {
         let mut store = Self::new(backend);
         if capacity > 0 && max > 0 {
             store.small = Some(store.backend.existence.small_cache(capacity, max));
+            let fill = usize::try_from(store.backend.config.tuning.small_blob_fill_bytes().get())
+                .unwrap_or(usize::MAX)
+                .min(Semaphore::MAX_PERMITS);
+            store.fill_budget = Arc::new(Semaphore::new(fill));
         }
         store
     }
@@ -701,16 +710,25 @@ impl S3ContentStore {
         if let Some(bytes) = cache.get(&digest, now) {
             return slice_small(&bytes, range).map(Some);
         }
-        // Callers that ask for the blob while it is being read share that read. The flight is keyed
-        // by the existence generation, so a blob uploaded or invalidated meanwhile starts a new
-        // one. Dropping the leader hands the read to a waiting caller; the controller's batch read
-        // runs on a task of its own, so a worker that went away does not end it.
+        // Callers that ask for the blob while it is being read share that read, and one failure.
+        // The flight is keyed by the existence generation, so a blob uploaded or invalidated
+        // meanwhile starts a new one. The read runs on a task of its own, so a worker that went
+        // away (one whose hedged read S3 won) does not stop the cache warming, but only while the
+        // fill budget has room for it: past that a caller reads for itself, and its read ends
+        // with it.
         let generation = self.backend.existence.generation();
         let store = self.clone();
         let filling = Arc::clone(cache);
+        let budget = Arc::clone(&self.fill_budget);
         let fill = self
             .small_fills
-            .run((digest, generation), move || async move {
+            .run_detached((digest, generation), move || async move {
+                let held = u32::try_from(digest.size())
+                    .ok()
+                    .and_then(|bytes| budget.try_acquire_many_owned(bytes).ok());
+                let Some(_held) = held else {
+                    return SmallFill::Unfilled;
+                };
                 match Box::pin(store.read_small_uncoalesced(digest, ByteRange::FULL, &filling, now))
                     .await
                 {
@@ -727,6 +745,9 @@ impl S3ContentStore {
             SmallFill::Filled(bytes) => slice_small(&bytes, range).map(Some),
             SmallFill::Absent => Ok(None),
             SmallFill::Failed(error) => Err(error.into_port_error()),
+            SmallFill::Unfilled => {
+                Box::pin(self.read_small_uncoalesced(digest, range, cache, now)).await
+            }
         }
     }
 
@@ -4968,6 +4989,77 @@ mod tests {
             fake.state.lock().get_requests - before,
             1,
             "ten callers, one GET, one failure"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fill_finishes_and_warms_the_cache_when_its_caller_has_gone() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, Arc::clone(&clock), json!({"chunking": "none"})).await?;
+        let bytes = Bytes::from(vec![9; 4096]);
+        let digest = Digest::from_bytes(&bytes);
+        cache
+            .content_store()?
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let cold = cache.controller_content_store()?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let caller = {
+            let store = cold.clone();
+            tokio::spawn(async move { store.read(digest, ByteRange::FULL).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+
+        // A worker whose hedged read S3 won drops its call while the controller's read is in flight.
+        caller.abort();
+        fake.state.lock().get_gate = None;
+        release.notify_one();
+
+        let small = cold
+            .small
+            .clone()
+            .ok_or("the controller keeps small blobs")?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while small.get(&digest, clock.wall()).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_fill_budget_a_caller_reads_for_itself() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        // A cache of 8 KiB gives the fills 2 KiB: not enough for a 4 KiB blob.
+        let cache = make_cache(
+            &fake,
+            clock,
+            json!({"chunking": "none", "tuning": {"small_blob_cache_bytes": "8KiB"}}),
+        )
+        .await?;
+        let bytes = Bytes::from(vec![9; 4096]);
+        let digest = Digest::from_bytes(&bytes);
+        cache
+            .content_store()?
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let cold = cache.controller_content_store()?;
+        let before = fake.state.lock().get_requests;
+
+        let reads = futures::future::join_all((0..3).map(|_| cold.read(digest, ByteRange::FULL)));
+        for read in reads.await {
+            assert_eq!(read?.ok_or("missing")?.collect().await?, bytes);
+        }
+
+        assert!(
+            fake.state.lock().get_requests - before > 1,
+            "no budget, no shared read"
         );
         Ok(())
     }

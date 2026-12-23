@@ -1182,25 +1182,15 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         } else {
             retained_bytes = retained_bytes.saturating_add(total_bytes);
         }
-        let permit = self
+        let mut permit = self
             .budget
             .acquire(retained_bytes + workspace_bytes.max(framed_len(retained_bytes)))
             .await?;
-        // The reads run on a task that owns the permit: a caller that goes away (a worker whose
-        // hedged read the store won) does not end them early, and the bytes they hold stay inside
-        // the budget until they finish.
-        let store = Arc::clone(&self.store);
-        let task = tokio::spawn(async move {
-            let responses: Vec<_> = stream::iter(digests)
-                .map(|(proto, digest)| read_batch_item(&*store, use_zstd, proto, digest))
-                .buffered(BATCH_IO_CONCURRENCY)
-                .collect()
-                .await;
-            (responses, permit)
-        });
-        let (responses, mut permit) = task
-            .await
-            .map_err(|_| Status::internal("batch read task failed"))?;
+        let responses: Vec<_> = stream::iter(digests)
+            .map(|(proto, digest)| read_batch_item(&*self.store, use_zstd, proto, digest))
+            .buffered(BATCH_IO_CONCURRENCY)
+            .collect()
+            .await;
 
         let response = BatchReadBlobsResponse { responses };
         let encoded = response.encoded_len() as u64;
@@ -1894,6 +1884,18 @@ mod tests {
         inner: MemoryContentStore,
         gate: tokio::sync::Semaphore,
         entered: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    /// Counts a read that was dropped before it finished.
+    struct DropCount<'a>(&'a AtomicUsize, bool);
+
+    impl Drop for DropCount<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     impl ContentStore for GatedStore {
@@ -1911,8 +1913,11 @@ mod tests {
             range: ByteRange,
         ) -> Result<Option<BlobStream>, PortError> {
             self.entered.fetch_add(1, Ordering::SeqCst);
+            let mut unfinished = DropCount(&self.dropped, false);
             let _permit = self.gate.acquire().await.map_err(PortError::backend)?;
-            self.inner.read(digest, range).await
+            let read = self.inner.read(digest, range).await;
+            unfinished.1 = true;
+            read
         }
 
         async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
@@ -1925,13 +1930,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batch_read_its_caller_abandons_holds_its_budget_until_it_ends() {
+    async fn a_batch_read_its_caller_abandons_is_cancelled_and_returns_its_budget() {
         let inner = MemoryContentStore::new();
         let digest = inner.insert(vec![42; 400]);
         let store = Arc::new(GatedStore {
             inner,
             gate: tokio::sync::Semaphore::new(0),
             entered: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
         });
         let capacity =
             super::response_space(2 * (digest.size() + super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD));
@@ -1952,21 +1958,18 @@ mod tests {
         })
         .await
         .expect("the read reached the store");
+        assert!(budget.available() < capacity, "the read holds its bytes");
 
         drop(call);
-        assert!(
-            budget.available() < capacity,
-            "the abandoned read still holds its bytes"
-        );
 
-        store.gate.add_permits(1);
-        tokio::time::timeout(deadline, async {
-            while budget.available() < capacity {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the budget came back when the read ended");
+        // A worker that kills its supervisor or cancels an attempt drops the call; the store read
+        // blocked behind it must be dropped with it, as a hung read would otherwise never end.
+        assert_eq!(
+            store.dropped.load(Ordering::SeqCst),
+            1,
+            "the read was cancelled"
+        );
+        assert_eq!(budget.available(), capacity, "the budget came back at once");
     }
 
     #[tokio::test]

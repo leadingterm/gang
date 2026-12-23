@@ -35,12 +35,13 @@ pub struct S3Cache {
 }
 
 impl MemorySettings for S3CacheConfig {
-    /// What the controller holds in this process: the small-blob payload cache, the upload
-    /// buffers and the existence cache.
+    /// What the controller holds in this process: the small-blob payload cache and the blobs it is
+    /// filling for it, the upload buffers and the existence cache.
     fn declared_memory(&self) -> Bytes {
         let existence = Bytes::new(existence_cache_bytes(self.tuning.existence_cache_entries));
         self.tuning
             .small_blob_cache_bytes
+            .saturating_add(self.tuning.small_blob_fill_bytes())
             .saturating_add(self.tuning.upload_buffer_bytes.get())
             .saturating_add(existence)
     }
@@ -250,13 +251,13 @@ mod tests {
     }
 
     #[test]
-    fn controller_memory_budget_sums_its_three_holders() -> TestResult {
+    fn controller_memory_budget_sums_its_holders() -> TestResult {
         let config: S3CacheConfig = serde_json::from_value(base_config())?;
-        // 256 MiB of small blobs, 256 MiB of upload buffers, and the 98 MiB existence cache
-        // worked out in `s3_existence`.
+        // 256 MiB of small blobs and a quarter of that being filled for them, 256 MiB of upload
+        // buffers, and the 98 MiB existence cache worked out in `s3_existence`.
         assert_eq!(
             config.declared_memory().get(),
-            2 * Bytes::mib(256).get() + 102_760_448
+            2 * Bytes::mib(256).get() + Bytes::mib(64).get() + 102_760_448
         );
         let config: S3CacheConfig = serde_json::from_value(json!({
             "region": "us-east-1", "bucket": "example-bucket",

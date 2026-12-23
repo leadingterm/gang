@@ -63,7 +63,9 @@ async fn kill_supervisor(
         );
         process::pidfd_send_signal(&pidfd, Signal::KILL)?;
         resources.settled().await?;
-        fault.cancelled.notified().await;
+        fault
+            .dropped("lifecycle: the supervisor was killed during a demand read")
+            .await?;
         wait_reaped(pid, "supervisor", reaping::limit()).await?;
     }
     let response = execution.await?;
@@ -134,7 +136,9 @@ async fn cancel_attempt(
         Some(Code::Cancelled as i32)
     );
     resources.settled().await?;
-    fault.cancelled.notified().await;
+    fault
+        .dropped("lifecycle: the attempt was cancelled during a demand read")
+        .await?;
     Ok::<(), Box<dyn Error>>(())
     }).await??;
     drop(operations);
