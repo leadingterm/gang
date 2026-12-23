@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use gang_cas::{
-    BlobMode, CacheKey, CasPin, DiskCas, FetchOutcome, OwnedInput, Tiered, TreeCache, TreeLease,
+    BlobMode, CacheKey, CasPin, DiskCas, DownloadWindow, FetchOutcome, OwnedInput, Tiered,
+    TreeCache, TreeLease,
 };
 use gang_config::WorkerConfig;
 #[cfg(target_os = "linux")]
@@ -1067,14 +1068,12 @@ where
         output_paths_rel,
         config.tree_cache_min_files.get(),
     );
-    // The trees share the download window.
-    let window = NonZeroUsize::new(config.download_concurrency.get() / candidates.len().max(1))
-        .unwrap_or(NonZeroUsize::MIN);
-    let leases =
-        futures::future::join_all(candidates.iter().map(|candidate| {
-            cache.get_or_materialize_from(candidate.digest, dir_map, tiered, window)
-        }))
-        .await;
+    // The trees of the attempt draw from one download window.
+    let window = DownloadWindow::new(config.download_concurrency);
+    let leases = futures::future::join_all(candidates.iter().map(|candidate| {
+        cache.get_or_materialize_from(candidate.digest, dir_map, tiered, window.clone())
+    }))
+    .await;
     let mut read_only_trees = Vec::new();
     let mut tree_leases = Vec::new();
     let mut bound_prefixes = Vec::new();
@@ -3714,6 +3713,237 @@ mod tests {
             fs::read_to_string(staged.work_dir().join("shared/inner/a"))?,
             "a"
         );
+        Ok(())
+    }
+
+    /// A store that counts the file reads in flight, by tree: the blobs of 7,001 bytes belong to
+    /// the quick tree and never wait, those of 7,002 bytes belong to the gated one and wait for
+    /// the gate.
+    #[derive(Debug)]
+    struct WindowStore {
+        inner: MemoryContentStore,
+        quick_in_flight: std::sync::atomic::AtomicUsize,
+        gated_in_flight: std::sync::atomic::AtomicUsize,
+        most_in_flight: std::sync::atomic::AtomicUsize,
+        quick_done: std::sync::atomic::AtomicUsize,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl gang_spi::ContentStore for WindowStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), gang_spi::PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: gang_spi::ByteRange,
+        ) -> Result<Option<gang_spi::BlobStream>, gang_spi::PortError> {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            let gated = digest.size() == 7002;
+            if digest.size() == 7001 || gated {
+                let counter = if gated {
+                    &self.gated_in_flight
+                } else {
+                    &self.quick_in_flight
+                };
+                counter.fetch_add(1, SeqCst);
+                let now = self.quick_in_flight.load(SeqCst) + self.gated_in_flight.load(SeqCst);
+                self.most_in_flight.fetch_max(now, SeqCst);
+                if gated {
+                    self.release
+                        .clone()
+                        .wait_for(|released| *released)
+                        .await
+                        .map_err(gang_spi::PortError::unavailable)?;
+                }
+                let read = self.inner.read(digest, range).await;
+                counter.fetch_sub(1, SeqCst);
+                if !gated {
+                    self.quick_done.fetch_add(1, SeqCst);
+                }
+                return read;
+            }
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(
+            &self,
+            digest: Digest,
+            body: gang_spi::BlobStream,
+        ) -> Result<(), gang_spi::PortError> {
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<gang_spi::EngineStore> {
+            self.inner.usage()
+        }
+    }
+
+    const WINDOW_TREE_FILES: usize = 40;
+
+    /// `count` directories named from `prefix`, each of `WINDOW_TREE_FILES` files of `size` bytes
+    /// that no other directory has.
+    fn window_trees(
+        slow: &MemoryContentStore,
+        prefix: &str,
+        count: usize,
+        size: usize,
+    ) -> TestResult<Vec<(String, Digest)>> {
+        (0..count)
+            .map(|tag| {
+                let names: Vec<String> = (0..WINDOW_TREE_FILES)
+                    .map(|index| format!("f{index:03}"))
+                    .collect();
+                let digests: Vec<Digest> = (0..WINDOW_TREE_FILES)
+                    .map(|index| {
+                        let mut data = vec![0_u8; size];
+                        data[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                        data[8..16].copy_from_slice(&(tag as u64).to_le_bytes());
+                        slow.insert(data)
+                    })
+                    .collect();
+                let entries = names
+                    .iter()
+                    .zip(&digests)
+                    .map(|(name, digest)| (name.as_str(), *digest, false))
+                    .collect();
+                Ok((
+                    format!("{prefix}{tag:02}"),
+                    make_dir(slow, entries, vec![], vec![])?,
+                ))
+            })
+            .collect()
+    }
+
+    /// An assignment whose input root holds `trees`.
+    fn window_assign(
+        slow: &MemoryContentStore,
+        command: &reapi::Command,
+        trees: &[&[(String, Digest)]],
+    ) -> TestResult<worker_proto::Assign> {
+        let entries: Vec<(&str, Digest)> = trees
+            .iter()
+            .flat_map(|trees| trees.iter())
+            .map(|(name, digest)| (name.as_str(), *digest))
+            .collect();
+        let root = make_dir(slow, vec![], entries, vec![])?;
+        let action = reapi::Action {
+            command_digest: Some(to_proto(&store_proto(slow, command))?),
+            input_root_digest: Some(to_proto(&root)?),
+            ..Default::default()
+        };
+        make_assign(
+            AttemptId::generate()?.as_str(),
+            store_proto(slow, &action),
+            Some(&action),
+            Some(command),
+        )
+    }
+
+    /// Stages an attempt whose input holds `cached` trees that an earlier attempt cached and
+    /// `uncached` trees whose reads wait at the gate, and returns the reads of the uncached trees in
+    /// flight and the most reads in flight at once when the attempt has used all it can.
+    async fn download_window_use(cached: usize, uncached: usize) -> TestResult<(usize, usize)> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let tmp = TempDir::new()?;
+        let slow = MemoryContentStore::new();
+        let config = simple_config(3);
+        let window = config.download_concurrency.get();
+        assert!(window < WINDOW_TREE_FILES);
+        let quick = window_trees(&slow, "a", cached, 7001)?;
+        let gated = window_trees(&slow, "b", uncached, 7002)?;
+        let command = command();
+        let assign = |trees: &[&[(String, Digest)]]| window_assign(&slow, &command, trees);
+        let first = assign(&[&quick])?;
+        let second = assign(&[&quick, &gated])?;
+        let disk = open_test_cas(tmp.path(), 64 * 1024 * 1024).await?;
+        let tree_cache = TreeCache::open(
+            tmp.path().join("trees"),
+            Some(tmp.path().join("graveyard")),
+            disk.clone(),
+            TreeCacheConfig {
+                min_files: 1,
+                max_trees: 128,
+                ..TreeCacheConfig::default()
+            },
+        )
+        .await?;
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(8));
+        let (release, gate) = tokio::sync::watch::channel(false);
+        let tiered = Tiered::new(
+            disk,
+            WindowStore {
+                inner: slow,
+                quick_in_flight: 0.into(),
+                gated_in_flight: 0.into(),
+                most_in_flight: 0.into(),
+                quick_done: 0.into(),
+                release: gate,
+            },
+        );
+        let store = tiered.slow();
+        let stage = |assign: worker_proto::Assign, name: &str| {
+            let work = tmp.path().join(name);
+            let (tiered, tree_cache, dir_cache, config) =
+                (&tiered, &tree_cache, &dir_cache, &config);
+            async move {
+                stage_attempt(
+                    &assign,
+                    &work,
+                    tiered,
+                    Some(tree_cache),
+                    dir_cache,
+                    None,
+                    config,
+                )
+                .await
+            }
+        };
+        // The quick trees are cached by an attempt of their own.
+        stage(first, "first").await?;
+        assert_eq!(tree_cache.len(), cached);
+
+        let observe = async {
+            for _ in 0..200 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                if store.gated_in_flight.load(SeqCst) == window {
+                    break;
+                }
+            }
+            let observed = (
+                store.gated_in_flight.load(SeqCst),
+                store.most_in_flight.load(SeqCst),
+            );
+            release.send_replace(true);
+            observed
+        };
+        let (staged, observed) = tokio::join!(stage(second, "second"), observe);
+        staged?;
+        Ok(observed)
+    }
+
+    /// The trees of one attempt draw from one download window, so a tree that is already cached
+    /// takes none of it and the one that is fetched has all of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_tree_takes_nothing_of_the_download_window() -> TestResult {
+        assert_eq!(download_window_use(1, 1).await?, (8, 8));
+        Ok(())
+    }
+
+    /// Trees fetched together share the window instead of each having one of their own, however
+    /// many there are.
+    #[tokio::test(start_paused = true)]
+    async fn trees_fetched_together_never_have_more_than_the_download_window_in_flight()
+    -> TestResult {
+        assert_eq!(download_window_use(0, 2).await?, (8, 8));
+        assert_eq!(download_window_use(0, 40).await?, (8, 8));
         Ok(())
     }
 
