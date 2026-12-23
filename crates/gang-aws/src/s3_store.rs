@@ -4893,6 +4893,47 @@ mod tests {
         Ok(())
     }
 
+    /// What a worker's relayed read finds after a client uploaded the blob: `ByteStream.Write`
+    /// makes one `write` on the store (`reapi_bytestream.rs`, a whole upload), the store makes one
+    /// PUT and keeps the blob, and the `BatchReadBlobs` that follows is answered from memory.
+    #[tokio::test]
+    async fn a_blob_uploaded_through_the_controller_is_served_to_the_relay_without_a_get()
+    -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"chunking": "none"})).await?;
+        let controller = cache.controller_content_store()?;
+        let bytes = Bytes::from(vec![5; 16 * 1024]);
+        let digest = Digest::from_bytes(&bytes);
+        let (puts, gets, heads) = {
+            let state = fake.state.lock();
+            (state.put_requests, state.get_requests, state.head_requests)
+        };
+
+        controller
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        assert_eq!(fake.state.lock().put_requests - puts, 1, "one PUT");
+        assert!(
+            controller.knows_present(&digest),
+            "known, so a second upload makes no request"
+        );
+        assert!(controller.small_blob_limit() >= digest.size());
+
+        let served = controller
+            .read(digest, ByteRange::FULL)
+            .await?
+            .ok_or("missing")?
+            .collect()
+            .await?;
+
+        assert_eq!(served, bytes);
+        let state = fake.state.lock();
+        assert_eq!(state.get_requests, gets, "served from the small-blob cache");
+        assert_eq!(state.head_requests, heads);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_failed_miss_is_one_failure_shared_by_every_caller_that_joined_it() -> TestResult {
         let clock = test_clock();
