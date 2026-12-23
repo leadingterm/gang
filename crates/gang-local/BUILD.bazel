@@ -20,5 +20,13 @@ workspace_rust_library(
 workspace_rust_binary(
     name = "fake_launcher",
     src = "fake_launcher/main.rs",
-    deps = [":gang_local"],
+    deps = [
+        ":gang_local",
+        "//crates/gang-cas:gang_cas",
+        "//crates/gang-clock:gang_clock",
+        "//crates/gang-os:gang_os",
+        "//crates/gang-spi:gang_spi",
+        "//crates/gang-tls:gang_tls",
+        "//crates/gang-types:gang_types",
+    ],
 )

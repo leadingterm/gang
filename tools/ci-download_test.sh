@@ -60,9 +60,14 @@ chmod +x "$scratch/bin/gh"
 export PATH="$scratch/bin:$PATH" CALLS="$scratch/calls" LISTING="$scratch" STATE="$scratch/state" LIST_STATE="$scratch/list-state" ZIP="$scratch/amis.zip"
 export GH_TOKEN=token GH_REPO=org/repo RUN_ID=7
 
-run() { # ENV... ; runs the script with a limit of 1 s
+run() { # [LIMIT=SECONDS] ENV... ; runs the script with a limit of 60 s unless the case is about the limit
+  local -a environment=()
+  local limit=60 argument
+  for argument in "$@"; do
+    if [[ $argument == LIMIT=* ]]; then limit=${argument#LIMIT=}; else environment+=("$argument"); fi
+  done
   : >"$CALLS"; rm -rf "$scratch/dest" "$STATE" "$LIST_STATE"
-  env DEST="$scratch/dest" MERGE_MULTIPLE=false ZIP_MODE=ok LIST_MODE=ok "$@" "$script" 1 >"$scratch/out" 2>&1 || return 1
+  env DEST="$scratch/dest" MERGE_MULTIPLE=false ZIP_MODE=ok LIST_MODE=ok "${environment[@]}" "$script" "$limit" >"$scratch/out" 2>&1 || return 1
 }
 zips() { grep -c '/zip$' "$CALLS" || true; }
 listings() { grep -c -- '--paginate' "$CALLS" || true; }
@@ -119,7 +124,7 @@ grep -q 'Only 1 of the 2 artifact ids' "$scratch/out" || fail "a missing id is n
 
 # A stalled first try is cut at the limit, reported naming the artifact, and the second try succeeds.
 start=$SECONDS
-run ARTIFACT_NAME=gang-amis ZIP_MODE=stall-first || { cat "$scratch/out" >&2; fail "one stall failed the download"; }
+run LIMIT=1 ARTIFACT_NAME=gang-amis ZIP_MODE=stall-first || { cat "$scratch/out" >&2; fail "one stall failed the download"; }
 grep -q '::warning.*Downloading gang-amis did not finish within 1 s; trying once more' "$scratch/out" || fail "the retry is not reported: $(cat "$scratch/out")"
 [[ $(files) == ./gang-amis.json ]] || fail "the second try did not extract: $(files)"
 (( SECONDS - start < 20 )) || fail "a stalled try was not cut at its limit: $((SECONDS - start)) s"
@@ -130,7 +135,7 @@ grep -q '::warning.*failed (exit 1).*Bad Gateway (HTTP 502)' "$scratch/out" || f
 
 # Two stalls fail the step by themselves, naming the artifact and the limit.
 start=$SECONDS
-run ARTIFACT_NAME=gang-amis ZIP_MODE=stall && fail "two stalls succeeded"
+run LIMIT=1 ARTIFACT_NAME=gang-amis ZIP_MODE=stall && fail "two stalls succeeded"
 grep -q '::error.*Downloading gang-amis failed twice; the second try did not finish within 1 s' "$scratch/out" || fail "the stall is not named: $(cat "$scratch/out")"
 (( SECONDS - start < 20 )) || fail "two stalls took $((SECONDS - start)) s"
 
