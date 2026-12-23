@@ -1067,28 +1067,25 @@ where
         output_paths_rel,
         config.tree_cache_min_files.get(),
     );
+    // The trees share the download window.
+    let window = NonZeroUsize::new(config.download_concurrency.get() / candidates.len().max(1))
+        .unwrap_or(NonZeroUsize::MIN);
+    let leases =
+        futures::future::join_all(candidates.iter().map(|candidate| {
+            cache.get_or_materialize_from(candidate.digest, dir_map, tiered, window)
+        }))
+        .await;
     let mut read_only_trees = Vec::new();
     let mut tree_leases = Vec::new();
     let mut bound_prefixes = Vec::new();
-    for candidate in candidates {
-        if let Some(lease) = cache
-            .get_or_materialize_from(
-                candidate.digest,
-                dir_map,
-                tiered,
-                config.download_concurrency,
-            )
-            .await
-            .map_err(|error| match error {
-                PortError::NotFound(gang_spi::Subject::Blob(digest)) => {
-                    StagingError::MissingBlobs {
-                        kind: "input file",
-                        digests: vec![digest],
-                    }
-                }
-                other => StagingError::Store(other),
-            })?
-        {
+    for (candidate, lease) in candidates.into_iter().zip(leases) {
+        if let Some(lease) = lease.map_err(|error| match error {
+            PortError::NotFound(gang_spi::Subject::Blob(digest)) => StagingError::MissingBlobs {
+                kind: "input file",
+                digests: vec![digest],
+            },
+            other => StagingError::Store(other),
+        })? {
             let relative_target = Path::new("work").join(&candidate.rel_path);
             let target = work_dir.join(&candidate.rel_path);
             read_only_trees.push(BoundTree {
@@ -1755,13 +1752,20 @@ fn join_rel(base: &Path, rel: &Path) -> PathBuf {
     }
 }
 
+/// The input subtrees to bind read-only, at most [`MAX_RO_BINDS`], the largest first, none inside
+/// another.
+///
+/// Starting from the outermost qualifying subtrees, one is bound whole unless fewer than `min_files`
+/// of its files lie outside the qualifying subtrees directly inside it: then it gives way to those,
+/// which are chosen by the same rule, and its few files are staged beside them. The choice follows
+/// from the input, the outputs and the configuration alone.
 fn select_read_only_candidates(
     inventory: &TreeInventory,
     cwd_rel: &Path,
     output_paths: &[PathBuf],
     min_files: usize,
 ) -> Vec<TreeSubtree> {
-    let mut eligible: Vec<TreeSubtree> = inventory
+    let mut eligible: Vec<&TreeSubtree> = inventory
         .subtrees
         .iter()
         .filter(|subtree| {
@@ -1777,10 +1781,33 @@ fn select_read_only_candidates(
                     output_paths,
                 )
         })
-        .cloned()
         .collect();
+    // A path sorts directly before the paths beneath it.
+    eligible.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
 
-    eligible.sort_by(|left, right| {
+    let mut inside: Vec<Vec<usize>> = vec![Vec::new(); eligible.len()];
+    let mut pending = Vec::new();
+    for (index, enclosing) in enclosing_by_path(&eligible).into_iter().enumerate() {
+        match enclosing {
+            Some(outer) => inside[outer].push(index),
+            None => pending.push(index),
+        }
+    }
+    let mut selected: Vec<TreeSubtree> = Vec::new();
+    while let Some(index) = pending.pop() {
+        let subtree = eligible[index];
+        let in_subtrees: usize = inside[index]
+            .iter()
+            .map(|&inner| eligible[inner].file_count)
+            .sum();
+        if inside[index].is_empty() || subtree.file_count.saturating_sub(in_subtrees) >= min_files {
+            selected.push(subtree.clone());
+        } else {
+            pending.extend(&inside[index]);
+        }
+    }
+
+    selected.sort_by(|left, right| {
         Reverse(left.file_count)
             .cmp(&Reverse(right.file_count))
             .then_with(|| {
@@ -1791,21 +1818,24 @@ fn select_read_only_candidates(
             })
             .then_with(|| left.rel_path.cmp(&right.rel_path))
     });
-
-    let mut selected: Vec<TreeSubtree> = Vec::with_capacity(eligible.len().min(MAX_RO_BINDS));
-    for candidate in eligible {
-        if selected.len() >= MAX_RO_BINDS {
-            break;
-        }
-        let overlaps_selected = selected.iter().any(|kept| {
-            candidate.rel_path.starts_with(&kept.rel_path)
-                || kept.rel_path.starts_with(&candidate.rel_path)
-        });
-        if !overlaps_selected {
-            selected.push(candidate);
-        }
-    }
+    selected.truncate(MAX_RO_BINDS);
     selected
+}
+
+/// For `subtrees` sorted by path: the subtree each one is directly inside, among `subtrees`.
+fn enclosing_by_path(subtrees: &[&TreeSubtree]) -> Vec<Option<usize>> {
+    let mut enclosing = vec![None; subtrees.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (index, subtree) in subtrees.iter().enumerate() {
+        while let Some(&outer) = open.last()
+            && !subtree.rel_path.starts_with(&subtrees[outer].rel_path)
+        {
+            open.pop();
+        }
+        enclosing[index] = open.last().copied();
+        open.push(index);
+    }
+    enclosing
 }
 
 fn overlaps_any_output(tree: &Path, outputs: &[PathBuf]) -> bool {
@@ -2185,7 +2215,7 @@ mod tests {
     use gang_cas::ScratchLedger;
 
     use super::{
-        BlockingScope, DirectoryCache, StageConfig, StagingError, stage_attempt,
+        BlockingScope, DirectoryCache, StageConfig, StagedAttempt, StagingError, stage_attempt,
         stage_attempt_with_scope,
     };
     use crate::cas_fixture::CasFixture;
@@ -2459,7 +2489,9 @@ mod tests {
                 .sum::<u64>(),
             u64::from(unique_reads)
         );
-        assert_eq!(warm_store.read_stats(), gang_cas::ReadStats::default());
+        // The files outside the one tree that is bound are read from the local cache.
+        let warm_reads = warm_store.read_stats();
+        assert_eq!((warm_reads.remote_blobs, warm_reads.relayed_blobs), (0, 0));
         Ok(())
     }
 
@@ -3374,6 +3406,317 @@ mod tests {
         Ok(())
     }
 
+    fn subtree(path: &str, file_count: usize) -> super::TreeSubtree {
+        super::TreeSubtree {
+            rel_path: PathBuf::from(path),
+            digest: Digest::from_bytes(path.as_bytes()),
+            file_count,
+        }
+    }
+
+    /// The paths of the subtrees chosen for `subtrees`, in the order of the selection.
+    fn chosen(subtrees: Vec<super::TreeSubtree>, min_files: usize) -> Vec<String> {
+        let inventory = super::TreeInventory {
+            subtrees,
+            ..super::TreeInventory::default()
+        };
+        super::select_read_only_candidates(&inventory, Path::new(""), &[], min_files)
+            .iter()
+            .map(|tree| tree.rel_path.display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_tree_with_enough_files_of_its_own_is_bound_whole() {
+        // 700 files, 200 of them in the tree inside it: 500 are its own.
+        assert_eq!(
+            chosen(vec![subtree("x", 700), subtree("x/y", 200)], 400),
+            ["x"]
+        );
+        assert_eq!(
+            chosen(vec![subtree("x", 1000), subtree("x/y", 600)], 400),
+            ["x"]
+        );
+    }
+
+    #[test]
+    fn a_tree_with_few_files_of_its_own_gives_way_to_the_trees_inside_it() {
+        assert_eq!(
+            chosen(
+                vec![subtree("x", 1100), subtree("x/y", 600), subtree("x/z", 450),],
+                400
+            ),
+            ["x/y", "x/z"]
+        );
+    }
+
+    #[test]
+    fn giving_way_applies_to_each_tree_in_turn() {
+        // x has 100 of its own, x/y has 100 of its own, x/y/z has 700.
+        assert_eq!(
+            chosen(
+                vec![
+                    subtree("x", 900),
+                    subtree("x/y", 800),
+                    subtree("x/y/z", 700),
+                ],
+                400
+            ),
+            ["x/y/z"]
+        );
+        // A tree between with enough of its own is bound whole, and what is inside it is not.
+        assert_eq!(
+            chosen(
+                vec![
+                    subtree("x", 1500),
+                    subtree("x/y", 1400),
+                    subtree("x/y/z", 400),
+                ],
+                400
+            ),
+            ["x/y"]
+        );
+    }
+
+    #[test]
+    fn a_tree_with_no_qualifying_tree_inside_is_bound_however_few_files_it_has_of_its_own() {
+        assert_eq!(
+            chosen(vec![subtree("x", 450), subtree("x/small", 100)], 400),
+            ["x"]
+        );
+    }
+
+    #[test]
+    fn no_chosen_tree_is_inside_another() {
+        let mut subtrees = vec![
+            subtree("a", 3000),
+            subtree("a/b", 2000),
+            subtree("a/b/c", 1500),
+        ];
+        subtrees.extend([subtree("a/d", 900), subtree("e", 800), subtree("e/f", 500)]);
+        let paths = chosen(subtrees, 400);
+        for outer in &paths {
+            for inner in &paths {
+                assert!(
+                    outer == inner || !Path::new(inner).starts_with(outer),
+                    "{inner} is inside {outer}"
+                );
+            }
+        }
+        assert!(!paths.is_empty());
+    }
+
+    #[test]
+    fn the_choice_depends_on_the_input_and_not_on_its_order() {
+        let subtrees = vec![
+            subtree("x", 1100),
+            subtree("x/y", 600),
+            subtree("x/z", 450),
+            subtree("w", 900),
+        ];
+        let mut shuffled = subtrees.clone();
+        shuffled.reverse();
+        assert_eq!(chosen(subtrees, 400), chosen(shuffled, 400));
+    }
+
+    #[test]
+    fn at_most_the_limit_is_chosen_largest_first() {
+        let subtrees: Vec<_> = (0..=MAX_RO_BINDS)
+            .map(|index| subtree(&format!("t{index:02}"), 1000 + index))
+            .collect();
+        let paths = chosen(subtrees, 400);
+        assert_eq!(paths.len(), MAX_RO_BINDS);
+        assert_eq!(paths[0], format!("t{MAX_RO_BINDS:02}"));
+        assert!(!paths.contains(&"t00".to_owned()));
+    }
+
+    /// A worker's staging state: a store, a cache of trees and one of directories.
+    struct BindFixture {
+        tmp: TempDir,
+        slow: MemoryContentStore,
+        tiered: Tiered<DiskCas, MemoryContentStore>,
+        tree_cache: TreeCache,
+        dir_cache: DirectoryCache,
+    }
+
+    impl BindFixture {
+        async fn new() -> TestResult<Self> {
+            let tmp = TempDir::new()?;
+            let slow = MemoryContentStore::new();
+            let disk = open_test_cas(tmp.path(), 64 * 1024 * 1024).await?;
+            let tree_cache = TreeCache::open(
+                tmp.path().join("trees"),
+                Some(tmp.path().join("graveyard")),
+                disk.clone(),
+                TreeCacheConfig {
+                    min_files: 1,
+                    ..TreeCacheConfig::default()
+                },
+            )
+            .await?;
+            Ok(Self {
+                tiered: Tiered::new(disk, slow.clone()),
+                dir_cache: DirectoryCache::new(NonZeroBytes::mib(8)),
+                tmp,
+                slow,
+                tree_cache,
+            })
+        }
+
+        fn file(&self, content: &str) -> Digest {
+            self.slow.insert(Bytes::from(content.to_owned()))
+        }
+
+        /// Stages `root` as the input of an action with `command`, binding trees of 3 files or more.
+        async fn stage(
+            &self,
+            name: &str,
+            root: Digest,
+            command: &reapi::Command,
+        ) -> TestResult<StagedAttempt> {
+            let command_digest = store_proto(&self.slow, command);
+            let action = reapi::Action {
+                command_digest: Some(to_proto(&command_digest)?),
+                input_root_digest: Some(to_proto(&root)?),
+                ..Default::default()
+            };
+            Ok(stage_attempt(
+                &make_assign(
+                    AttemptId::generate()?.as_str(),
+                    store_proto(&self.slow, &action),
+                    Some(&action),
+                    Some(command),
+                )?,
+                &self.tmp.path().join(name),
+                &self.tiered,
+                Some(&self.tree_cache),
+                &self.dir_cache,
+                None,
+                &simple_config(3),
+            )
+            .await?)
+        }
+
+        /// `shared`, with two files, an empty directory and a symlink of its own, around `inner`,
+        /// which has three files.
+        fn shared(&self, alias: Option<&str>) -> TestResult<Digest> {
+            let inner = make_dir(
+                &self.slow,
+                vec![
+                    ("a", self.file("a"), false),
+                    ("b", self.file("b"), true),
+                    ("c", self.file("c"), false),
+                ],
+                vec![],
+                vec![],
+            )?;
+            let empty = make_dir(&self.slow, vec![], vec![], vec![])?;
+            let shared = make_dir(
+                &self.slow,
+                vec![
+                    ("run.sh", self.file("#!/bin/sh"), true),
+                    ("top.txt", self.file("top"), false),
+                ],
+                vec![("empty", empty), ("inner", inner)],
+                vec![("link", alias.unwrap_or("top.txt"))],
+            )?;
+            make_dir(&self.slow, vec![], vec![("shared", shared)], vec![])
+        }
+    }
+
+    fn command() -> reapi::Command {
+        reapi::Command {
+            arguments: vec!["/bin/true".to_owned()],
+            ..Default::default()
+        }
+    }
+
+    fn targets(staged: &StagedAttempt) -> Vec<&Path> {
+        staged
+            .read_only_trees()
+            .iter()
+            .map(|tree| tree.relative_target.as_path())
+            .collect()
+    }
+
+    fn mode(path: PathBuf) -> TestResult<u32> {
+        Ok(fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[tokio::test]
+    async fn a_tree_with_few_files_of_its_own_is_staged_beside_the_tree_inside_it() -> TestResult {
+        let fixture = BindFixture::new().await?;
+        let root = fixture.shared(None)?;
+
+        let staged = fixture.stage("work", root, &command()).await?;
+
+        assert_eq!(targets(&staged), [Path::new("work/shared/inner")]);
+        let shared = staged.work_dir().join("shared");
+        assert_eq!(fs::read_to_string(shared.join("top.txt"))?, "top");
+        assert_ne!(mode(shared.join("run.sh"))? & 0o111, 0, "executable");
+        assert_eq!(mode(shared.join("top.txt"))? & 0o111, 0, "not executable");
+        assert_eq!(fs::read_link(shared.join("link"))?, Path::new("top.txt"));
+        assert!(shared.join("empty").is_dir());
+        assert!(shared.join("inner").is_dir(), "the mount point");
+        let inner = &staged.read_only_trees()[0].source;
+        assert_eq!(fs::read_to_string(inner.join("a"))?, "a");
+        assert_eq!(mode(inner.join("b"))?, 0o555);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_same_action_is_staged_the_same_way_every_time() -> TestResult {
+        let fixture = BindFixture::new().await?;
+        let root = fixture.shared(None)?;
+        let first = fixture.stage("one", root, &command()).await?;
+        let second = fixture.stage("two", root, &command()).await?;
+        let third = fixture.stage("three", root, &command()).await?;
+        assert_eq!(targets(&first), targets(&second));
+        assert_eq!(targets(&second), targets(&third));
+        assert_eq!(
+            fs::read_to_string(third.work_dir().join("shared/top.txt"))?,
+            "top"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_symlink_into_the_tree_inside_keeps_the_tree_whole() -> TestResult {
+        let fixture = BindFixture::new().await?;
+        let root = fixture.shared(Some("inner/a"))?;
+
+        let staged = fixture.stage("work", root, &command()).await?;
+
+        // The inner tree cannot be bound on its own, so `shared` is, whole.
+        assert_eq!(targets(&staged), [Path::new("work/shared")]);
+        let shared = &staged.read_only_trees()[0].source;
+        assert_eq!(fs::read_to_string(shared.join("inner/a"))?, "a");
+        assert_eq!(fs::read_link(shared.join("link"))?, Path::new("inner/a"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_output_in_the_tree_inside_leaves_the_tree_around_it_to_be_staged_as_files()
+    -> TestResult {
+        let fixture = BindFixture::new().await?;
+        let root = fixture.shared(None)?;
+        let command = reapi::Command {
+            output_paths: vec!["shared/inner/out.o".to_owned()],
+            ..command()
+        };
+
+        let staged = fixture.stage("work", root, &command).await?;
+
+        // Neither can be bound: `inner` holds an output, and `shared` has `inner` inside it and
+        // too few files of its own to be bound whole.
+        assert!(staged.read_only_trees().is_empty());
+        assert_eq!(
+            fs::read_to_string(staged.work_dir().join("shared/inner/a"))?,
+            "a"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn falls_back_to_normal_staging_when_tree_cache_returns_none() -> TestResult {
         let tmp = TempDir::new()?;
@@ -3665,7 +4008,12 @@ mod tests {
             vec![],
             vec![],
         )?;
-        let parent = make_dir(&slow, vec![("a", b, false)], vec![("child", child)], vec![])?;
+        let parent = make_dir(
+            &slow,
+            vec![("a", b, false), ("a2", b, false)],
+            vec![("child", child)],
+            vec![],
+        )?;
         let escaping = make_dir(
             &slow,
             vec![("x", b, false), ("y", b, false)],
