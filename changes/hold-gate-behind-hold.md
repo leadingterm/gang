@@ -1,0 +1,3 @@
+### Fixed
+
+- An aged Gate action that fits a worker only past an old hold of a lower tier now takes a hold of its own, as any other aged action that cannot start does. Since a hold closes to higher tiers after one `wait`, such an action was refused by the hold, which is not a capacity block, so it took no hold and waited for the lower tier's hold to end. It now takes the worker of a lower-tier hold beyond that tier's share, which moves aside, or another worker it can drain. In a replay of two production days the worst wait of medium Gate actions fell from 150 to 368 s to 119 to 133 s on the first day and was unchanged on the second; small Gate actions wait up to a second longer at p90 (trace 1: 8.9 to 10.5 s before, 9.8 to 10.7 s now).
