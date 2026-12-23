@@ -27,10 +27,27 @@ workspace_rust_library(
 workspace_rust_binary(
     name = "fake_credential_helper",
     src = "fake_credential_helper/main.rs",
+    deps = [
+        ":gang_client",
+        "//crates/gang-clock:gang_clock",
+        "//crates/gang-os:gang_os",
+        "//crates/gang-spi:gang_spi",
+        "//crates/gang-tls:gang_tls",
+        "//crates/gang-types:gang_types",
+        "//crates/gang-wire:gang_wire",
+    ],
 )
 
 workspace_rust_binary(
     name = "fake_bazel",
     src = "fake_bazel/main.rs",
-    deps = ["//crates/gang-os:gang_os"],
+    deps = [
+        ":gang_client",
+        "//crates/gang-clock:gang_clock",
+        "//crates/gang-os:gang_os",
+        "//crates/gang-spi:gang_spi",
+        "//crates/gang-tls:gang_tls",
+        "//crates/gang-types:gang_types",
+        "//crates/gang-wire:gang_wire",
+    ],
 )
