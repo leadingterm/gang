@@ -40,8 +40,9 @@ pub const RELAY_MAX_IN_FLIGHT: usize = 16;
 
 /// How long an overtaken relayed read may wait for the controller before it is cancelled. Far
 /// beyond the stalls seen in production (a few hundred milliseconds), so the slot is held through
-/// them; short enough that a controller that never answers costs at most [`RELAY_MAX_IN_FLIGHT`]
-/// resets per period, below the 20 that make it close the connection.
+/// them. A controller that accepts nothing for longer is lost to this connection anyway: the
+/// resets of the abandoned reads add up while it accepts nothing (16 after one period, 32 after
+/// two), it closes the connection at 20, and the reads come from S3.
 pub const RELAY_ABANDON_AFTER: Duration = Duration::from_secs(5);
 
 /// Which side delivered a hedged read.
