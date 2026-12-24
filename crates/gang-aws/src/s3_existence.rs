@@ -44,6 +44,29 @@ pub(crate) fn existence_cache_bytes(capacity: NonZeroUsize) -> u64 {
         .saturating_add(buckets.saturating_mul(u64::try_from(bucket).unwrap_or(u64::MAX)))
 }
 
+/// How many invalidation fences the cache keeps, a power of two. A digest shares its fence with
+/// about one in this many others: a collision only costs the read or write that raced the other
+/// digest's invalidation a cache fill, never a wrong answer.
+const FENCES: usize = 4096;
+const _: () = assert!(FENCES.is_power_of_two());
+
+/// What a read or write of one digest saw of that digest's invalidations before it started. It may
+/// keep what it learned (presence, bytes) only if [`S3ExistenceCache::unfenced`] still holds when
+/// it ends: an invalidation of the same digest in between means the answer may be stale. An
+/// invalidation of any other digest has nothing to do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Fence(u64);
+
+impl Fence {
+    /// A fence that never holds: once its counter saturates, nothing is kept.
+    const SATURATED: u64 = u64::MAX;
+}
+
+fn fence_index(digest: &Digest) -> usize {
+    let hash = digest.hash();
+    (usize::from(hash[0]) | usize::from(hash[1]) << 8) & (FENCES - 1)
+}
+
 /// Bounded LRU positive-existence cache keyed by content [`Digest`].
 #[derive(Debug)]
 pub(crate) struct S3ExistenceCache {
@@ -55,7 +78,10 @@ pub(crate) struct S3ExistenceCache {
 #[derive(Debug)]
 struct ExistenceState {
     entries: LruCache<Digest, Timestamp>,
-    generation: u64,
+    /// Invalidations per fence; see [`Fence`].
+    fences: Box<[u64]>,
+    /// Every fence bump, so that a snapshot is restored only into a cache nothing was invalidated in.
+    invalidations: u64,
     revision: u64,
     saved: u64,
     small: Weak<SmallBlobCache>,
@@ -95,6 +121,20 @@ fn metered_small_cache(capacity: u64, max_blob_bytes: u64, meter: &Meter) -> Arc
     cache
 }
 
+impl ExistenceState {
+    /// Whether nothing has invalidated `digest` since `fence` was taken.
+    fn holds(&self, digest: &Digest, fence: Fence) -> bool {
+        fence.0 != Fence::SATURATED && self.fences[fence_index(digest)] == fence.0
+    }
+
+    /// Records an invalidation of `digest`.
+    fn fence(&mut self, digest: &Digest) {
+        let fence = &mut self.fences[fence_index(digest)];
+        *fence = fence.saturating_add(1);
+        self.invalidations = self.invalidations.saturating_add(1);
+    }
+}
+
 impl S3ExistenceCache {
     /// Builds a cache sized and TTL-bounded by `tuning`.
     pub(crate) fn new(tuning: &S3Tuning) -> Self {
@@ -116,7 +156,8 @@ impl S3ExistenceCache {
             existence_ttl,
             state: Mutex::new(ExistenceState {
                 entries: LruCache::new(capacity),
-                generation: 0,
+                fences: vec![0; FENCES].into_boxed_slice(),
+                invalidations: 0,
                 revision: 0,
                 saved: 0,
                 small: Weak::new(),
@@ -151,9 +192,9 @@ impl S3ExistenceCache {
         digest: Digest,
         s3_expiry: Option<Timestamp>,
         now: Timestamp,
-        generation: u64,
+        fence: Fence,
     ) {
-        self.record(digest, s3_expiry, now, generation, None, false);
+        self.record(digest, s3_expiry, now, fence, None, false);
     }
 
     fn record(
@@ -161,7 +202,7 @@ impl S3ExistenceCache {
         digest: Digest,
         s3_expiry: Option<Timestamp>,
         now: Timestamp,
-        generation: u64,
+        fence: Fence,
         bytes: Option<&[u8]>,
         is_write: bool,
     ) {
@@ -169,12 +210,12 @@ impl S3ExistenceCache {
         let ttl_deadline = now + self.existence_ttl;
         let mut state = self.state.lock();
         let previous = state.entries.peek(&digest).copied();
-        if state.generation == generation && generation != u64::MAX {
+        if state.holds(&digest, fence) {
             let shortened = previous.is_some_and(|prev| expires_at < prev)
                 || now >= expires_at
                 || (is_write && expires_at < ttl_deadline);
             if shortened {
-                state.generation = state.generation.saturating_add(1);
+                state.fence(&digest);
             }
             Self::insert_or_evict(&mut state, digest, expires_at, now);
             if let Some(cache) = state.small.upgrade() {
@@ -189,7 +230,7 @@ impl S3ExistenceCache {
                 }
             }
         } else if now >= expires_at || previous.is_some_and(|prev| expires_at < prev) {
-            state.generation = state.generation.saturating_add(1);
+            state.fence(&digest);
             if previous.is_some() {
                 Self::insert_or_evict(&mut state, digest, expires_at, now);
             }
@@ -203,8 +244,9 @@ impl S3ExistenceCache {
         }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.state.lock().generation
+    /// The fence a read or write of `digest` takes before it starts.
+    pub(crate) fn fence(&self, digest: &Digest) -> Fence {
+        Fence(self.state.lock().fences[fence_index(digest)])
     }
 
     /// Admits a verified upload's presence and optional bytes under the same invalidation fence.
@@ -213,10 +255,10 @@ impl S3ExistenceCache {
         digest: Digest,
         s3_expiry: Option<Timestamp>,
         now: Timestamp,
-        generation: u64,
+        fence: Fence,
         bytes: Option<&[u8]>,
     ) {
-        self.record(digest, s3_expiry, now, generation, bytes, true);
+        self.record(digest, s3_expiry, now, fence, bytes, true);
     }
 
     /// Removes `digest` immediately (for example on `NotFound`, expiry, or corruption).
@@ -229,9 +271,9 @@ impl S3ExistenceCache {
             return;
         }
         let mut state = self.state.lock();
-        state.generation = state.generation.saturating_add(1);
         let small = state.small.upgrade();
         for digest in digests {
+            state.fence(digest);
             if state.entries.pop(digest).is_some() {
                 state.revision = state.revision.wrapping_add(1);
             }
@@ -268,16 +310,17 @@ impl S3ExistenceCache {
         }
     }
 
-    pub(crate) fn if_generation(&self, generation: u64, f: impl FnOnce()) {
+    /// Runs `f`, under the cache's lock, if `digest` has not been invalidated since `fence`.
+    pub(crate) fn if_unfenced(&self, digest: &Digest, fence: Fence, f: impl FnOnce()) {
         let state = self.state.lock();
-        if state.generation == generation && generation != u64::MAX {
+        if state.holds(digest, fence) {
             f();
         }
     }
 
     pub(crate) fn restore_epoch(&self) -> (u64, u64) {
         let state = self.state.lock();
-        (state.generation, state.revision)
+        (state.invalidations, state.revision)
     }
 
     /// Returns a compressed snapshot and its revision when state changed.
@@ -395,7 +438,7 @@ impl S3ExistenceCache {
             }
         }
         let mut state = self.state.lock();
-        if (state.generation, state.revision) != epoch {
+        if (state.invalidations, state.revision) != epoch {
             return Ok(());
         }
         // LRU iteration exports newest first; restore in reverse.
@@ -446,12 +489,12 @@ mod tests {
         let now = Timestamp::from_unix_millis(1_000_000);
         let stale = Digest::from_bytes(b"stale");
         let fresh = Digest::from_bytes(b"fresh");
-        cache.record_write(stale, None, now, cache.generation(), None);
+        cache.record_write(stale, None, now, cache.fence(&stale), None);
         cache.record_write(
             fresh,
             None,
             now + Duration::from_secs(5),
-            cache.generation(),
+            cache.fence(&fresh),
             None,
         );
         let (snapshot, revision) = cache
@@ -530,7 +573,7 @@ mod tests {
         );
         let now = Timestamp::from_unix_millis(1_000_000);
         let digest = Digest::from_bytes(b"stale");
-        cache.record_write(digest, None, now, cache.generation(), None);
+        cache.record_write(digest, None, now, cache.fence(&digest), None);
         let (snapshot, _) = cache.snapshot(now)?.ok_or("missing snapshot")?;
         let restored = S3ExistenceCache::with_bounds(
             NonZeroUsize::MIN,
@@ -553,7 +596,7 @@ mod tests {
             Duration::from_hours(12),
         );
         let digest = Digest::from_bytes(b"old policy");
-        original.record_write(digest, None, now, original.generation(), None);
+        original.record_write(digest, None, now, original.fence(&digest), None);
         let (snapshot, _) = original.snapshot(now)?.ok_or("missing snapshot")?;
         let tightened = S3ExistenceCache::with_bounds(
             NonZeroUsize::MIN,
@@ -604,7 +647,7 @@ mod tests {
         let digest = Digest::from_bytes(b"ttl-only");
         let t0 = Timestamp::from_unix_millis(1_000_000);
 
-        cache.record_write(digest, None, t0, cache.generation(), None);
+        cache.record_write(digest, None, t0, cache.fence(&digest), None);
         assert!(cache.contains_fresh(&digest, t0));
         assert!(cache.contains_fresh(
             &digest,
@@ -623,7 +666,7 @@ mod tests {
         // S3 expiry is 700s away, margin is 600s -> usable for 100s (< 1h TTL).
         let s3_expiry = now + Duration::from_secs(700);
 
-        cache.record_head(digest, Some(s3_expiry), now, cache.generation());
+        cache.record_head(digest, Some(s3_expiry), now, cache.fence(&digest));
         assert!(cache.contains_fresh(&digest, now + Duration::from_secs(99)));
         assert!(!cache.contains_fresh(&digest, now + Duration::from_secs(100)));
     }
@@ -637,7 +680,7 @@ mod tests {
         let now = Timestamp::from_unix_millis(1_000_000);
         let s3_expiry = now + Duration::from_hours(2);
 
-        cache.record_head(digest, Some(s3_expiry), now, cache.generation());
+        cache.record_head(digest, Some(s3_expiry), now, cache.fence(&digest));
         assert!(cache.contains_fresh(&digest, now + Duration::from_secs(59)));
         assert!(!cache.contains_fresh(&digest, now + Duration::from_mins(1)));
     }
@@ -656,7 +699,7 @@ mod tests {
             digest,
             Some(t0 + Duration::from_mins(2)),
             t0,
-            cache.generation(),
+            cache.fence(&digest),
             Some(bytes),
         );
         assert!(cache.contains_fresh(&digest, t0));
@@ -667,7 +710,7 @@ mod tests {
             digest,
             Some(t0 + Duration::from_mins(1)),
             t0,
-            cache.generation(),
+            cache.fence(&digest),
         );
         assert!(!cache.contains_fresh(&digest, t0));
         assert!(small.get(&digest, t0).is_none());
@@ -687,7 +730,7 @@ mod tests {
             digest,
             Some(t0 + Duration::from_hours(2)),
             t0,
-            cache.generation(),
+            cache.fence(&digest),
             Some(bytes),
         );
         assert!(cache.contains_fresh(&digest, t0 + Duration::from_mins(30)));
@@ -698,7 +741,7 @@ mod tests {
             digest,
             Some(t0 + Duration::from_secs(70)),
             t0,
-            cache.generation(),
+            cache.fence(&digest),
         );
         assert!(cache.contains_fresh(&digest, t0 + Duration::from_secs(9)));
         assert!(small.get(&digest, t0 + Duration::from_secs(9)).is_some());
@@ -707,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_shorter_write_clamps_both_caches_despite_stale_generation() {
+    fn concurrent_shorter_write_clamps_both_caches_despite_stale_fence() {
         let cap = NonZeroUsize::MIN.saturating_add(15);
         let cache =
             S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_mins(1));
@@ -716,9 +759,9 @@ mod tests {
         let digest = Digest::from_bytes(bytes);
         let t0 = Timestamp::from_unix_millis(1_000_000);
 
-        // Both concurrent writes capture generation `g`.
-        let g = cache.generation();
-        // First write finishes with 120s expiry (60s usable) and advances generation to g + 1.
+        // Both concurrent writes capture fence `g`.
+        let g = cache.fence(&digest);
+        // First write finishes with 120s expiry (60s usable) and fences the blob.
         cache.record_write(
             digest,
             Some(t0 + Duration::from_mins(2)),
@@ -726,9 +769,13 @@ mod tests {
             g,
             Some(bytes),
         );
-        assert_eq!(cache.generation(), g + 1);
+        assert_ne!(
+            cache.fence(&digest),
+            g,
+            "the shortened write fenced the blob"
+        );
 
-        // Second write finishes with 70s expiry (10s usable) carrying stale generation `g`:
+        // Second write finishes with 70s expiry (10s usable) carrying the stale fence `g`:
         // it must still tighten both caches from 60s down to 10s.
         cache.record_write(
             digest,
@@ -742,10 +789,54 @@ mod tests {
         assert!(!cache.contains_fresh(&digest, t0 + Duration::from_secs(10)));
         assert!(small.get(&digest, t0 + Duration::from_secs(10)).is_none());
 
-        // A stale generation must never resurrect an absent entry.
+        // A stale fence must never resurrect an absent entry.
         let absent = Digest::from_bytes(b"never-admitted");
-        cache.record_write(absent, Some(t0 + Duration::from_secs(70)), t0, g, None);
+        let stale = cache.fence(&absent);
+        cache.invalidate(&absent);
+        cache.record_write(absent, Some(t0 + Duration::from_secs(70)), t0, stale, None);
         assert!(!cache.contains_fresh(&absent, t0));
+    }
+
+    /// Two digests may share a fence. That only ever costs the racing write its cache fill; the
+    /// other way round, a write whose own digest was invalidated being kept, is what the fence is for.
+    #[test]
+    fn a_blob_sharing_a_fence_slot_with_an_invalidated_one_is_not_kept_the_safe_way_round() {
+        let cache = S3ExistenceCache::with_bounds(
+            NonZeroUsize::MIN.saturating_add(15),
+            Duration::from_hours(1),
+            Duration::from_mins(1),
+        );
+        let now = Timestamp::from_unix_millis(1_000_000);
+        let digest = Digest::from_bytes(b"the blob in flight");
+        let unrelated = Digest::from_bytes(b"a blob nobody asked about");
+        let sharing = (0_u32..1_000_000)
+            .map(|index| Digest::from_bytes(&index.to_le_bytes()))
+            .find(|other| fence_index(other) == fence_index(&digest))
+            .expect("one in 4096 shares the slot: a million candidates have one");
+        assert_ne!(fence_index(&unrelated), fence_index(&digest));
+
+        let fence = cache.fence(&digest);
+        cache.invalidate(&unrelated);
+        cache.record_write(digest, None, now, fence, None);
+        assert!(
+            cache.contains_fresh(&digest, now),
+            "an unrelated invalidation fences nothing"
+        );
+
+        let other = Digest::from_bytes(b"in flight beside it");
+        let fence = cache.fence(&other);
+        cache.invalidate(&other);
+        cache.record_write(other, None, now, fence, None);
+        assert!(
+            !cache.contains_fresh(&other, now),
+            "an invalidation of the blob itself still fences it"
+        );
+
+        let fence = cache.fence(&digest);
+        cache.invalidate(&sharing);
+        cache.invalidate(&digest);
+        cache.record_write(digest, None, now, fence, None);
+        assert!(!cache.contains_fresh(&digest, now));
     }
 
     #[test]
@@ -758,11 +849,11 @@ mod tests {
         let d3 = Digest::from_bytes(b"d3");
         let now = Timestamp::from_unix_millis(1_000_000);
 
-        cache.record_write(d1, None, now, cache.generation(), None);
-        cache.record_write(d2, None, now, cache.generation(), None);
+        cache.record_write(d1, None, now, cache.fence(&d1), None);
+        cache.record_write(d2, None, now, cache.fence(&d2), None);
         // Touch d1 so d2 becomes LRU.
         assert!(cache.contains_fresh(&d1, now));
-        cache.record_write(d3, None, now, cache.generation(), None);
+        cache.record_write(d3, None, now, cache.fence(&d3), None);
         assert!(cache.contains_fresh(&d1, now));
         assert!(!cache.contains_fresh(&d2, now));
         assert!(cache.contains_fresh(&d3, now));
@@ -788,13 +879,23 @@ mod tests {
             (second, &b"second"[..]),
             (retained, &b"retained"[..]),
         ] {
-            cache.record_write(digest, None, now, cache.generation(), Some(bytes));
+            cache.record_write(digest, None, now, cache.fence(&digest), Some(bytes));
         }
-        let generation = cache.generation();
+        let before = [first, second, retained].map(|digest| cache.fence(&digest));
         cache.invalidate_many(&[]);
-        assert_eq!(cache.generation(), generation);
+        assert_eq!(
+            [first, second, retained].map(|digest| cache.fence(&digest)),
+            before,
+            "nothing invalidated, nothing fenced"
+        );
         cache.invalidate_many(&[first, second]);
-        assert_eq!(cache.generation(), generation + 1);
+        assert_ne!(cache.fence(&first), before[0]);
+        assert_ne!(cache.fence(&second), before[1]);
+        assert_eq!(
+            cache.fence(&retained),
+            before[2],
+            "a blob that was not invalidated keeps its fence"
+        );
         for digest in [first, second] {
             assert!(!cache.contains_fresh(&digest, now));
             assert!(small.get(&digest, now).is_none());
