@@ -12,6 +12,8 @@ use gang_cas::SmallBlobCache;
 use gang_clock::Timestamp;
 use gang_types::Digest;
 use lru::LruCache;
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Meter;
 use parking_lot::Mutex;
 
 use crate::config::S3Tuning;
@@ -57,6 +59,40 @@ struct ExistenceState {
     revision: u64,
     saved: u64,
     small: Weak<SmallBlobCache>,
+}
+
+/// A small-blob cache that reports to `meter`: `gang.cache.small_blob.lookups` by `result` (`hit`,
+/// `absent`, `expired`) and `gang.cache.small_blob.evictions` as counters, so each export interval
+/// carries its own events, and `gang.cache.small_blob.resident_bytes` as a gauge.
+fn metered_small_cache(capacity: u64, max_blob_bytes: u64, meter: &Meter) -> Arc<SmallBlobCache> {
+    let lookups = meter
+        .u64_counter("gang.cache.small_blob.lookups")
+        .with_description("Small-blob cache lookups, by what they found.")
+        .build();
+    let evictions = meter
+        .u64_counter("gang.cache.small_blob.evictions")
+        .with_description("Small-blob cache entries removed to make room.")
+        .build();
+    let cache = Arc::new(
+        SmallBlobCache::new(capacity, max_blob_bytes).observing(move |event| {
+            match event.lookup() {
+                Some(result) => lookups.add(1, &[KeyValue::new("result", result)]),
+                None => evictions.add(1, &[]),
+            }
+        }),
+    );
+    let resident = Arc::downgrade(&cache);
+    meter
+        .u64_observable_gauge("gang.cache.small_blob.resident_bytes")
+        .with_description("Bytes the small-blob cache charges against its capacity.")
+        .with_unit("By")
+        .with_callback(move |observer| {
+            if let Some(cache) = resident.upgrade() {
+                observer.observe(cache.resident_bytes(), &[]);
+            }
+        })
+        .build();
+    cache
 }
 
 impl S3ExistenceCache {
@@ -207,10 +243,13 @@ impl S3ExistenceCache {
 
     pub(crate) fn small_cache(&self, capacity: u64, max_blob_bytes: u64) -> Arc<SmallBlobCache> {
         let mut state = self.state.lock();
-        let cache = state
-            .small
-            .upgrade()
-            .unwrap_or_else(|| Arc::new(SmallBlobCache::new(capacity, max_blob_bytes)));
+        let cache = state.small.upgrade().unwrap_or_else(|| {
+            metered_small_cache(
+                capacity,
+                max_blob_bytes,
+                &opentelemetry::global::meter("gang.cache"),
+            )
+        });
         state.small = Arc::downgrade(&cache);
         cache
     }
@@ -762,5 +801,111 @@ mod tests {
         }
         assert!(cache.contains_fresh(&retained, now));
         assert!(small.get(&retained, now).is_some());
+    }
+
+    /// What the exporter that feeds `CloudWatch` writes, one EMF record per line.
+    #[derive(Clone, Default)]
+    struct EmfLines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for EmfLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl EmfLines {
+        /// The records exported since the last call.
+        fn records(&self) -> Vec<serde_json::Value> {
+            let bytes = std::mem::take(&mut *self.0.lock());
+            std::str::from_utf8(&bytes)
+                .expect("UTF-8 EMF records")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("EMF JSON"))
+                .collect()
+        }
+    }
+
+    /// The series of `metric` in `records`, sorted: `(result, aggregation, value)`.
+    fn series(records: &[serde_json::Value], metric: &str) -> Vec<(String, String, u64)> {
+        let mut series: Vec<_> = records
+            .iter()
+            .filter_map(|record| {
+                Some((
+                    record["result"].as_str().unwrap_or_default().to_owned(),
+                    record["aggregation"].as_str()?.to_owned(),
+                    record[metric].as_u64()?,
+                ))
+            })
+            .collect();
+        series.sort();
+        series
+    }
+
+    fn point(result: &str, aggregation: &str, value: u64) -> (String, String, u64) {
+        (result.to_owned(), aggregation.to_owned(), value)
+    }
+
+    /// `CloudWatch` sums counters, so each interval must carry its own events; the size is a gauge.
+    #[test]
+    fn small_cache_events_export_as_counters_and_its_size_as_a_gauge() {
+        use opentelemetry::metrics::MeterProvider;
+        use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+
+        let lines = EmfLines::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(
+                PeriodicReader::builder(crate::EmfExporter::new("gang.test", lines.clone()))
+                    .with_interval(Duration::from_hours(1))
+                    .build(),
+            )
+            .build();
+        let cache = metered_small_cache(2_000, 100, &provider.meter("gang.cache"));
+        let now = Timestamp::from_unix_millis(1);
+        let expiry = Timestamp::from_unix_millis(2);
+        let blobs: Vec<_> = (0_u8..3)
+            .map(|index| {
+                let bytes = [index; 100];
+                (Digest::from_bytes(&bytes), bytes)
+            })
+            .collect();
+        // The cache has room for two of them: the third pushes the least recently used out.
+        for (digest, bytes) in &blobs {
+            cache.insert(*digest, bytes, expiry, now);
+        }
+        assert!(cache.get(&blobs[0].0, now).is_none(), "evicted: absent");
+        assert!(cache.get(&blobs[1].0, now).is_some());
+        assert!(cache.get(&blobs[2].0, now).is_some());
+        assert!(cache.get(&blobs[2].0, expiry).is_none(), "expired");
+
+        provider.force_flush().expect("exported");
+        let records = lines.records();
+        assert_eq!(
+            series(&records, "gang.cache.small_blob.lookups"),
+            [
+                point("absent", "counter", 1),
+                point("expired", "counter", 1),
+                point("hit", "counter", 2),
+            ]
+        );
+        assert_eq!(
+            series(&records, "gang.cache.small_blob.evictions"),
+            [point("", "counter", 1)]
+        );
+        assert_eq!(
+            series(&records, "gang.cache.small_blob.resident_bytes"),
+            [point("", "gauge", cache.resident_bytes())]
+        );
+
+        assert!(cache.get(&blobs[1].0, now).is_some());
+        provider.force_flush().expect("exported");
+        assert_eq!(
+            series(&lines.records(), "gang.cache.small_blob.lookups"),
+            [point("hit", "counter", 1)],
+            "the second interval carries only its own lookup"
+        );
     }
 }

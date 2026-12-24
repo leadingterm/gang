@@ -1,6 +1,7 @@
 //! Byte-bounded, expiring cache for small verified blobs.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use gang_clock::Timestamp;
@@ -14,16 +15,34 @@ const INDEX_OVERHEAD_BYTES: u64 = 512;
 const NODE_OVERHEAD_BYTES: u64 = 128;
 const ENTRY_OVERHEAD_BYTES: u64 = INDEX_OVERHEAD_BYTES + NODE_OVERHEAD_BYTES;
 
-/// Counts cache hits, misses and capacity evictions.
-#[derive(Debug, Default)]
-pub struct SmallBlobStats {
-    /// Fresh entries returned.
-    pub hits: AtomicU64,
-    /// Entries absent or expired.
-    pub misses: AtomicU64,
-    /// Entries removed to make room.
-    pub evictions: AtomicU64,
+/// What happened to one lookup or insertion, reported to the cache's observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmallBlobEvent {
+    /// A fresh entry was returned.
+    Hit,
+    /// There was no entry.
+    Absent,
+    /// There was an entry, past its expiry; it was removed.
+    Expired,
+    /// An entry was removed to make room.
+    Evicted,
 }
+
+impl SmallBlobEvent {
+    /// The value of the `result` attribute that names a lookup's outcome in metrics; `None` for an
+    /// eviction, which is not a lookup.
+    #[must_use]
+    pub const fn lookup(self) -> Option<&'static str> {
+        match self {
+            Self::Hit => Some("hit"),
+            Self::Absent => Some("absent"),
+            Self::Expired => Some("expired"),
+            Self::Evicted => None,
+        }
+    }
+}
+
+type Observer = Arc<dyn Fn(SmallBlobEvent) + Send + Sync>;
 
 #[derive(Debug)]
 struct State {
@@ -33,14 +52,23 @@ struct State {
 }
 
 /// An LRU bounded by resident payload and entry charges; only verified bytes may be inserted.
-#[derive(Debug)]
 pub struct SmallBlobCache {
     capacity_bytes: u64,
     max_blob_bytes: u64,
     max_entries: usize,
     state: Mutex<State>,
-    /// Cache activity counters.
-    pub stats: SmallBlobStats,
+    /// Told of every lookup's outcome and every eviction, after the cache's lock is released.
+    observer: Option<Observer>,
+}
+
+impl fmt::Debug for SmallBlobCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SmallBlobCache")
+            .field("capacity_bytes", &self.capacity_bytes)
+            .field("max_blob_bytes", &self.max_blob_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SmallBlobCache {
@@ -57,7 +85,32 @@ impl SmallBlobCache {
                 bytes: 0,
                 peak_entries: 0,
             }),
-            stats: SmallBlobStats::default(),
+            observer: None,
+        }
+    }
+
+    /// Calls `observer` for every lookup's outcome and every eviction.
+    #[must_use]
+    pub fn observing(mut self, observer: impl Fn(SmallBlobEvent) + Send + Sync + 'static) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Bytes the cache charges against its capacity: entries, their overhead, and the index at its
+    /// high-water mark.
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
+        let state = self.state.lock();
+        state.bytes.saturating_add(
+            u64::try_from(state.peak_entries)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(INDEX_OVERHEAD_BYTES),
+        )
+    }
+
+    fn observe(&self, event: SmallBlobEvent) {
+        if let Some(observer) = &self.observer {
+            observer(event);
         }
     }
 
@@ -81,19 +134,18 @@ impl SmallBlobCache {
     /// Returns a fresh entry, updating its recency.
     pub fn get(&self, digest: &Digest, now: Timestamp) -> Option<Bytes> {
         let mut state = self.state.lock();
-        let found = state
-            .entries
-            .get(digest)
-            .filter(|(_, expiry)| now < *expiry)
-            .map(|(bytes, _)| bytes.clone());
-        if found.is_some() {
-            self.stats.hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            if let Some((bytes, _)) = state.entries.pop(digest) {
-                state.bytes -= bytes.len() as u64 + NODE_OVERHEAD_BYTES;
-            }
-            self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        let (found, event) = match state.entries.get(digest) {
+            Some((bytes, expiry)) if now < *expiry => (Some(bytes.clone()), SmallBlobEvent::Hit),
+            Some(_) => (None, SmallBlobEvent::Expired),
+            None => (None, SmallBlobEvent::Absent),
+        };
+        if event == SmallBlobEvent::Expired
+            && let Some((bytes, _)) = state.entries.pop(digest)
+        {
+            state.bytes -= bytes.len() as u64 + NODE_OVERHEAD_BYTES;
         }
+        drop(state);
+        self.observe(event);
         found
     }
 
@@ -127,6 +179,8 @@ impl SmallBlobCache {
             return;
         }
         let charge = digest.size() + NODE_OVERHEAD_BYTES;
+        let mut evicted = 0_usize;
+        let mut fits = true;
         let mut state = self.state.lock();
         if let Some((old, _)) = state.entries.pop(&digest) {
             state.bytes -= old.len() as u64 + NODE_OVERHEAD_BYTES;
@@ -146,15 +200,23 @@ impl SmallBlobCache {
                 break;
             }
             let Some((_, (old, _))) = state.entries.pop_lru() else {
-                return;
+                fits = false;
+                break;
             };
             state.bytes -= old.len() as u64 + NODE_OVERHEAD_BYTES;
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            evicted += 1;
         }
-        // Bytes does not expose its backing allocation's size, so make a tightly sized copy.
-        let bytes = Bytes::copy_from_slice(bytes);
-        state.bytes += charge;
-        state.entries.put(digest, (bytes, expires_at));
+        if fits {
+            // Bytes does not expose its backing allocation's size, so make a tightly sized copy.
+            state.bytes += charge;
+            state
+                .entries
+                .put(digest, (Bytes::copy_from_slice(bytes), expires_at));
+        }
+        drop(state);
+        for _ in 0..evicted {
+            self.observe(SmallBlobEvent::Evicted);
+        }
     }
 }
 
@@ -162,9 +224,22 @@ impl SmallBlobCache {
 mod tests {
     use super::*;
 
+    /// A cache whose events are kept, in order.
+    fn observed(
+        capacity_bytes: u64,
+        max_blob_bytes: u64,
+    ) -> (SmallBlobCache, Arc<Mutex<Vec<SmallBlobEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cache = SmallBlobCache::new(capacity_bytes, max_blob_bytes).observing({
+            let events = Arc::clone(&events);
+            move |event| events.lock().push(event)
+        });
+        (cache, events)
+    }
+
     #[test]
     fn lru_capacity_and_expiry() {
-        let cache = SmallBlobCache::new(2 * (ENTRY_OVERHEAD_BYTES + 2), 3);
+        let (cache, events) = observed(2 * (ENTRY_OVERHEAD_BYTES + 2), 3);
         let now = Timestamp::from_unix_millis(1);
         let expiry = Timestamp::from_unix_millis(2);
         let a = Digest::from_bytes(b"aa");
@@ -177,7 +252,60 @@ mod tests {
         assert!(cache.get(&b, now).is_none());
         assert!(cache.get(&a, expiry).is_none());
         assert!(cache.get(&c, now).is_some());
-        assert_eq!(cache.stats.evictions.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *events.lock(),
+            [
+                SmallBlobEvent::Hit,
+                SmallBlobEvent::Evicted,
+                SmallBlobEvent::Absent,
+                SmallBlobEvent::Expired,
+                SmallBlobEvent::Hit,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lookup_past_the_expiry_is_told_from_one_that_finds_nothing() {
+        let (cache, events) = observed(ENTRY_OVERHEAD_BYTES + 4, 4);
+        let now = Timestamp::from_unix_millis(1);
+        let expiry = Timestamp::from_unix_millis(2);
+        let digest = Digest::from_bytes(b"abcd");
+
+        assert!(cache.get(&digest, now).is_none());
+        cache.insert(digest, b"abcd", expiry, now);
+        assert!(cache.get(&digest, expiry).is_none());
+        assert!(
+            cache.get(&digest, now).is_none(),
+            "an expired entry is removed, so the next lookup finds nothing"
+        );
+
+        assert_eq!(
+            *events.lock(),
+            [
+                SmallBlobEvent::Absent,
+                SmallBlobEvent::Expired,
+                SmallBlobEvent::Absent,
+            ]
+        );
+        assert_eq!(
+            cache.resident_bytes(),
+            INDEX_OVERHEAD_BYTES,
+            "only the index high-water mark stays charged"
+        );
+    }
+
+    #[test]
+    fn resident_bytes_are_what_the_cache_charges_against_its_capacity() {
+        let cache = SmallBlobCache::new(4 * (ENTRY_OVERHEAD_BYTES + 4), 4);
+        let now = Timestamp::UNIX_EPOCH;
+        let expiry = Timestamp::from_unix_millis(1);
+        assert_eq!(cache.resident_bytes(), 0);
+
+        cache.insert(Digest::from_bytes(b"abcd"), b"abcd", expiry, now);
+        assert_eq!(cache.resident_bytes(), ENTRY_OVERHEAD_BYTES + 4);
+
+        cache.invalidate(&Digest::from_bytes(b"abcd"));
+        assert_eq!(cache.resident_bytes(), INDEX_OVERHEAD_BYTES);
     }
 
     #[test]

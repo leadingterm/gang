@@ -1,5 +1,5 @@
 {
-  "checksum": "716d250ad3e6e5896a254b1070c50f6caff90b33e8cec302dd4b2f9b629502eb",
+  "checksum": "fc53153569763cd1e476e6dae9f3814a3e8d8ce9ec7d2fc675ae400c77f73e46",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -10407,6 +10407,10 @@
         },
         "deps_dev": {
           "common": [
+            {
+              "id": "h2 0.4.20",
+              "target": "h2"
+            },
             {
               "id": "tempfile 3.27.0",
               "target": "tempfile"

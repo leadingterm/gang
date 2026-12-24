@@ -5,11 +5,17 @@
 //! worker with direct store access asks it first for every blob up to the size the controller
 //! advertises in `Registered`. The store read starts when the controller has not answered after
 //! [`RELAY_HEDGE_DELAY`], or at once when it answers with an error, a miss or the wrong bytes; the
-//! first correct answer wins and the other read is dropped. Every read is therefore bounded by the
-//! store read plus the hedge delay, whatever the controller does.
+//! first correct answer wins. Every read is therefore bounded by the store read plus the hedge
+//! delay, whatever the controller does.
+//!
+//! A relayed read the store overtakes is not cancelled: cancelling resets its HTTP/2 stream, and a
+//! controller that is slow to accept streams counts every reset against its rapid-reset limit and
+//! closes the connection when that limit is reached. The read keeps its slot until the controller
+//! answers, so a stalled controller fills the slots and the worker stops asking it.
 
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -32,6 +38,13 @@ pub const RELAY_HEDGE_DELAY: Duration = Duration::from_millis(10);
 /// once. It bounds the controller to this many concurrent relayed reads per connected worker.
 pub const RELAY_MAX_IN_FLIGHT: usize = 16;
 
+/// How long an overtaken relayed read may wait for the controller before it is cancelled. Far
+/// beyond the stalls seen in production (a few hundred milliseconds), so the slot is held through
+/// them. A controller that accepts nothing for longer is lost to this connection anyway: the
+/// resets of the abandoned reads add up while it accepts nothing (16 after one period, 32 after
+/// two), it closes the connection at 20, and the reads come from S3.
+pub const RELAY_ABANDON_AFTER: Duration = Duration::from_secs(5);
+
 /// Which side delivered a hedged read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -41,33 +54,34 @@ pub(crate) enum Route {
     Store,
 }
 
-/// What became of the reads this worker asked the controller for, since the process started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RelayCounts {
+/// What became of a read asked of the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayResult {
     /// The controller's answer was the one used.
-    pub served: u64,
+    Served,
     /// The controller did not have the blob.
-    pub missed: u64,
+    Missed,
     /// The controller refused, failed or sent bytes that do not match the digest.
-    pub failed: u64,
+    Failed,
     /// The store answered first, or the controller did not answer within the hedge delay of the
     /// store's failure.
-    pub overtaken: u64,
+    Overtaken,
 }
 
-#[derive(Debug, Default)]
-struct Counters {
-    served: AtomicU64,
-    missed: AtomicU64,
-    failed: AtomicU64,
-    overtaken: AtomicU64,
-}
-
-impl Counters {
-    fn bump(counter: &AtomicU64) {
-        counter.fetch_add(1, Ordering::Relaxed);
+impl RelayResult {
+    /// The value of the `result` attribute that names this outcome in metrics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Served => "served",
+            Self::Missed => "missed",
+            Self::Failed => "failed",
+            Self::Overtaken => "overtaken",
+        }
     }
 }
+
+type Observer = Arc<dyn Fn(RelayResult) + Send + Sync>;
 
 /// Reads small blobs from the controller of the current session.
 pub struct Relay {
@@ -81,7 +95,8 @@ pub struct Relay {
     /// Largest blob to ask the controller for; zero until a session advertises one.
     limit: AtomicU64,
     in_flight: AtomicUsize,
-    counts: Counters,
+    /// Told once for every read asked of the controller, as it is decided.
+    observer: Option<Observer>,
 }
 
 impl fmt::Debug for Relay {
@@ -104,8 +119,15 @@ impl Relay {
             channel: Mutex::new(None),
             limit: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
-            counts: Counters::default(),
+            observer: None,
         }
+    }
+
+    /// Calls `observer` once for every read asked of the controller, with what became of it.
+    #[must_use]
+    pub fn observing(mut self, observer: impl Fn(RelayResult) + Send + Sync + 'static) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
     }
 
     /// Replaces the connection relayed reads use; `None` while the session has none. The
@@ -125,20 +147,9 @@ impl Relay {
         self.limit.load(Ordering::Acquire)
     }
 
-    /// What became of the reads asked of the controller.
-    #[must_use]
-    pub fn counts(&self) -> RelayCounts {
-        RelayCounts {
-            served: self.counts.served.load(Ordering::Relaxed),
-            missed: self.counts.missed.load(Ordering::Relaxed),
-            failed: self.counts.failed.load(Ordering::Relaxed),
-            overtaken: self.counts.overtaken.load(Ordering::Relaxed),
-        }
-    }
-
     /// Takes one of the in-flight slots for `digest`, or `None` when the blob is empty or above the
     /// controller's limit or every slot is taken.
-    pub(crate) fn slot(&self, digest: Digest) -> Option<Slot<'_>> {
+    pub(crate) fn slot(self: &Arc<Self>, digest: Digest) -> Option<Slot> {
         let limit = self.limit();
         if digest.is_empty() || digest.size() > limit {
             return None;
@@ -147,22 +158,26 @@ impl Relay {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
             return None;
         }
-        Some(Slot { relay: self, limit })
+        Some(Slot {
+            relay: Arc::clone(self),
+            limit,
+        })
     }
 
     /// Reads `digest` from the controller, hedged against `store`, the same read from the store.
     ///
     /// `store` is polled only when the hedge delay ends or the controller cannot answer. When the
     /// store fails the controller gets one more hedge delay to answer, so no read outlasts the
-    /// store's own time by more than two hedge delays.
+    /// store's own time by more than two hedge delays. The controller's read is not cancelled when
+    /// the store wins: it keeps `slot` until the controller answers or [`RELAY_ABANDON_AFTER`].
     pub(crate) async fn read(
         &self,
-        slot: &Slot<'_>,
+        slot: Slot,
         digest: Digest,
         store: impl Future<Output = Result<Option<BlobStream>, PortError>>,
     ) -> (Result<Option<BlobStream>, PortError>, Route) {
-        let relayed = self.fetch(digest, slot.limit);
-        tokio::pin!(relayed, store);
+        let mut relayed = self.fetch(slot, digest);
+        tokio::pin!(store);
         let hedge = self.clock.sleep(RELAY_HEDGE_DELAY);
         tokio::pin!(hedge);
         let controller_first = tokio::select! {
@@ -181,7 +196,7 @@ impl Relay {
             match raced {
                 Ok(answer) => answer,
                 Err(Ok(found)) => {
-                    Counters::bump(&self.counts.overtaken);
+                    self.observe(RelayResult::Overtaken);
                     return (Ok(found), Route::Store);
                 }
                 // The store failed while the controller is still answering: it may succeed, for
@@ -194,7 +209,7 @@ impl Relay {
                             None => (Err(failure), Route::Store),
                         },
                         Err(_elapsed) => {
-                            Counters::bump(&self.counts.overtaken);
+                            self.observe(RelayResult::Overtaken);
                             (Err(failure), Route::Store)
                         }
                     };
@@ -207,7 +222,14 @@ impl Relay {
         }
     }
 
-    /// The controller's blob, or `None` when the store's answer is the one to use; counts which.
+    fn observe(&self, result: RelayResult) {
+        if let Some(observer) = &self.observer {
+            observer(result);
+        }
+    }
+
+    /// The controller's blob, or `None` when the store's answer is the one to use; tells the
+    /// observer which.
     fn judge(
         &self,
         digest: Digest,
@@ -215,48 +237,74 @@ impl Relay {
     ) -> Option<BlobStream> {
         match answer {
             Ok(Some(stream)) => {
-                Counters::bump(&self.counts.served);
+                self.observe(RelayResult::Served);
                 Some(stream)
             }
             Ok(None) => {
-                Counters::bump(&self.counts.missed);
+                self.observe(RelayResult::Missed);
                 None
             }
             Err(error) => {
-                Counters::bump(&self.counts.failed);
+                self.observe(RelayResult::Failed);
                 tracing::debug!(%digest, %error, "the controller could not serve a relayed read");
                 None
             }
         }
     }
 
-    /// One `BatchReadBlobs` for `digest`; [`RemoteCas`] verifies the bytes against the digest.
-    async fn fetch(&self, digest: Digest, limit: u64) -> Result<Option<BlobStream>, PortError> {
-        let channel =
-            self.channel.lock().clone().ok_or_else(|| {
-                PortError::unavailable(std::io::Error::other("no relay connection"))
-            })?;
+    /// One `BatchReadBlobs` for `digest` in a task of its own that holds `slot` until the
+    /// controller answers or [`RELAY_ABANDON_AFTER`]; [`RemoteCas`] verifies the bytes against the
+    /// digest.
+    fn fetch(
+        &self,
+        slot: Slot,
+        digest: Digest,
+    ) -> impl Future<Output = Result<Option<BlobStream>, PortError>> + Unpin + use<> {
+        let channel = self.channel.lock().clone();
         let config = RemoteCasConfig {
             instance_name: self.instance_name.clone(),
             // A few hundred KiB inside the VPC: compressing only costs the controller CPU.
             compression: Compression::Identity,
-            max_batch_bytes: usize::try_from(limit).unwrap_or(usize::MAX),
+            max_batch_bytes: usize::try_from(slot.limit).unwrap_or(usize::MAX),
             ..RemoteCasConfig::default()
         };
-        RemoteCas::with_config(channel, config)
-            .read(digest, ByteRange::FULL)
+        let clock = Arc::clone(&self.clock);
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            let Some(channel) = channel else {
+                return Err(PortError::unavailable(io::Error::other(
+                    "no relay connection",
+                )));
+            };
+            let cas = RemoteCas::with_config(channel, config);
+            Clock::timeout(
+                &clock,
+                RELAY_ABANDON_AFTER,
+                cas.read(digest, ByteRange::FULL),
+            )
             .await
+            .unwrap_or_else(|_elapsed| {
+                Err(PortError::unavailable(io::Error::other(
+                    "the controller did not answer a relayed read",
+                )))
+            })
+        });
+        Box::pin(async move {
+            task.await.unwrap_or_else(|error| {
+                Err(PortError::unavailable(io::Error::other(error.to_string())))
+            })
+        })
     }
 }
 
 /// One of the [`RELAY_MAX_IN_FLIGHT`] relayed reads a worker may have in flight, returned on drop,
 /// with the limit in force when it was taken.
-pub(crate) struct Slot<'a> {
-    relay: &'a Relay,
+pub(crate) struct Slot {
+    relay: Arc<Relay>,
     limit: u64,
 }
 
-impl Drop for Slot<'_> {
+impl Drop for Slot {
     fn drop(&mut self) {
         self.relay.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
@@ -267,9 +315,20 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
+    use std::future::poll_fn;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use bytes::Bytes;
     use gang_clock::TestClock;
     use gang_testkit::TestResult;
+    use parking_lot::Mutex;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
+    use tonic::transport::{Channel, Endpoint};
 
     use crate::testing::{BlobServer, BlobServerMode};
     use tokio::sync::Notify;
@@ -281,24 +340,35 @@ mod tests {
 
     struct Rig {
         server: BlobServer,
-        relay: Relay,
+        relay: Arc<Relay>,
         clock: Arc<TestClock>,
         store_polled: AtomicBool,
+        results: Arc<Mutex<Vec<RelayResult>>>,
     }
 
     impl Rig {
         async fn new() -> TestResult<Self> {
             let server = BlobServer::start().await?;
             let clock = Arc::new(TestClock::default());
-            let relay = Relay::new(String::new(), clock.clone());
+            let results = Arc::new(Mutex::new(Vec::new()));
+            let relay = Relay::new(String::new(), clock.clone()).observing({
+                let results = Arc::clone(&results);
+                move |result| results.lock().push(result)
+            });
             relay.set_channel(Some(server.channel()));
             relay.adopt(LIMIT);
             Ok(Self {
                 server,
-                relay,
+                relay: Arc::new(relay),
                 clock,
                 store_polled: AtomicBool::new(false),
+                results,
             })
+        }
+
+        /// What became of the reads so far, in the order it was decided.
+        fn results(&self) -> Vec<RelayResult> {
+            self.results.lock().clone()
         }
 
         /// A blob the controller and the store both have.
@@ -331,13 +401,253 @@ mod tests {
         ) -> TestResult<(Option<Bytes>, Route)> {
             let slot = self.relay.slot(digest).ok_or("no relay slot")?;
             let (answer, route) =
-                tokio::time::timeout(HANG_GUARD, self.relay.read(&slot, digest, store)).await?;
+                tokio::time::timeout(HANG_GUARD, self.relay.read(slot, digest, store)).await?;
             let bytes = match answer? {
                 Some(stream) => Some(stream.collect().await?),
                 None => None,
             };
             Ok((bytes, route))
         }
+    }
+
+    /// The client connection preface that opens every HTTP/2 connection.
+    const PREFACE_LEN: usize = 24;
+    const FRAME_HEADER_LEN: usize = 9;
+    const FRAME_TYPE_HEADERS: u8 = 0x1;
+
+    /// A socket that counts the HEADERS frames read from it, so a test knows when a request has
+    /// reached the controller.
+    struct CountingIo {
+        socket: TcpStream,
+        seen: Vec<u8>,
+        parsed: usize,
+        requests: watch::Sender<usize>,
+    }
+
+    impl CountingIo {
+        fn count(&mut self, fresh: &[u8]) {
+            self.seen.extend_from_slice(fresh);
+            if self.parsed == 0 && self.seen.len() >= PREFACE_LEN {
+                self.parsed = PREFACE_LEN;
+            }
+            while self.parsed > 0 && self.seen.len() >= self.parsed + FRAME_HEADER_LEN {
+                let header = &self.seen[self.parsed..self.parsed + FRAME_HEADER_LEN];
+                let length = usize::from(header[0]) << 16
+                    | usize::from(header[1]) << 8
+                    | usize::from(header[2]);
+                let end = self.parsed + FRAME_HEADER_LEN + length;
+                if self.seen.len() < end {
+                    break;
+                }
+                if header[3] == FRAME_TYPE_HEADERS {
+                    self.requests.send_modify(|requests| *requests += 1);
+                }
+                self.parsed = end;
+            }
+        }
+    }
+
+    impl AsyncRead for CountingIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let polled = Pin::new(&mut self.socket).poll_read(cx, buf);
+            if matches!(polled, Poll::Ready(Ok(()))) {
+                let fresh = buf.filled()[before..].to_vec();
+                self.count(&fresh);
+            }
+            polled
+        }
+    }
+
+    impl AsyncWrite for CountingIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.socket).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_shutdown(cx)
+        }
+    }
+
+    /// A controller whose runtime is behind: its HTTP/2 connection takes every frame in, but no
+    /// stream is ever accepted. h2 closes the connection of a peer that resets 20 such streams.
+    struct StalledController {
+        endpoint: Endpoint,
+        requests: watch::Receiver<usize>,
+        /// Why the connection ended, once it has.
+        ended: Arc<Mutex<Option<String>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl StalledController {
+        async fn start() -> TestResult<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+            let (requests, seen) = watch::channel(0);
+            let ended = Arc::new(Mutex::new(None));
+            let task = tokio::spawn({
+                let ended = Arc::clone(&ended);
+                async move {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let io = CountingIo {
+                        socket,
+                        seen: Vec::new(),
+                        parsed: 0,
+                        requests,
+                    };
+                    let Ok(mut connection) = h2::server::handshake(io).await else {
+                        return;
+                    };
+                    let outcome = poll_fn(|cx| connection.poll_closed(cx)).await;
+                    *ended.lock() = Some(format!("{outcome:?}"));
+                }
+            });
+            Ok(Self {
+                endpoint,
+                requests: seen,
+                ended,
+                task,
+            })
+        }
+
+        fn channel(&self) -> Channel {
+            self.endpoint.connect_lazy()
+        }
+
+        /// Completes when `count` requests have reached the connection.
+        async fn requests_reach(&mut self, count: usize) -> TestResult {
+            let reached =
+                tokio::time::timeout(HANG_GUARD, self.requests.wait_for(|seen| *seen >= count))
+                    .await?
+                    .is_ok();
+            if !reached {
+                return Err(format!(
+                    "the controller closed the connection ({:?}) before request {count}",
+                    self.ended()
+                )
+                .into());
+            }
+            Ok(())
+        }
+
+        fn ended(&self) -> Option<String> {
+            self.ended.lock().clone()
+        }
+    }
+
+    impl Drop for StalledController {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Asks the controller for `count` small blobs one after another, each overtaken by a store
+    /// that answers once the controller has the request; returns how many the controller was asked
+    /// for. A read that finds no slot is not asked.
+    async fn overtake(
+        rig: &Rig,
+        controller: &mut StalledController,
+        count: usize,
+    ) -> TestResult<usize> {
+        let digest = Digest::from_bytes(b"small");
+        let mut asked = 0;
+        for _ in 0..count {
+            let Some(slot) = rig.relay.slot(digest) else {
+                continue;
+            };
+            asked += 1;
+            let arrived = controller.requests_reach(asked);
+            let store = async {
+                arrived
+                    .await
+                    .map_err(|error| PortError::backend(io::Error::other(error.to_string())))?;
+                Ok(Some(BlobStream::from_bytes(Bytes::from_static(
+                    b"from the store",
+                ))))
+            };
+            let finished = AtomicBool::new(false);
+            let read = async {
+                let read = rig.relay.read(slot, digest, store).await;
+                finished.store(true, Ordering::SeqCst);
+                read
+            };
+            let hedge = async {
+                while !finished.load(Ordering::SeqCst) {
+                    rig.clock.advance(RELAY_HEDGE_DELAY);
+                    tokio::task::yield_now().await;
+                }
+            };
+            let ((answer, route), ()) =
+                tokio::time::timeout(HANG_GUARD, async { tokio::join!(read, hedge) }).await?;
+            assert_eq!(route, Route::Store);
+            answer?;
+        }
+        Ok(asked)
+    }
+
+    #[tokio::test]
+    async fn overtaken_reads_never_reset_streams_the_controller_has_not_accepted() -> TestResult {
+        let rig = Rig::new().await?;
+        let mut controller = StalledController::start().await?;
+        rig.relay.set_channel(Some(controller.channel()));
+
+        let asked = overtake(&rig, &mut controller, 40).await?;
+
+        assert_eq!(asked, RELAY_MAX_IN_FLIGHT, "the rest went to the store");
+        assert_eq!(
+            controller.ended(),
+            None,
+            "the controller kept the connection: no stream was reset"
+        );
+        assert_eq!(rig.results(), [RelayResult::Overtaken; RELAY_MAX_IN_FLIGHT]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_overtaken_read_holds_its_slot_until_the_controller_answers_or_the_bound()
+    -> TestResult {
+        let rig = Rig::new().await?;
+        let mut controller = StalledController::start().await?;
+        rig.relay.set_channel(Some(controller.channel()));
+        overtake(&rig, &mut controller, RELAY_MAX_IN_FLIGHT).await?;
+        let digest = Digest::from_bytes(b"small");
+        assert!(
+            rig.relay.slot(digest).is_none(),
+            "a stalled controller fills the slots: nothing more is asked of it"
+        );
+
+        rig.clock.advance(RELAY_ABANDON_AFTER);
+        let freed = tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let Some(slot) = rig.relay.slot(digest) {
+                    break slot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        assert!(freed.is_ok(), "the bound gives the slots back");
+        assert_eq!(
+            controller.ended(),
+            None,
+            "abandoning at most the slots' worth of reads stays under the controller's limit"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -424,7 +734,7 @@ mod tests {
             Route::Store,
             "the store answered while the controller held its answer"
         );
-        assert_eq!(rig.relay.counts().overtaken, 1);
+        assert_eq!(rig.results(), [RelayResult::Overtaken]);
         assert_eq!(bytes, Some(Bytes::from_static(b"from the store")));
         Ok(())
     }
@@ -526,7 +836,7 @@ mod tests {
             error.to_string().contains("the store is unavailable"),
             "{error}"
         );
-        assert_eq!(rig.relay.counts().overtaken, 1);
+        assert_eq!(rig.results(), [RelayResult::Overtaken]);
         Ok(())
     }
 
@@ -545,13 +855,13 @@ mod tests {
         rig.read(held, rig.store(answer())).await?;
 
         assert_eq!(
-            rig.relay.counts(),
-            RelayCounts {
-                served: 1,
-                missed: 1,
-                failed: 2,
-                overtaken: 0,
-            }
+            rig.results(),
+            [
+                RelayResult::Served,
+                RelayResult::Missed,
+                RelayResult::Failed,
+                RelayResult::Failed,
+            ]
         );
         Ok(())
     }
