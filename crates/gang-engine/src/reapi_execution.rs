@@ -1987,17 +1987,20 @@ mod tests {
 
         complete_with(&h, worker.key, &attempt_id, produced.clone()).await;
 
-        let asked = decode_response(drain_to_end(&mut asker).await.last().expect("done"))
+        let with_bytes = decode_response(drain_to_end(&mut asker).await.last().expect("done"))
             .result
             .expect("result");
         let unasked = decode_response(drain_to_end(&mut other).await.last().expect("done"))
             .result
             .expect("result");
         assert_eq!(
-            asked.output_files[0].contents,
+            with_bytes.output_files[0].contents,
             RawBytes::from_static(b"deps of the object")
         );
-        assert_eq!(asked.stdout_raw, RawBytes::from_static(b"compiler output"));
+        assert_eq!(
+            with_bytes.stdout_raw,
+            RawBytes::from_static(b"compiler output")
+        );
         assert_eq!(
             unasked, produced,
             "a client that did not ask gets the digests only"
