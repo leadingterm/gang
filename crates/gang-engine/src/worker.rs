@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gang_cas::{
-    AttemptReservation, Compression, DiskCas, ReadStats, Relay, RemoteCas, RemoteCasConfig,
-    ScratchLedger, Tiered, TreeCache, TreeCacheConfig,
+    AttemptReservation, Compression, DiskCas, ReadStats, Relay, RelayResult, RemoteCas,
+    RemoteCasConfig, ScratchLedger, Tiered, TreeCache, TreeCacheConfig,
 };
 use gang_clock::Tick;
 use gang_clock::{Clock, Timestamp};
@@ -279,25 +279,15 @@ impl<A: ActionStore> ActionStore for WorkerActionStore<A> {
     }
 }
 
-/// Exports what became of the reads asked of the controller as `gang.worker.relay.reads`, by
-/// `result`: `served`, `missed`, `failed` or `overtaken`.
-fn observe_relay(meter: &Meter, relay: &Arc<Relay>) {
-    let relay = Arc::clone(relay);
-    meter
-        .u64_observable_counter("gang.worker.relay.reads")
+/// Counts what became of every read asked of the controller as `gang.worker.relay.reads`, by
+/// `result`: `served`, `missed`, `failed` or `overtaken`. A counter, so each export interval carries
+/// the reads of that interval and the metric sums.
+fn relay_reads(meter: &Meter) -> impl Fn(RelayResult) + Send + Sync + 'static {
+    let reads = meter
+        .u64_counter("gang.worker.relay.reads")
         .with_description("Blob reads asked of the controller before S3, by what became of them.")
-        .with_callback(move |observer| {
-            let counts = relay.counts();
-            for (result, count) in [
-                ("served", counts.served),
-                ("missed", counts.missed),
-                ("failed", counts.failed),
-                ("overtaken", counts.overtaken),
-            ] {
-                observer.observe(count, &[KeyValue::new("result", result)]);
-            }
-        })
         .build();
+    move |result| reads.add(1, &[KeyValue::new("result", result.name())])
 }
 
 /// Keeps the relay in step with the session: the controller that registered sets the limit, and
@@ -719,12 +709,15 @@ where
             ..RemoteCasConfig::default()
         };
         let relay = matches!(stores, WorkerStores::Direct { .. }).then(|| {
-            let relay = Arc::new(Relay::new(
-                self.spec.instance_name.clone(),
-                Arc::new(self.clock.clone()),
-            ));
-            observe_relay(&opentelemetry::global::meter("gang.worker.relay"), &relay);
-            relay
+            Arc::new(
+                Relay::new(
+                    self.spec.instance_name.clone(),
+                    Arc::new(self.clock.clone()),
+                )
+                .observing(relay_reads(&opentelemetry::global::meter(
+                    "gang.worker.relay",
+                ))),
+            )
         });
         let (slow_content, action_store, via_controller) = match stores {
             WorkerStores::Direct { content, actions } => (
@@ -4806,6 +4799,94 @@ pub(crate) mod tests {
             }
             Ok(())
         })
+    }
+
+    /// What the exporter that feeds `CloudWatch` writes, one EMF record per line.
+    #[derive(Clone, Default)]
+    struct EmfLines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for EmfLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl EmfLines {
+        /// The `gang.worker.relay.reads` records since the last call: `(result, aggregation, value)`.
+        fn take_relay_reads(&self) -> TestResult<Vec<(String, String, u64)>> {
+            let bytes = std::mem::take(&mut *self.0.lock());
+            let mut reads = Vec::new();
+            for line in std::str::from_utf8(&bytes)?.lines() {
+                let record: serde_json::Value = serde_json::from_str(line)?;
+                let Some(value) = record["gang.worker.relay.reads"].as_u64() else {
+                    continue;
+                };
+                reads.push((
+                    record["result"].as_str().unwrap_or_default().to_owned(),
+                    record["aggregation"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    value,
+                ));
+            }
+            reads.sort();
+            Ok(reads)
+        }
+    }
+
+    /// `CloudWatch` sums what a counter exports: each interval must carry that interval's reads and
+    /// say it is a counter, not a running total marked as a gauge.
+    #[test]
+    fn relay_reads_export_the_reads_of_each_interval_as_a_counter() -> TestResult {
+        use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+
+        let lines = EmfLines::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(
+                PeriodicReader::builder(gang_aws::EmfExporter::new("gang.test", lines.clone()))
+                    .with_interval(Duration::from_hours(1))
+                    .build(),
+            )
+            .build();
+        let observe = relay_reads(&opentelemetry::metrics::MeterProvider::meter(
+            &provider,
+            "gang.worker.relay",
+        ));
+
+        for result in [
+            RelayResult::Served,
+            RelayResult::Served,
+            RelayResult::Served,
+            RelayResult::Overtaken,
+        ] {
+            observe(result);
+        }
+        provider.force_flush()?;
+        assert_eq!(
+            lines.take_relay_reads()?,
+            [
+                ("overtaken".to_owned(), "counter".to_owned(), 1),
+                ("served".to_owned(), "counter".to_owned(), 3),
+            ]
+        );
+
+        observe(RelayResult::Served);
+        observe(RelayResult::Failed);
+        provider.force_flush()?;
+        assert_eq!(
+            lines.take_relay_reads()?,
+            [
+                ("failed".to_owned(), "counter".to_owned(), 1),
+                ("served".to_owned(), "counter".to_owned(), 1),
+            ],
+            "the second interval carries its own reads, not the running total"
+        );
+        Ok(())
     }
 
     /// The limit in force follows the session: the controller that registered sets it, and between

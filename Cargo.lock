@@ -1846,6 +1846,7 @@ dependencies = [
  "gang-tls",
  "gang-types",
  "getrandom 0.4.3",
+ "h2",
  "hex",
  "lru",
  "parking_lot",

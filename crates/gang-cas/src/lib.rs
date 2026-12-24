@@ -39,7 +39,7 @@ pub use layout::{
 };
 pub use lru::{BlobMode, CacheKey, EvictedEntry, InsertOutcome, PinKind, SHARD_COUNT, ShardedLru};
 pub use pins::CasPin;
-pub use relay::{RELAY_HEDGE_DELAY, RELAY_MAX_IN_FLIGHT, Relay, RelayCounts};
+pub use relay::{RELAY_ABANDON_AFTER, RELAY_HEDGE_DELAY, RELAY_MAX_IN_FLIGHT, Relay, RelayResult};
 pub use remote::{RemoteCas, RemoteCasConfig};
 pub use resource::{ResourceName, ResourceNameError};
 pub use scratch::{

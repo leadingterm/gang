@@ -627,7 +627,7 @@ where
         let Some(_budget) = RelayBudget::reserve(tally) else {
             return Ok(store.await?.map(|stream| (stream, Route::Store)));
         };
-        let (answer, route) = relay.read(&slot, digest, store).await;
+        let (answer, route) = relay.read(slot, digest, store).await;
         let mut fills = inner.relayed_fills.lock();
         if route == Route::Relay {
             if fills.len() >= RELAYED_FILLS_BOUND {
