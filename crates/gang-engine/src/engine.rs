@@ -1145,6 +1145,7 @@ fn build_controller_routes<
         ExecutionServiceConfig::default().with_service_domain(config.service_domain.clone()),
     )
     .with_clock(Arc::clone(&spec.clock))
+    .with_inline(budget.clone(), config.http2.max_message_size.as_u64())
     .with_handoff(handoff.clone());
     let ops_svc = exec_svc.operations_service();
     let public_leader = Routes::from(Router::new())

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use gang_clock::{Clock, SystemClock};
 use gang_reapi::build::bazel::remote::execution::v2::action_cache_server::{
     ActionCache, ActionCacheServer,
 };
@@ -21,6 +22,7 @@ use crate::cache_limit::{PrechargedResponse, charged_unary};
 use crate::reapi_cas::{
     InflightBlobBudget, map_port_error, parse_proto_digest, validate_sha256_function,
 };
+use crate::reapi_inline::{InlineHints, Inliner};
 
 /// `REAPI v2` `ActionCache` gRPC server backed by an [`ActionStore`].
 #[derive(Debug, Clone)]
@@ -28,7 +30,7 @@ pub struct ActionCacheService<C, A> {
     actions: Arc<A>,
     content: Arc<C>,
     budget: InflightBlobBudget,
-    message_limit: u64,
+    inliner: Inliner<C>,
     guard_pins: bool,
 }
 
@@ -41,11 +43,23 @@ impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
             .as_u64();
         Self {
             actions,
+            inliner: Inliner::new(
+                Arc::clone(&content),
+                budget.clone(),
+                message_limit,
+                Arc::new(SystemClock::new()),
+            ),
             content,
             budget,
-            message_limit,
             guard_pins: false,
         }
+    }
+
+    /// Overrides the [`Clock`] that bounds how long a lookup waits for the bytes it inlines.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.inliner = self.inliner.with_clock(clock);
+        self
     }
 
     /// Refuses client updates for actions pinned to a worker rootfs: only a worker of that rootfs
@@ -55,8 +69,8 @@ impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
         self
     }
 
-    pub(crate) const fn with_message_limit(mut self, limit: u64) -> Self {
-        self.message_limit = limit;
+    pub(crate) fn with_message_limit(mut self, limit: u64) -> Self {
+        self.inliner = self.inliner.with_message_limit(limit);
         self
     }
 
@@ -99,25 +113,6 @@ pub(crate) async fn action_result_is_complete<C: ContentStore>(
     Ok(missing.is_empty())
 }
 
-fn apply_inline_hints(result: &mut ActionResult, req: &GetActionResultRequest) {
-    if !req.inline_stdout && result.stdout_digest.is_some() {
-        result.stdout_raw.clear();
-    }
-    if !req.inline_stderr && result.stderr_digest.is_some() {
-        result.stderr_raw.clear();
-    }
-    for file in &mut result.output_files {
-        if file.digest.is_some()
-            && !req
-                .inline_output_files
-                .iter()
-                .any(|path| path == &file.path)
-        {
-            file.contents.clear();
-        }
-    }
-}
-
 #[tonic::async_trait]
 impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
     async fn get_action_result(
@@ -140,7 +135,7 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         };
 
         let size = read.size();
-        if size > self.message_limit {
+        if size > self.inliner.message_limit() {
             return Err(Status::failed_precondition(
                 "cached action result exceeds the message size limit",
             ));
@@ -149,15 +144,23 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         let raw = read.collect().await.map_err(|err| map_port_error(&err))?;
         let mut result = ActionResult::decode(raw)
             .map_err(|err| Status::internal(format!("corrupt cached ActionResult: {err}")))?;
-        if !action_result_is_complete(self.content.as_ref(), &result)
-            .await
-            .map_err(|err| map_port_error(&err))?
-        {
+        // The bytes asked for are read while the result's blobs are checked, and the check covers
+        // every digest, those read included: a cached copy proves the bytes were once there.
+        let content = Arc::clone(&self.content);
+        let (complete, inlined) = self
+            .inliner
+            .fill(&mut result, &InlineHints::from(&req), |copy| async move {
+                action_result_is_complete(content.as_ref(), &copy).await
+            })
+            .await;
+        if !complete.map_err(|err| map_port_error(&err))? {
             return Err(Status::not_found(format!(
                 "incomplete action result for {digest}"
             )));
         }
-        apply_inline_hints(&mut result, &req);
+        if let Some(inlined) = inlined {
+            permit.merge(inlined);
+        }
         permit.shrink(size + framed_len(result.encoded_len() as u64));
         Ok(charged_unary(result, Some(permit)))
     }
@@ -402,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn get_and_update_roundtrip_and_handle_misses_and_invalid_digests() {
         let store = Arc::new(MemoryActionStore::new());
-        let content = Arc::new(gang_testkit::MemoryContentStore::new());
+        let content = Arc::new(gang_testkit::MemoryContentStore::new().with_small_blob_limit(1024));
         let svc = ActionCacheService::new(Arc::clone(&store), Arc::clone(&content), test_budget());
         let action_digest = Digest::from_bytes(b"action-1");
         let proto_digest = to_proto(&action_digest).expect("digest");
@@ -457,7 +460,8 @@ mod tests {
         assert_eq!(updated, result);
         assert!(store.contains(action_digest));
 
-        // Get without inline hints strips digest-backed raw fields; with hints preserves them.
+        // Get without inline hints strips digest-backed raw fields; with hints reads them from the
+        // store.
         let non_inlined = svc
             .get_action_result(Request::new(GetActionResultRequest {
                 instance_name: String::new(),

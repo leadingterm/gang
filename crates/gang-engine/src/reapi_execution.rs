@@ -48,7 +48,10 @@ use crate::actor::{ExecuteSpec, InlineActionPayload, OperationWatch, OperationWa
 use crate::controller::{ControllerExecuteError, ControllerHandle};
 use crate::handoff::HandOff;
 use crate::observer::{ENDUSER_ID, origin as build_origin};
-use crate::reapi_cas::{map_port_error, parse_proto_digest, validate_sha256_function};
+use crate::reapi_cas::{
+    InflightBlobBudget, map_port_error, parse_proto_digest, validate_sha256_function,
+};
+use crate::reapi_inline::{InlineHints, Inliner};
 use crate::worker_service::worker_failure_rpc_code;
 
 /// Default interval between keepalive `Operation` frames on an idle stream.
@@ -99,6 +102,7 @@ pub struct ExecutionService<C, A> {
     clock: Arc<dyn Clock>,
     handoff: Option<HandOff>,
     config: ExecutionServiceConfig,
+    inliner: Option<Inliner<C>>,
 }
 
 impl<C, A> std::fmt::Debug for ExecutionService<C, A> {
@@ -127,6 +131,7 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
             clock: Arc::new(SystemClock::new()),
             handoff: None,
             config,
+            inliner: None,
         }
     }
 
@@ -144,7 +149,24 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
     /// Overrides the [`Clock`] used for stream keepalive intervals (useful in tests).
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.inliner = self
+            .inliner
+            .map(|inliner| inliner.with_clock(Arc::clone(&clock)));
         self.clock = clock;
+        self
+    }
+
+    /// Fills the output bytes an `ExecuteRequest` asks to have inlined (`inline_stdout`,
+    /// `inline_stderr`, `inline_output_files`) into the results it answers with, reading them
+    /// from the content store as `ActionCacheService` does for `GetActionResult`.
+    #[must_use]
+    pub(crate) fn with_inline(mut self, budget: InflightBlobBudget, message_limit: u64) -> Self {
+        self.inliner = Some(Inliner::new(
+            Arc::clone(&self.content),
+            budget,
+            message_limit,
+            Arc::clone(&self.clock),
+        ));
         self
     }
 
@@ -743,7 +765,8 @@ fn build_operation(
     })
 }
 
-struct WatchStreamState {
+struct WatchStreamState<C> {
+    inline: Option<(Inliner<C>, InlineHints)>,
     watch: OperationWatch,
     clock: Arc<dyn Clock>,
     handoff: Option<HandOff>,
@@ -755,25 +778,41 @@ struct WatchStreamState {
     finished: bool,
 }
 
-impl WatchStreamState {
-    fn operation(&self, state: &OperationWatchState) -> Result<Operation, Status> {
-        build_operation(state, self.action_digest, self.service_domain.as_deref())
+impl<C: ContentStore> WatchStreamState<C> {
+    /// The operation `state` is, with the output bytes the request asked for in a finished
+    /// result.
+    async fn operation(&self, state: &OperationWatchState) -> Result<Operation, Status> {
+        let Some((inliner, hints)) = &self.inline else {
+            return build_operation(state, self.action_digest, self.service_domain.as_deref());
+        };
+        let Some(result) = state.result.as_ref().filter(|_| state.is_terminal()) else {
+            return build_operation(state, self.action_digest, self.service_domain.as_deref());
+        };
+        let mut filled = state.clone();
+        let mut result = result.clone();
+        // A result a worker just produced is not checked again: its blobs were uploaded for it.
+        let ((), held) = inliner.fill(&mut result, hints, |_| async {}).await;
+        filled.result = Some(result);
+        let operation =
+            build_operation(&filled, self.action_digest, self.service_domain.as_deref());
+        drop(held);
+        operation
     }
 
-    fn initial_item(&mut self) -> Result<Operation, Status> {
+    async fn initial_item(&mut self) -> Result<Operation, Status> {
         self.sent_initial = true;
         if should_release_on_handoff(self.handoff.as_ref(), &self.last_state.update) {
             self.finished = true;
             return Err(handoff_unavailable());
         }
         self.finished = self.last_state.is_terminal();
-        self.operation(&self.last_state)
+        self.operation(&self.last_state).await
     }
 
-    fn publish(&mut self, current: OperationWatchState) -> Result<Operation, Status> {
+    async fn publish(&mut self, current: OperationWatchState) -> Result<Operation, Status> {
         self.finished = current.is_terminal();
         self.last_state = current;
-        self.operation(&self.last_state)
+        self.operation(&self.last_state).await
     }
 }
 
@@ -785,15 +824,17 @@ fn should_release_on_handoff(handoff: Option<&HandOff>, update: &OperationUpdate
     handoff.is_some_and(HandOff::is_begun) && update.enters_queue()
 }
 
-fn operation_stream(
+fn operation_stream<C: ContentStore>(
     mut watch: OperationWatch,
     clock: Arc<dyn Clock>,
     handoff: Option<HandOff>,
     config: &ExecutionServiceConfig,
+    inline: Option<(Inliner<C>, InlineHints)>,
 ) -> BoxStream<'static, Result<Operation, Status>> {
     let initial_state = watch.borrow_and_update().clone();
     let action_digest = Some(watch.action_digest());
     let state = WatchStreamState {
+        inline,
         watch,
         clock,
         handoff,
@@ -810,7 +851,7 @@ fn operation_stream(
             return None;
         }
         if !state.sent_initial {
-            let item = state.initial_item();
+            let item = state.initial_item().await;
             return Some((item, state));
         }
 
@@ -821,7 +862,7 @@ fn operation_stream(
                     state.finished = true;
                     return Some((Err(handoff_unavailable()), state));
                 }
-                let item = state.publish(current);
+                let item = state.publish(current).await;
                 return Some((item, state));
             }
 
@@ -841,7 +882,7 @@ fn operation_stream(
                         return Some((Err(handoff_unavailable()), state));
                     }
                     if current != state.last_state {
-                        let item = state.publish(current);
+                        let item = state.publish(current).await;
                         return Some((item, state));
                     }
                 }
@@ -851,19 +892,19 @@ fn operation_stream(
                             state.finished = true;
                             return Some((Err(handoff_unavailable()), state));
                         }
-                        let item = state.publish(next_state);
+                        let item = state.publish(next_state).await;
                         return Some((item, state));
                     }
                     state.finished = true;
                     let current = state.watch.current();
                     if current.is_terminal() && current != state.last_state {
-                        let item = state.operation(&current);
+                        let item = state.operation(&current).await;
                         return Some((item, state));
                     }
                     return Some((Err(Status::unavailable("controller actor closed")), state));
                 }
                 () = state.clock.sleep(state.keepalive_interval) => {
-                    let item = state.operation(&state.last_state);
+                    let item = state.operation(&state.last_state).await;
                     return Some((item, state));
                 }
             }
@@ -898,14 +939,23 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
                     "corrupt cached ActionResult for {action_digest}: {err}"
                 ))
             })?;
-            if crate::reapi_ac::action_result_is_complete(self.content.as_ref(), &action_result)
-                .await
-                .map_err(|err| map_port_error(&err))?
-            {
+            let mut action_result = action_result;
+            let hints = InlineHints::from(&req);
+            let content = Arc::clone(&self.content);
+            let check = |copy: ActionResult| async move {
+                crate::reapi_ac::action_result_is_complete(content.as_ref(), &copy).await
+            };
+            let (complete, held) = match &self.inliner {
+                Some(inliner) => inliner.fill(&mut action_result, &hints, check).await,
+                None => (check(action_result.clone()).await, None),
+            };
+            if complete.map_err(|err| map_port_error(&err))? {
                 let operation = build_cache_hit_operation(&op_name, action_digest, action_result)?;
-                return Ok(Response::new(Box::pin(stream::once(std::future::ready(
-                    Ok(operation),
-                )))));
+                // The reservation for the inlined bytes is held until the response is yielded.
+                return Ok(Response::new(Box::pin(stream::once(async move {
+                    drop(held);
+                    Ok(operation)
+                }))));
             }
         }
 
@@ -964,6 +1014,9 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             Arc::clone(&self.clock),
             self.handoff.clone(),
             &self.config,
+            self.inliner
+                .clone()
+                .map(|inliner| (inliner, InlineHints::from(&req))),
         );
         Ok(Response::new(stream))
     }
@@ -984,11 +1037,12 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             return Err(Status::not_found(format!("operation {op_name} not found")));
         };
 
-        let stream = operation_stream(
+        let stream = operation_stream::<C>(
             watch,
             Arc::clone(&self.clock),
             self.handoff.clone(),
             &self.config,
+            None,
         );
         Ok(Response::new(stream))
     }
@@ -1296,7 +1350,7 @@ mod tests {
             LearnedSlot::empty(),
             runtime,
         );
-        let content = Arc::new(MemoryContentStore::new());
+        let content = Arc::new(MemoryContentStore::new().with_small_blob_limit(256 * 1024));
         let actions = Arc::new(MemoryActionStore::new());
         let execution = ExecutionService::new(
             controller.clone(),
@@ -1313,7 +1367,11 @@ mod tests {
                     .service_domain,
             },
         )
-        .with_clock(Arc::clone(clock) as Arc<dyn gang_clock::Clock>);
+        .with_clock(Arc::clone(clock) as Arc<dyn gang_clock::Clock>)
+        .with_inline(
+            crate::InflightBlobBudget::new(gang_types::NonZeroBytes::mib(16)),
+            4 * 1024 * 1024,
+        );
         let operations = execution.operations_service();
         TestHarness {
             controller,
@@ -1814,6 +1872,141 @@ mod tests {
             worker.outbound.try_recv().is_err(),
             "AC hit must not dispatch to workers"
         );
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+    }
+
+    /// A cached result whose file, stdout and stderr are in the store, and what a client may ask.
+    fn stored_outputs(h: &TestHarness) -> ActionResult {
+        let file = h
+            .content
+            .insert(RawBytes::from_static(b"deps of the object"));
+        let stdout = h.content.insert(RawBytes::from_static(b"compiler output"));
+        ActionResult {
+            output_files: vec![OutputFile {
+                path: "out/object.d".to_owned(),
+                digest: Some(to_proto(&file).expect("digest")),
+                ..Default::default()
+            }],
+            stdout_digest: Some(to_proto(&stdout).expect("digest")),
+            ..Default::default()
+        }
+    }
+
+    fn asking(digest: Digest, stdout: bool, files: &[&str]) -> Request<ExecuteRequest> {
+        Request::new(ExecuteRequest {
+            action_digest: Some(to_proto(&digest).expect("digest")),
+            inline_stdout: stdout,
+            inline_output_files: files.iter().map(|path| (*path).to_owned()).collect(),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cache_hit_carries_the_output_bytes_the_request_asked_for() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let (action_digest, _) =
+            store_action_and_command(&h.content, &["compile"], "x86-64", None, false);
+        let stored = stored_outputs(&h);
+        h.actions.insert(action_digest, stored.encode_to_vec());
+
+        let mut asked = h
+            .execution
+            .execute(asking(action_digest, true, &["out/object.d"]))
+            .await
+            .expect("hit")
+            .into_inner();
+        let result = decode_response(&asked.next().await.expect("op").expect("ok"))
+            .result
+            .expect("result");
+        let mut plain = h
+            .execution
+            .execute(asking(action_digest, false, &[]))
+            .await
+            .expect("hit")
+            .into_inner();
+        let unasked = decode_response(&plain.next().await.expect("op").expect("ok"))
+            .result
+            .expect("result");
+
+        assert_eq!(
+            result.output_files[0].contents,
+            RawBytes::from_static(b"deps of the object")
+        );
+        assert_eq!(result.stdout_raw, RawBytes::from_static(b"compiler output"));
+        assert_eq!(result.output_files[0].digest, stored.output_files[0].digest);
+        assert_eq!(
+            unasked, stored,
+            "the same hit without the hints is the stored result"
+        );
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_completed_execution_carries_the_output_bytes_only_to_the_client_that_asked() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let mut worker = h
+            .controller
+            .register_worker(worker_reg("i-inline", 14))
+            .await
+            .expect("register");
+        let (digest, _) = store_action_and_command(&h.content, &["compile"], "x86-64", None, false);
+        let produced = stored_outputs(&h);
+        let mut asker = h
+            .execution
+            .execute(asking(digest, true, &["out/object.d"]))
+            .await
+            .expect("asker")
+            .into_inner();
+        let name = asker.next().await.expect("queued").expect("ok").name;
+        let mut other = h
+            .execution
+            .execute(asking(digest, false, &[]))
+            .await
+            .expect("other")
+            .into_inner();
+        other.next().await.expect("joined").expect("ok");
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected Assign");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt");
+        h.controller
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+
+        complete_with(&h, worker.key, &attempt_id, produced.clone()).await;
+
+        let asked = decode_response(drain_to_end(&mut asker).await.last().expect("done"))
+            .result
+            .expect("result");
+        let unasked = decode_response(drain_to_end(&mut other).await.last().expect("done"))
+            .result
+            .expect("result");
+        assert_eq!(
+            asked.output_files[0].contents,
+            RawBytes::from_static(b"deps of the object")
+        );
+        assert_eq!(asked.stdout_raw, RawBytes::from_static(b"compiler output"));
+        assert_eq!(
+            unasked, produced,
+            "a client that did not ask gets the digests only"
+        );
+        let replayed = terminal_replays(&h, &name, digest)
+            .await
+            .result
+            .expect("result");
+        assert_eq!(replayed, produced, "a WaitExecution has no hints to honour");
 
         h.controller.shutdown().await.expect("shutdown");
         h.task.await.expect("actor joined");
@@ -2546,6 +2739,16 @@ mod tests {
 
     /// Reports an accepted attempt executed and completed successfully.
     async fn complete_ok(h: &TestHarness, worker: gang_scheduler::WorkerKey, attempt: &AttemptId) {
+        complete_with(h, worker, attempt, ActionResult::default()).await;
+    }
+
+    /// Reports an accepted attempt executed and completed successfully with `result`.
+    async fn complete_with(
+        h: &TestHarness,
+        worker: gang_scheduler::WorkerKey,
+        attempt: &AttemptId,
+        result: ActionResult,
+    ) {
         h.controller
             .worker_event(worker, executed(attempt, Termination::Exited))
             .await
@@ -2559,7 +2762,7 @@ mod tests {
                     execution_timestamps: None,
                 }),
                 CompletionPayload {
-                    result: Some(ActionResult::default()),
+                    result: Some(result),
                     exit_code: 0,
                     error: false,
                     ..CompletionPayload::default()

@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
@@ -14,6 +14,7 @@ use gang_spi::{
 };
 use gang_types::Digest;
 use parking_lot::{Mutex, RwLock};
+use tokio::sync::watch;
 
 use crate::TestResult;
 
@@ -72,6 +73,9 @@ struct ContentState {
     blobs: RwLock<HashMap<Digest, Bytes>>,
     usage: Mutex<Option<EngineStore>>,
     faults: Mutex<ContentFaults>,
+    small_blob_limit: AtomicU64,
+    /// While set, a read waits until the held gate opens.
+    read_gate: Mutex<Option<watch::Receiver<bool>>>,
     find_missing_calls: AtomicUsize,
     read_calls: AtomicUsize,
     write_calls: AtomicUsize,
@@ -115,6 +119,29 @@ impl MemoryContentStore {
             budget,
             evicted,
         }
+    }
+
+    /// Sets the value [`ContentStore::small_blob_limit`] reports: the largest blob this store says
+    /// it serves from memory.
+    #[must_use]
+    pub fn with_small_blob_limit(self, limit: u64) -> Self {
+        self.state.small_blob_limit.store(limit, Ordering::Relaxed);
+        self
+    }
+
+    /// Makes every read wait until the returned [`ReadHold`] is released or dropped, as a store
+    /// that is slow to answer does. Reads that arrive are counted by [`Self::read_calls`] at once.
+    #[must_use]
+    pub fn hold_reads(&self) -> ReadHold {
+        let (gate, held) = watch::channel(false);
+        *self.state.read_gate.lock() = Some(held);
+        ReadHold { gate }
+    }
+
+    /// Stores `bytes` under `digest` without checking that they hash to it, as a store that
+    /// serves wrong bytes would.
+    pub fn plant(&self, digest: Digest, bytes: impl Into<Bytes>) {
+        self.state.blobs.write().insert(digest, bytes.into());
     }
 
     /// Inserts `bytes` directly under its SHA-256 [`Digest`] and returns that digest.
@@ -263,7 +290,24 @@ impl MemoryContentStore {
     }
 }
 
+/// Holds the reads of a [`MemoryContentStore`] until [`ReadHold::release`] or drop.
+#[derive(Debug)]
+pub struct ReadHold {
+    gate: watch::Sender<bool>,
+}
+
+impl ReadHold {
+    /// Lets the held reads, and every later one, proceed.
+    pub fn release(self) {
+        self.gate.send_replace(true);
+    }
+}
+
 impl ContentStore for MemoryContentStore {
+    fn small_blob_limit(&self) -> u64 {
+        self.state.small_blob_limit.load(Ordering::Relaxed)
+    }
+
     async fn find_missing(
         &self,
         digests: &[Digest],
@@ -289,6 +333,11 @@ impl ContentStore for MemoryContentStore {
         range: ByteRange,
     ) -> Result<Option<BlobStream>, PortError> {
         self.state.read_calls.fetch_add(1, Ordering::Relaxed);
+        let gate = self.state.read_gate.lock().clone();
+        if let Some(mut open) = gate {
+            // A dropped hold opens the gate too: the wait ends in an error then.
+            let _ = open.wait_for(|open| *open).await;
+        }
         self.state.faults.lock().read.take()?;
         if digest.is_empty() {
             if range.offset > 0 {

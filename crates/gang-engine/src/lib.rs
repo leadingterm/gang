@@ -28,6 +28,7 @@ mod reapi_bytestream;
 mod reapi_capabilities;
 mod reapi_cas;
 mod reapi_execution;
+mod reapi_inline;
 mod refusals;
 mod retention;
 mod serve;
