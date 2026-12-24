@@ -46,7 +46,7 @@ pub use scratch::{
     AttemptQuota, AttemptReservation, LiveScratchUsage, ScratchCharge, ScratchLedger, ScratchUsage,
     StoreCharge, StoreQuota, StoreScratchUsage,
 };
-pub use small_blobs::{SmallBlobCache, SmallBlobStats};
+pub use small_blobs::{SmallBlobCache, SmallBlobEvent};
 pub use stats::CasStats;
 pub use tiered::{
     FetchOutcome, OwnedInput, RELAYED_READS_PER_ATTEMPT, ReadStats, SharedPortError, Tiered,
