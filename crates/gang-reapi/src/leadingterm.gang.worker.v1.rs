@@ -281,6 +281,13 @@ pub struct InputFetchStats {
     /// Logical size of the relayed reads.
     #[prost(uint64, tag = "8")]
     pub relayed_bytes: u64,
+    /// Levels of the input directory tree the attempt had to fetch blobs for. A level is read after
+    /// the one above it, so each costs at least one round trip.
+    #[prost(uint64, tag = "9")]
+    pub tree_levels: u64,
+    /// Time the attempt waited for those levels, in microseconds.
+    #[prost(uint64, tag = "10")]
+    pub tree_wait_micros: u64,
 }
 impl ::prost::Name for InputFetchStats {
     const NAME: &'static str = "InputFetchStats";

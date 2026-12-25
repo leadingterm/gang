@@ -279,15 +279,32 @@ impl<A: ActionStore> ActionStore for WorkerActionStore<A> {
     }
 }
 
-/// Counts what became of every read asked of the controller as `gang.worker.relay.reads`, by
-/// `result`: `served`, `missed`, `failed` or `overtaken`. A counter, so each export interval carries
-/// the reads of that interval and the metric sums.
-fn relay_reads(meter: &Meter) -> impl Fn(RelayResult) + Send + Sync + 'static {
+/// Reports the reads of small blobs. `gang.worker.relay.reads` counts those asked of the
+/// controller by `result`: `served`, `missed` (the controller lacked the blob), `failed` (refusal,
+/// error, wrong bytes) or `overtaken` (S3 answered first); a counter, so each export interval
+/// carries the reads of that interval and the metric sums. `gang.worker.read.duration` times every
+/// small read by the same `result`, and `direct` for one read from S3 without asking the
+/// controller: the seconds from the start of the read until its caller had the blob's stream.
+fn small_reads(meter: &Meter) -> impl Fn(RelayResult, Duration) + Send + Sync + 'static {
     let reads = meter
         .u64_counter("gang.worker.relay.reads")
         .with_description("Blob reads asked of the controller before S3, by what became of them.")
         .build();
-    move |result| reads.add(1, &[KeyValue::new("result", result.name())])
+    let durations = meter
+        .f64_histogram("gang.worker.read.duration")
+        .with_unit("s")
+        .with_description("Seconds a small blob read took, by what became of it.")
+        .with_boundaries(vec![
+            0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.1, 0.25, 1.0,
+        ])
+        .build();
+    move |result, elapsed| {
+        let attributes = [KeyValue::new("result", result.name())];
+        if result != RelayResult::Direct {
+            reads.add(1, &attributes);
+        }
+        durations.record(elapsed.as_secs_f64(), &attributes);
+    }
 }
 
 /// Keeps the relay in step with the session: the controller that registered sets the limit, and
@@ -714,7 +731,7 @@ where
                     self.spec.instance_name.clone(),
                     Arc::new(self.clock.clone()),
                 )
-                .observing(relay_reads(&opentelemetry::global::meter(
+                .observing(small_reads(&opentelemetry::global::meter(
                     "gang.worker.relay",
                 ))),
             )
@@ -765,7 +782,12 @@ where
         let runtime = Arc::new(WorkerRuntime {
             spec: self.spec.clone(),
             clock: self.clock.clone(),
-            tiered: Tiered::with_relay(self.disk_cas.clone(), slow_content, relay.clone()),
+            tiered: Tiered::with_clock(
+                self.disk_cas.clone(),
+                slow_content,
+                relay.clone(),
+                Arc::new(self.clock.clone()),
+            ),
             action_store,
             tree_cache: self.tree_cache.clone(),
             dir_cache: self.dir_cache.clone(),
@@ -1783,6 +1805,8 @@ fn record_reads(stats: &mut proto::InputFetchStats, reads: ReadStats) {
     stats.remote_bytes = reads.remote_bytes;
     stats.relayed_blobs = reads.relayed_blobs;
     stats.relayed_bytes = reads.relayed_bytes;
+    stats.tree_levels = reads.tree_levels;
+    stats.tree_wait_micros = u64::try_from(reads.tree_wait.as_micros()).unwrap_or(u64::MAX);
 }
 
 fn remote_tree_source<C, A, K>(runtime: &WorkerRuntime<C, A, K>) -> Option<RemoteTreeSource> {
@@ -4809,32 +4833,52 @@ pub(crate) mod tests {
     }
 
     /// `CloudWatch` sums what a counter exports: each interval must carry that interval's reads and
-    /// say it is a counter, not a running total marked as a gauge.
+    /// say it is a counter, not a running total marked as a gauge. Every small read is timed, by
+    /// the same `result` plus `direct`, which the counter of reads asked of the controller leaves
+    /// out.
     #[test]
-    fn relay_reads_export_the_reads_of_each_interval_as_a_counter() {
+    fn small_reads_export_the_reads_of_each_interval_and_how_long_each_took() {
         use crate::emf::{Exported, Series};
 
         let exported = Exported::new();
-        let observe = relay_reads(&exported.meter("gang.worker.relay"));
+        let observe = small_reads(&exported.meter("gang.worker.relay"));
 
-        for result in [
-            RelayResult::Served,
-            RelayResult::Served,
-            RelayResult::Served,
-            RelayResult::Overtaken,
+        for (result, millis) in [
+            (RelayResult::Served, 2),
+            (RelayResult::Served, 4),
+            (RelayResult::Served, 6),
+            (RelayResult::Overtaken, 35),
+            (RelayResult::Direct, 26),
         ] {
-            observe(result);
+            observe(result, Duration::from_millis(millis));
         }
+        let first = exported.flush();
         assert_eq!(
-            exported.series("gang.worker.relay.reads"),
+            first.series("gang.worker.relay.reads"),
             [
                 Series::new("overtaken", "counter", 1),
                 Series::new("served", "counter", 3),
-            ]
+            ],
+            "a read that asked nobody is not a read asked of the controller"
+        );
+        let durations = first.histogram("gang.worker.read.duration");
+        let counted: Vec<(&str, u64)> = durations
+            .iter()
+            .map(|(result, count, _)| (result.as_str(), *count))
+            .collect();
+        assert_eq!(
+            counted,
+            [("direct", 1), ("overtaken", 1), ("served", 3)],
+            "every small read is timed"
+        );
+        let served = durations[2].2;
+        assert!(
+            (served - 0.012).abs() < 1e-9,
+            "the three served reads took 12 ms together, not {served} s"
         );
 
-        observe(RelayResult::Served);
-        observe(RelayResult::Failed);
+        observe(RelayResult::Served, Duration::from_millis(1));
+        observe(RelayResult::Failed, Duration::from_millis(30));
         assert_eq!(
             exported.series("gang.worker.relay.reads"),
             [
@@ -4843,6 +4887,22 @@ pub(crate) mod tests {
             ],
             "the second interval carries its own reads, not the running total"
         );
+    }
+
+    #[test]
+    fn the_tree_levels_and_wait_of_an_attempt_reach_its_report_in_microseconds() {
+        let mut stats = proto::InputFetchStats::default();
+
+        record_reads(
+            &mut stats,
+            ReadStats {
+                tree_levels: 8,
+                tree_wait: Duration::from_micros(93_500),
+                ..ReadStats::default()
+            },
+        );
+
+        assert_eq!((stats.tree_levels, stats.tree_wait_micros), (8, 93_500));
     }
 
     /// The limit in force follows the session: the controller that registered sets it, and between

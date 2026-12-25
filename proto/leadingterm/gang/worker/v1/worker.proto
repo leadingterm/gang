@@ -152,6 +152,11 @@ message InputFetchStats {
   uint64 relayed_blobs = 7;
   // Logical size of the relayed reads.
   uint64 relayed_bytes = 8;
+  // Levels of the input directory tree the attempt had to fetch blobs for. A level is read after
+  // the one above it, so each costs at least one round trip.
+  uint64 tree_levels = 9;
+  // Time the attempt waited for those levels, in microseconds.
+  uint64 tree_wait_micros = 10;
 }
 
 // Periodic worker liveness message carrying cache statistics and memory capacity.
