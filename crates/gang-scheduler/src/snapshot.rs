@@ -345,6 +345,7 @@ mod tests {
                     memory: Bytes::gib(2),
                     disk: Bytes::gib(1),
                 },
+                expected_cpu_millicores: 2_000,
                 learned_reservation: None,
                 initial_watchers: 1,
             },

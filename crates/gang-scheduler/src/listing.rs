@@ -295,6 +295,7 @@ mod tests {
                     memory: Bytes::gib(1),
                     disk: Bytes::gib(1),
                 },
+                expected_cpu_millicores: 1_000,
                 learned_reservation: Some(ActionResources {
                     cpu_millicores: 2_000,
                     memory: Bytes::gib(4),

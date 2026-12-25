@@ -79,6 +79,18 @@ pub struct FittedPlan {
     pub cpu_before_memory_fit: u64,
     /// Pre-fit learned reservation exposed when `desired` CPU or memory exceeded `reservation`.
     pub learned_reservation: Option<ActionResources>,
+    /// The CPU the attempt is expected to use, in millicores: the learned demand, never above the
+    /// reservation, and the reservation itself when nothing has measured the action.
+    pub expected_cpu_millicores: u64,
+}
+
+/// Learned or cold-start resources and optional CPU demand passed into [`fit_reservation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LearnedDemand {
+    /// Desired reservation before fitting: measured demand plus headroom, or cold-start defaults.
+    pub resources: ActionResources,
+    /// Measured CPU demand before headroom; `None` while nothing has measured it.
+    pub cpu_demand: Option<u64>,
 }
 
 /// A learned or cold-start reservation with the measured memory demand it was shaped from.
@@ -86,6 +98,8 @@ pub struct FittedPlan {
 pub(crate) struct LearnedReservation {
     /// Reservation before fitting: measured demand plus headroom, or cold-start defaults.
     pub(crate) resources: ActionResources,
+    /// The CPU the key's attempts use, before headroom; `None` while nothing has measured it.
+    pub(crate) cpu_demand: Option<u64>,
     /// Measured memory demand before headroom; zero when unmeasured.
     pub(crate) memory_demand: MemoryDemand,
 }
@@ -422,6 +436,7 @@ pub(crate) fn lookup_history_keys(
     bounds: LearnedBounds,
 ) -> LearnedReservation {
     let mut cpu = None;
+    let mut cpu_demand = None;
     let mut memory_kb = 0;
     let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
@@ -437,6 +452,7 @@ pub(crate) fn lookup_history_keys(
         let shaped = sketch.shape(&entry, live);
         if cpu.is_none() {
             cpu = shaped.cpu_count;
+            cpu_demand = shaped.cpu_demand;
         }
         if memory_kb == 0 {
             memory_kb = shaped
@@ -457,9 +473,11 @@ pub(crate) fn lookup_history_keys(
         cpu = sketch
             .sibling_cpu(target, mnemonic, now_s)
             .map(|cpu| cpu.min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX)));
+        cpu_demand = cpu;
     }
     LearnedReservation {
         resources: with_cold_defaults((cpu, memory_kb, disk_kb), cold_start, bounds.floors),
+        cpu_demand,
         memory_demand,
     }
 }
@@ -517,12 +535,12 @@ pub fn fit_reservation(
     admitted: FleetSet,
     selectors: &BTreeMap<String, String>,
     floors: ClientFloors,
-    learned: ActionResources,
+    learned: LearnedDemand,
     min_memory: MinReservation,
     min_disk: DiskMinReservation,
 ) -> Result<FittedPlan, Refusal> {
     let eligible = filter_eligible_fleets(catalog, admitted, floors)?;
-    let mut desired = compute_desired(learned, floors, min_memory, min_disk);
+    let mut desired = compute_desired(learned.resources, floors, min_memory, min_disk);
     let fit_mem_kb = clamp_memory_to_largest(catalog, eligible, desired.memory.get() / 1024);
     desired.memory = Bytes::kib(fit_mem_kb);
     let fit_disk_kb =
@@ -575,12 +593,18 @@ pub fn fit_reservation(
         || desired.memory > reservation.memory)
         .then_some(desired);
 
+    let expected_cpu_millicores = learned
+        .cpu_demand
+        .map_or(reservation.cpu_millicores, |demand| {
+            demand.min(reservation.cpu_millicores)
+        });
     Ok(FittedPlan {
         fleet: fit.fleet,
         reservation,
         desired,
         cpu_before_memory_fit,
         learned_reservation,
+        expected_cpu_millicores,
     })
 }
 
@@ -1435,7 +1459,10 @@ mod tests {
             admitted,
             &BTreeMap::new(),
             ClientFloors::default(),
-            known,
+            LearnedDemand {
+                resources: known,
+                cpu_demand: None,
+            },
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1529,10 +1556,13 @@ mod tests {
                 memory_kb: Some(2 * 1024 * 1024),
                 disk_kb: None,
             },
-            ActionResources {
-                cpu_millicores: 1_500,
-                memory: Bytes::gib(40),
-                disk: Bytes::gib(1),
+            LearnedDemand {
+                resources: ActionResources {
+                    cpu_millicores: 1_500,
+                    memory: Bytes::gib(40),
+                    disk: Bytes::gib(1),
+                },
+                cpu_demand: None,
             },
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
@@ -1563,10 +1593,13 @@ mod tests {
             capped_admitted,
             &BTreeMap::new(),
             ClientFloors::default(),
-            ActionResources {
-                cpu_millicores: 1_500,
-                memory: Bytes::gib(10),
-                disk: Bytes::mib(512), // raised to 1 GiB minimum
+            LearnedDemand {
+                resources: ActionResources {
+                    cpu_millicores: 1_500,
+                    memory: Bytes::gib(10),
+                    disk: Bytes::mib(512), // raised to 1 GiB minimum
+                },
+                cpu_demand: None,
             },
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
@@ -1592,7 +1625,7 @@ mod tests {
                 memory_kb: Some(20 * 1024 * 1024),
                 disk_kb: None,
             },
-            ActionResources::default(),
+            LearnedDemand::default(),
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )

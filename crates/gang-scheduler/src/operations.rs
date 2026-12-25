@@ -300,6 +300,9 @@ pub struct NewOperation {
     pub has_explicit_cpu_floor: bool,
     /// Fitted resource reservation for this operation.
     pub reservation: ActionResources,
+    /// The CPU an attempt is expected to use, in millicores; see
+    /// [`FittedPlan::expected_cpu_millicores`](crate::FittedPlan::expected_cpu_millicores).
+    pub expected_cpu_millicores: u64,
     /// Pre-fit learned resource reservation, if different from `reservation`.
     pub learned_reservation: Option<ActionResources>,
     /// Initial active watcher count (normally `1` for `Execute`).
@@ -419,6 +422,8 @@ pub struct Operation {
     pub seq: u64,
     /// Current resource reservation.
     pub reservation: ActionResources,
+    /// The CPU an attempt is expected to use, in millicores.
+    pub expected_cpu_millicores: u64,
     /// Initial learned reservation snapshot prior to fitting.
     pub learned_reservation: Option<ActionResources>,
     /// When none of the candidate fleets first stopped serving this queued operation's rootfs.
@@ -706,6 +711,7 @@ impl Operations {
             cpu_weight,
             seq,
             reservation: spec.reservation,
+            expected_cpu_millicores: spec.expected_cpu_millicores,
             learned_reservation: spec.learned_reservation,
             unserved_since: None,
             stage: OperationStage::Queued,
@@ -1284,6 +1290,7 @@ mod tests {
             priority,
             has_explicit_cpu_floor: false,
             reservation: ActionResources::default(),
+            expected_cpu_millicores: 0,
             learned_reservation: None,
             initial_watchers: 1,
         }

@@ -196,6 +196,9 @@ pub enum WorkerEvent {
         memory_capacity: Option<Bytes>,
         /// Most recent sampled CPU load.
         load: Option<crate::workers::WorkerLoadSnapshot>,
+        /// What each running attempt used over its last five samples, or `None` from a worker
+        /// that does not list them.
+        attempt_cpu: Option<Vec<crate::workers::AttemptCpuReport>>,
         /// Material live usage increases for active attempts.
         inflight: Vec<crate::attempts::AttemptUsageUpdate>,
     },
@@ -508,13 +511,15 @@ impl Scheduler {
             ..learned.resources
         };
         let demand = learned.memory_demand;
+        let cpu_demand = learned.cpu_demand;
         if when == Refit::IfRequestChanged
             && requested == profile.requested
+            && cpu_demand == profile.cpu_demand
             && demand == profile.memory_demand
         {
             return None;
         }
-        Some(self.refit(operation, requested, demand))
+        Some(self.refit(operation, requested, cpu_demand, demand))
     }
 
     /// Sets a live operation's candidates from its admitted fleets ([`candidate_fleets`]) and
@@ -528,6 +533,7 @@ impl Scheduler {
         &mut self,
         operation: OperationKey,
         requested: ActionResources,
+        cpu_demand: Option<u64>,
         demand: MemoryDemand,
     ) -> FleetSet {
         let admitted = self.fitted_fleets(operation);
@@ -538,7 +544,7 @@ impl Scheduler {
         else {
             return FleetSet::EMPTY;
         };
-        let before = (op.candidates, op.reservation);
+        let before = (op.candidates, op.reservation, op.expected_cpu_millicores);
         let catalog = self.capacity.current();
         let holding = crate::fitting::candidate_fleets(
             catalog,
@@ -553,7 +559,10 @@ impl Scheduler {
                 fleets,
                 &BTreeMap::new(),
                 profile.floors,
-                requested,
+                crate::fitting::LearnedDemand {
+                    resources: requested,
+                    cpu_demand,
+                },
                 self.policy.actions.memory.min_reservation,
                 self.policy.actions.disk.min_reservation,
             )
@@ -569,10 +578,11 @@ impl Scheduler {
             .set_candidates(operation, candidates, &mut self.queue);
         if let Some(profile) = self.profiles.get_mut(&operation) {
             profile.requested = requested;
+            profile.cpu_demand = cpu_demand;
             profile.memory_demand = demand;
         }
         self.apply_live_fit(operation, fit);
-        if before == (candidates, fit.reservation) {
+        if before == (candidates, fit.reservation, fit.expected_cpu_millicores) {
             return FleetSet::EMPTY;
         }
         let mut opened = before.0;
@@ -585,7 +595,9 @@ impl Scheduler {
     /// worker by it, so a smaller head is not delayed past its new fit by leases granted earlier.
     fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
         if let Some(op) = self.operations.get_mut(operation) {
-            if op.reservation != fit.reservation {
+            if op.reservation != fit.reservation
+                || op.expected_cpu_millicores != fit.expected_cpu_millicores
+            {
                 self.queue.void_block(operation, op);
                 self.queue
                     .reproject_backfill(QueueKey::new(op.priority, op.seq, operation));
@@ -593,6 +605,7 @@ impl Scheduler {
             op.reservation = fit.reservation;
             op.cpu_weight =
                 crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
+            op.expected_cpu_millicores = fit.expected_cpu_millicores;
             op.learned_reservation = fit.learned_reservation;
         }
         if let Some(profile) = self.profiles.get_mut(&operation) {
@@ -1071,6 +1084,7 @@ impl Scheduler {
                 cache,
                 memory_capacity,
                 load,
+                attempt_cpu,
                 inflight,
             } => {
                 let mut cooled = false;
@@ -1078,7 +1092,17 @@ impl Scheduler {
                 if let Some(load) = load
                     && let Some(entry) = self.workers.get_mut(worker)
                 {
-                    cooled = entry.accept_load(load);
+                    let measured: Option<Vec<(u64, u64, bool)>> = attempt_cpu.map(|reports| {
+                        reports
+                            .iter()
+                            .filter_map(|report| {
+                                let assign_seq =
+                                    self.attempts.assign_seq_on(&report.attempt_id, worker)?;
+                                Some((assign_seq, report.millicores, report.starved))
+                            })
+                            .collect()
+                    });
+                    cooled = entry.accept_load(load, measured.as_deref());
                 } else if let Some(entry) = self.workers.get_mut(worker) {
                     entry.live_load = None;
                 }
@@ -1834,7 +1858,7 @@ impl Scheduler {
                     cause: if preempted {
                         RequeueCause::BackfillPreempted
                     } else {
-                        RequeueCause::Decline
+                        RequeueCause::Decline(reason)
                     },
                 });
                 out.push(Effect::NotifyWatchers {
@@ -2561,6 +2585,7 @@ const fn fallback_profile() -> ActionProfile {
             memory: Bytes::new(0),
             disk: Bytes::new(0),
         },
+        cpu_demand: None,
         cpu_before_memory_fit: 0,
         fitted_fleet: 0,
         matching: FleetSet::EMPTY,
@@ -3148,6 +3173,7 @@ mod tests {
                 cpu_millicores: 0,
                 memory,
             }],
+            attempt_cpu: None,
         };
         sched.on_worker(now(4), worker, keepalive(Bytes::gib(6)), &mut out);
         let marker = ActionResources::default();
@@ -3776,6 +3802,7 @@ mod tests {
                         cpu_millicores: 6_000,
                         memory: Bytes::new(512 * 1024 * 1024),
                     }],
+                    attempt_cpu: None,
                 },
                 &mut out,
             );
@@ -3844,6 +3871,7 @@ mod tests {
                         cpu_millicores,
                         memory: Bytes::new(512 * 1024 * 1024),
                     }],
+                    attempt_cpu: None,
                 },
                 &mut out,
             );
@@ -3926,6 +3954,7 @@ mod tests {
                     cpu_millicores,
                     memory,
                 }],
+                attempt_cpu: None,
             },
             &mut Effects::new(),
         );
@@ -4469,6 +4498,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refit_propagates_expected_cpu_only_change_and_voids_block() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let key = crate::sketch::SketchKey::for_attempt(Some("//app:cpu"), Some("Rustc"), "");
+        // Seed high CPU history so expected_cpu starts high under an 8 core explicit floor
+        // (Background tier stays elastic so expected_cpu drives placement).
+        assert!(sched.learned.histories_mut().resource_mut().observe(
+            key.clone(),
+            &crate::sketch::Observation {
+                cpu_millicores: Some(4_000),
+                peak_memory_kb: 1024 * 1024,
+                now_s: 1,
+                ..crate::sketch::Observation::default()
+            },
+            &mut crate::sketch::OperationPeaks::default(),
+        ));
+        let mut request = exec_req("operations/cpu-refit", b"operations/cpu-refit", 10);
+        request.target = Some(TargetLabel::try_new("//app:cpu").expect("target"));
+        request.mnemonic = Some(Mnemonic::try_new("Rustc").expect("mnemonic"));
+        request
+            .platform_properties
+            .insert(property::CPU_MILLICORES.to_owned(), "8000".to_owned());
+        let op_key = sched
+            .execute(now(1), request, &mut Effects::new())
+            .expect("admitted");
+        let before = sched.operations().get(op_key).expect("op");
+        let entry = QueueKey::new(before.priority, before.seq, op_key);
+        let res_before = before.reservation;
+        let expected_before = before.expected_cpu_millicores;
+        assert_eq!(res_before.cpu_millicores, 8_000);
+        assert!(expected_before >= 4_000);
+
+        // Give the op a pending block so we can verify void_block runs.
+        sched.queue.record_block(
+            &mut sched.operations,
+            entry,
+            None,
+            crate::pending::Block::CpuSaturation,
+            crate::pending::Coverage::All,
+        );
+        // Clear any prior unreasoned entries.
+        let _ = sched.queue.take_unreasoned();
+
+        // Replace history with lower CPU demand while keeping reservation held at the 8_000 floor.
+        let sketch = sched.learned.histories_mut().resource_mut();
+        sketch.clear();
+        for second in 2..=6 {
+            assert!(sketch.observe(
+                key.clone(),
+                &crate::sketch::Observation {
+                    cpu_millicores: Some(1_000),
+                    peak_memory_kb: 1024 * 1024,
+                    now_s: second,
+                    ..crate::sketch::Observation::default()
+                },
+                &mut crate::sketch::OperationPeaks::default(),
+            ));
+        }
+        let opened = sched.refit_siblings_of(&key, now(6), None);
+        assert!(
+            !opened.is_empty(),
+            "expected_cpu change must trigger rescan"
+        );
+        let after = sched.operations().get(op_key).expect("op");
+        assert_eq!(after.reservation, res_before);
+        assert!(after.expected_cpu_millicores < expected_before);
+        assert_eq!(after.expected_cpu_millicores, 1_000);
+        assert!(
+            sched.queue.pending_block(after).is_none(),
+            "expected_cpu change must void the stale block reason"
+        );
+        assert!(sched.queue.take_unreasoned().contains(&op_key));
+    }
+
     /// Admits `name` at `second` for `target`, reserving `memory_gib` when given.
     fn admit_target(
         sched: &mut Scheduler,
@@ -4928,6 +5032,7 @@ mod tests {
                     cpu_millicores: 0,
                     memory: Bytes::gib(20),
                 }],
+                attempt_cpu: None,
             },
             &mut out,
         );
@@ -5109,6 +5214,7 @@ mod tests {
                     cpu_millicores: 15_000,
                     memory: Bytes::gib(6),
                 }],
+                attempt_cpu: None,
             },
             &mut out,
         );
@@ -5210,6 +5316,7 @@ mod tests {
                     cpu_millicores: 6_000,
                     memory: Bytes::gib(6),
                 }],
+                attempt_cpu: None,
             },
             &mut out,
         );
@@ -5290,7 +5397,9 @@ mod tests {
         sched.on_worker(
             now(3),
             worker,
-            WorkerEvent::Accept { attempt_id: first },
+            WorkerEvent::Accept {
+                attempt_id: first.clone(),
+            },
             &mut out,
         );
         out.clear();
@@ -5312,7 +5421,13 @@ mod tests {
             },
             &mut out,
         );
-        assert_eq!(requeue_causes(&out), [(queued, RequeueCause::Decline)]);
+        assert_eq!(
+            requeue_causes(&out),
+            [(
+                queued,
+                RequeueCause::Decline(crate::DeclineReason::CpuPressure)
+            )]
+        );
         let operation = sched.operations().get(queued).expect("queued");
         assert_eq!(operation.stage, OperationStage::Queued);
         assert_eq!(
@@ -5338,9 +5453,14 @@ mod tests {
                     cpu_saturated: false,
                     reclaimable_cpu_millicores: 5_800,
                     sample_seq: 1,
-                    observed_assign_seq: 1,
+                    unattributed_cpu_millicores: 0,
                     higher_tier_cpu: None,
                 }),
+                attempt_cpu: Some(vec![crate::workers::AttemptCpuReport {
+                    attempt_id: first,
+                    millicores: 1_000,
+                    starved: false,
+                }]),
             },
             &mut out,
         );
@@ -5379,13 +5499,15 @@ mod tests {
             }
             sched.execute(now(2), first, &mut out).expect("running");
             let (_, _, attempt_id, _) = extract_assign(&out).expect("first assignment");
-            let seq = sched
-                .workers()
-                .get(worker)
-                .expect("worker")
-                .last_assigned_seq;
             out.clear();
-            sched.on_worker(now(3), worker, WorkerEvent::Accept { attempt_id }, &mut out);
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+                &mut out,
+            );
             let mut next = exec_req("operations/queued", b"queued", queued_priority);
             if !has_floor {
                 next.platform_properties
@@ -5419,12 +5541,17 @@ mod tests {
                         cpu_saturated: true,
                         reclaimable_cpu_millicores: 0,
                         sample_seq: 1,
-                        observed_assign_seq: seq,
+                        unattributed_cpu_millicores: 0,
                         higher_tier_cpu: Some(crate::HigherTierCpuLoad::new(
                             budget(200),
                             budget(100),
                         )),
                     }),
+                    attempt_cpu: Some(vec![crate::workers::AttemptCpuReport {
+                        attempt_id,
+                        millicores: 14_900,
+                        starved: false,
+                    }]),
                 },
                 &mut out,
             );
@@ -5452,24 +5579,30 @@ mod tests {
             let background = sched
                 .execute(now(2), background, &mut out)
                 .expect("background");
-            let (seq, attempt_id) = out
+            let attempt_id = out
                 .iter()
                 .find_map(|effect| match effect {
                     Effect::AssignWorker {
                         operation,
                         attempt_id,
-                        assign_seq,
                         reservation,
                         ..
                     } if *operation == background && reservation.cpu_millicores == 15_000 => {
-                        Some((*assign_seq, attempt_id.clone()))
+                        Some(attempt_id.clone())
                     }
                     _ => None,
                 })
                 .expect("background assigned its requested size");
 
             out.clear();
-            sched.on_worker(now(3), worker, WorkerEvent::Accept { attempt_id }, &mut out);
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+                &mut out,
+            );
             let mut gate = exec_req("operations/gate", b"gate", 200);
             if explicit_gate_floor {
                 gate.platform_properties
@@ -5480,34 +5613,41 @@ mod tests {
                 sched.operations().get(gate).expect("gate").stage,
                 OperationStage::Queued
             );
-            for (time, observed_assign_seq, saturated) in
-                [(4, seq - 1, false), (5, seq, true), (6, seq, false)]
-            {
-                sched.on_worker(
-                    now(time),
-                    worker,
-                    WorkerEvent::KeepAlive {
-                        cache: None,
-                        memory_capacity: None,
-                        inflight: Vec::new(),
-                        load: Some(crate::workers::WorkerLoadSnapshot {
-                            non_guaranteed_observed_cpu_millicores: 7_500,
-                            observed_cpu_millicores: 7_500,
-                            cpu_psi_percent: if saturated { 20 } else { 0 },
-                            cpu_saturated: saturated,
-                            reclaimable_cpu_millicores: if saturated { 0 } else { 6_750 },
-                            sample_seq: time,
-                            observed_assign_seq,
-                            higher_tier_cpu: None,
-                        }),
-                    },
-                    &mut out,
-                );
-                if observed_assign_seq < seq || saturated {
-                    assert!(
-                        extract_assign(&out).is_none(),
-                        "unmeasured startup and pressure must prevent borrowing"
-                    );
+            // The background attempt counts what it is expected to use, all 15,000, until a report
+            // measures it; pressure blocks the gate whatever the measurement says.
+            for (time, measured, saturated) in [
+                (4, None, false),
+                (5, Some(7_500), true),
+                (6, Some(7_500), false),
+            ] {
+                let attempt_cpu: Vec<_> = measured
+                    .into_iter()
+                    .map(|millicores| crate::workers::AttemptCpuReport {
+                        attempt_id: attempt_id.clone(),
+                        millicores,
+                        starved: false,
+                    })
+                    .collect();
+                let load = crate::workers::WorkerLoadSnapshot {
+                    non_guaranteed_observed_cpu_millicores: 7_500,
+                    observed_cpu_millicores: 7_500,
+                    cpu_psi_percent: if saturated { 20 } else { 0 },
+                    cpu_saturated: saturated,
+                    reclaimable_cpu_millicores: if saturated { 0 } else { 6_750 },
+                    sample_seq: time,
+                    unattributed_cpu_millicores: 0,
+                    higher_tier_cpu: None,
+                };
+                let ev = WorkerEvent::KeepAlive {
+                    cache: None,
+                    memory_capacity: None,
+                    inflight: Vec::new(),
+                    load: Some(load),
+                    attempt_cpu: Some(attempt_cpu),
+                };
+                sched.on_worker(now(time), worker, ev, &mut out);
+                if measured.is_none() || saturated {
+                    assert!(extract_assign(&out).is_none(), "must prevent borrowing");
                 }
             }
             assert!(
@@ -5542,6 +5682,7 @@ mod tests {
                 &mut out,
             )
             .expect("running");
+        let (_, _, running, _) = extract_assign(&out).expect("running assigned");
         sched.on_worker(
             now(3),
             worker,
@@ -5556,9 +5697,14 @@ mod tests {
                     cpu_saturated: false,
                     reclaimable_cpu_millicores: 5_800,
                     sample_seq: 1,
-                    observed_assign_seq: 1,
+                    unattributed_cpu_millicores: 0,
                     higher_tier_cpu: None,
                 }),
+                attempt_cpu: Some(vec![crate::workers::AttemptCpuReport {
+                    attempt_id: running,
+                    millicores: 1_000,
+                    starved: false,
+                }]),
             },
             &mut out,
         );
@@ -7278,6 +7424,7 @@ mod tests {
                     memory_capacity: None,
                     load: None,
                     inflight: Vec::new(),
+                    attempt_cpu: None,
                 },
                 out,
             );
@@ -7455,6 +7602,7 @@ mod tests {
                     memory_capacity: None,
                     load: None,
                     inflight: Vec::new(),
+                    attempt_cpu: None,
                 },
                 &mut out,
             );
@@ -8002,6 +8150,7 @@ mod tests {
                 memory_capacity: None,
                 load: None,
                 inflight: Vec::new(),
+                attempt_cpu: None,
             },
             &mut out,
         );
@@ -8799,11 +8948,19 @@ mod tests {
             }
         };
         submit(&mut sched, &mut out, 0, 20);
-        let seq = sched
-            .workers()
-            .get(worker)
-            .expect("worker")
-            .last_assigned_seq;
+        // The worker measures every cold attempt at 50 millicores.
+        let measured: Vec<crate::workers::AttemptCpuReport> = out
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::AssignWorker { attempt_id, .. } => Some(crate::workers::AttemptCpuReport {
+                    attempt_id: attempt_id.clone(),
+                    millicores: 50,
+                    starved: false,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(measured.len(), 20);
         sched.on_worker(
             now(3),
             worker,
@@ -8818,9 +8975,10 @@ mod tests {
                     cpu_saturated: false,
                     reclaimable_cpu_millicores: 5_800,
                     sample_seq: 1,
-                    observed_assign_seq: seq,
+                    unattributed_cpu_millicores: 0,
                     higher_tier_cpu: None,
                 }),
+                attempt_cpu: Some(measured),
             },
             &mut out,
         );
@@ -8833,6 +8991,61 @@ mod tests {
             "reservations {} must exceed the {} physical millicores",
             worker.ledger.reserved().cpu_millicores,
             worker.ledger.capacity().cpu_millicores
+        );
+    }
+
+    #[test]
+    fn cold_actions_on_a_worker_that_does_not_list_its_attempts_are_charged_their_reservations() {
+        let (mut sched, worker) = cold_history_scheduler();
+        let mut out = Effects::new();
+        let running = |sched: &Scheduler| {
+            sched
+                .workers()
+                .get(worker)
+                .expect("worker")
+                .inflight_attempts
+        };
+        for index in 0..20 {
+            let name = format!("operations/cold-{index}");
+            sched
+                .execute(now(2), exec_req(&name, name.as_bytes(), 100), &mut out)
+                .expect("execute");
+        }
+        assert_eq!(running(&sched), 20);
+        // The pool reads 1,000 millicores, but without the list nothing says what the attempts use:
+        // each counts what it is expected to use, which for an action without history is its whole
+        // reservation, so the worker takes no more than its reservations allow.
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                inflight: Vec::new(),
+                load: Some(crate::workers::WorkerLoadSnapshot {
+                    non_guaranteed_observed_cpu_millicores: 1_000,
+                    observed_cpu_millicores: 1_000,
+                    cpu_psi_percent: 0,
+                    cpu_saturated: false,
+                    reclaimable_cpu_millicores: 5_800,
+                    sample_seq: 1,
+                    unattributed_cpu_millicores: 0,
+                    higher_tier_cpu: None,
+                }),
+                attempt_cpu: None,
+            },
+            &mut out,
+        );
+        for index in 20..40 {
+            let name = format!("operations/cold-{index}");
+            sched
+                .execute(now(4), exec_req(&name, name.as_bytes(), 100), &mut out)
+                .expect("execute");
+        }
+        assert_eq!(
+            running(&sched),
+            32,
+            "unlisted cold attempts count their whole reservations: 5,000 of 8,000 leaves twelve more without subtracting headroom from base_free"
         );
     }
 
@@ -9476,6 +9689,7 @@ mod tests {
                     cpu_millicores: 6_000,
                     memory: Bytes::gib(6),
                 }],
+                attempt_cpu: None,
             },
             &mut out,
         );

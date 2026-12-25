@@ -61,8 +61,9 @@ pub use escalation::{
     KillResource, classify_kill, evaluate_escalation,
 };
 pub use fitting::{
-    ClientFloors, FittedPlan, HistoryKeys, ValidatedProperties, candidate_fleets, fit_reservation,
-    fleets_holding, lookup_learned_or_cold_start, normalized_cpu_millicores, validate_properties,
+    ClientFloors, FittedPlan, HistoryKeys, LearnedDemand, ValidatedProperties, candidate_fleets,
+    fit_reservation, fleets_holding, lookup_learned_or_cold_start, normalized_cpu_millicores,
+    validate_properties,
 };
 pub use handoff::{ControllerHandOff, HandOffEffects, HandOffError, RehomeDirective, RehomeReason};
 pub use history::{Histories, history_id, resource_key};
@@ -107,7 +108,7 @@ pub use sketch::{
 pub use snapshot::{fill_snapshot, project_snapshot};
 pub use timers::{DueTimer, TimerEffects, TimerKind, TimerQueue, TimerSubject, on_timer};
 pub use workers::{
-    DrainSources, FleetCpu, FleetIdleCapacity, HigherTierCpuLoad, IdleKind, IdleSlice,
-    InstanceState, RegistrationError, TierCpuLoad, Worker, WorkerIdError, WorkerKey,
+    AttemptCpuReport, DrainSources, FleetCpu, FleetIdleCapacity, HigherTierCpuLoad, IdleKind,
+    IdleSlice, InstanceState, RegistrationError, TierCpuLoad, Worker, WorkerIdError, WorkerKey,
     WorkerLoadSnapshot, WorkerRegistration, WorkerRegistry, mint_random_worker_id, mint_worker_id,
 };

@@ -83,6 +83,18 @@ pub enum DeclineReason {
     CpuPressure,
 }
 
+impl DeclineReason {
+    /// The reason as a log label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DiskShortage => "disk_shortage",
+            Self::Draining => "draining",
+            Self::CpuPressure => "cpu_pressure",
+        }
+    }
+}
+
 /// Directive to send `Kill` to a worker for a specific attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KillDirective {
@@ -874,6 +886,14 @@ impl Attempts {
     #[must_use]
     pub fn lookup_id(&self, id: &AttemptId) -> Option<AttemptKey> {
         self.by_id.get(id).copied()
+    }
+
+    /// The assignment sequence `attempt` was dispatched with on `worker`, which names it in the
+    /// worker's CPU accounting; `None` for an unknown attempt or one of another worker.
+    #[must_use]
+    pub(crate) fn assign_seq_on(&self, id: &AttemptId, worker: WorkerKey) -> Option<u64> {
+        let attempt = self.get(self.lookup_id(id)?)?;
+        (attempt.worker == worker).then_some(attempt.cpu_reservation.assign_seq)
     }
 
     /// Returns the active (`Offered` or `Running`) attempt for `op`, if any.
@@ -1922,6 +1942,9 @@ fn apply_escalation(
         } => {
             if let Some(op) = operations.get_mut(operation) {
                 op.reservation = next_reservation;
+                op.expected_cpu_millicores = op
+                    .expected_cpu_millicores
+                    .min(next_reservation.cpu_millicores);
                 op.cpu_weight =
                     crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
                 match resource {
@@ -2219,6 +2242,7 @@ mod tests {
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation,
+                expected_cpu_millicores: reservation.cpu_millicores,
                 learned_reservation: None,
                 initial_watchers: 1,
             },
@@ -2235,6 +2259,7 @@ mod tests {
             ),
             floors: ClientFloors::default(),
             requested: reservation,
+            cpu_demand: None,
             cpu_before_memory_fit: reservation.cpu_millicores,
             fitted_fleet: 0,
             matching: gang_types::FleetSet::try_from_indices([0]).expect("matching"),
@@ -3918,6 +3943,7 @@ mod tests {
                         priority: 200,
                         has_explicit_cpu_floor: false,
                         reservation: res,
+                        expected_cpu_millicores: res.cpu_millicores,
                         learned_reservation: None,
                         initial_watchers: 1,
                     },
@@ -4057,5 +4083,105 @@ mod tests {
             attempts.get(k_dec).expect("k_dec").coresident_attempts(),
             None
         );
+    }
+
+    #[test]
+    fn escalation_onto_smaller_cpu_fleet_clamps_expected_cpu_and_places() {
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(2).expect("queue");
+        let initial = ActionResources {
+            cpu_millicores: 8_000,
+            memory: Bytes::gib(4),
+            disk: Bytes::gib(1),
+        };
+        let (op_key, _) = admit_test_op(&mut ops, &mut queue, "operations/esc", 100, initial);
+        let escalated = ActionResources {
+            cpu_millicores: 4_000,
+            memory: Bytes::gib(16),
+            disk: Bytes::gib(1),
+        };
+        let result = apply_escalation(
+            op_key,
+            EscalationDecision::Retry {
+                next_reservation: escalated,
+                resource: KillResource::Memory,
+                target_fleet: 1,
+            },
+            now(2),
+            &mut ops,
+            &mut queue,
+        );
+        assert_eq!(result, Ok(escalated));
+        let op = ops.get(op_key).expect("op");
+        assert_eq!(op.reservation.cpu_millicores, 4_000);
+        assert!(op.expected_cpu_millicores <= op.reservation.cpu_millicores);
+        assert_eq!(op.expected_cpu_millicores, 4_000);
+
+        let cat = FleetCatalog::try_new(vec![
+            FleetProperties::new(
+                &FleetName::try_new("big-cpu").expect("fleet"),
+                Isa::X86_64,
+                &"bwrap",
+                &"host:test".parse().expect("env"),
+                Resources {
+                    vcpus: 8,
+                    memory: Bytes::gib(8),
+                    disk: Bytes::gib(50),
+                },
+                &FleetActionPolicy::default(),
+                std::iter::empty(),
+            ),
+            FleetProperties::new(
+                &FleetName::try_new("small-cpu").expect("fleet"),
+                Isa::X86_64,
+                &"bwrap",
+                &"host:test".parse().expect("env"),
+                Resources {
+                    vcpus: 4,
+                    memory: Bytes::gib(32),
+                    disk: Bytes::gib(50),
+                },
+                &FleetActionPolicy::default(),
+                std::iter::empty(),
+            ),
+        ])
+        .expect("catalog");
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let _worker = workers
+            .register(
+                now(1),
+                "0.4.18",
+                false,
+                WorkerRegistration {
+                    effective_max_inflight: None,
+                    instance: Arc::new(InstanceId::try_new("i-small-cpu").expect("instance")),
+                    instance_type: None,
+                    fleet: FleetName::try_new("small-cpu").expect("fleet"),
+                    gang_version: "0.4.18".to_owned(),
+                    properties: BTreeMap::new(),
+                    capacity: ActionResources {
+                        cpu_millicores: 4_000,
+                        memory: Bytes::gib(32),
+                        disk: Bytes::gib(50),
+                    },
+                    ceilings: ActionResources {
+                        cpu_millicores: 4_000,
+                        memory: Bytes::gib(32),
+                        disk: Bytes::gib(50),
+                    },
+                    max_inflight: None,
+                    single_use: false,
+                    environment: Some("host:test".parse().expect("identity")),
+                    uuid_bytes: [9; 16],
+                },
+            )
+            .expect("register");
+        ops.set_candidates(
+            op_key,
+            gang_types::FleetSet::try_from_indices([1]).expect("set"),
+            &mut queue,
+        );
+        let placed = crate::placement::place_operation(op_key, &mut ops, &mut queue, &mut workers);
+        assert!(placed.is_some());
     }
 }

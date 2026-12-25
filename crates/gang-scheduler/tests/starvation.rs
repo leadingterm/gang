@@ -304,7 +304,7 @@ impl Arm {
                         .saturating_sub(PHYSICAL * 15 / 100)
                 },
                 sample_seq: self.sample_seq,
-                observed_assign_seq: seq,
+                unattributed_cpu_millicores: 0,
                 higher_tier_cpu: Some(HigherTierCpuLoad::new(tier, tier)),
             };
             let worker = self.workers[index];
@@ -315,6 +315,7 @@ impl Arm {
                     memory_capacity: None,
                     load: Some(load),
                     inflight: Vec::new(),
+                    attempt_cpu: None,
                 },
             );
             self.accept();

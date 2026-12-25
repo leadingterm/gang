@@ -11,7 +11,7 @@ use gang_types::{
 
 use gang_spi::KillReason;
 
-use crate::attempts::{AttemptKey, PublishEvent, TerminalFailure};
+use crate::attempts::{AttemptKey, DeclineReason, PublishEvent, TerminalFailure};
 use crate::handoff::RehomeReason;
 use crate::operations::OperationKey;
 use crate::qos::{GateAudit, PriorityTier};
@@ -42,8 +42,8 @@ impl CancelCause {
 pub enum RequeueCause {
     /// Its worker was lost or timed out, or an attempt was never acknowledged.
     WorkerLoss,
-    /// Its worker declined the attempt.
-    Decline,
+    /// Its worker declined the attempt, for this reason.
+    Decline(DeclineReason),
     /// A resource kill escalated its reservation.
     Escalation,
     /// A retryable worker failure.
@@ -60,11 +60,22 @@ impl RequeueCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::WorkerLoss => "worker_loss",
-            Self::Decline => "decline",
+            Self::Decline(_) => "decline",
             Self::Escalation => "escalation",
             Self::Retry => "retry",
             Self::BackfillPreempted => "backfill_preempted",
             Self::DispatchAborted => "dispatch_aborted",
+        }
+    }
+}
+
+impl RequeueCause {
+    /// Why the worker declined, as a log label, when the cause is a decline.
+    #[must_use]
+    pub const fn decline_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Decline(reason) => Some(reason.as_str()),
+            _ => None,
         }
     }
 }

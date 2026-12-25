@@ -297,7 +297,6 @@ mod tests {
             [
                 "actions.cpu.clear_psi_percent",
                 "actions.cpu.clear_utilization_percent",
-                "actions.cpu.decay_window",
                 "actions.cpu.headroom_percent",
                 "actions.cpu.inflight_report_delta_percent",
                 "actions.cpu.sample_interval",

@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashSet;
-#[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::future::Future;
@@ -357,6 +356,16 @@ pub struct CpuPoolSample {
     pub psi_total_usec: Option<u64>,
 }
 
+/// Cumulative CPU use of the whole host and its size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuHostSample {
+    /// Cumulative busy CPU time of every core in microseconds: user, nice, system, interrupts
+    /// and steal.
+    pub usage_usec: Option<u64>,
+    /// Online cores times 1,000.
+    pub capacity_millicores: u64,
+}
+
 /// Abstraction over OS/filesystem probes for sampling and pressure monitors.
 ///
 /// Production workers use [`SystemProbe`]; tests inject deterministic synthetic probes without
@@ -388,6 +397,12 @@ pub trait SampleProbe: Send + Sync {
     /// Reads cumulative CPU use and pressure for the action pool.
     fn read_cpu_pool(&self, _pool_cgroup: Option<&Path>) -> CpuPoolSample {
         CpuPoolSample::default()
+    }
+
+    /// Reads cumulative CPU use of the whole host, which counts what the action pool does not:
+    /// the daemon, the kernel and input fetching.
+    fn read_cpu_host(&self) -> CpuHostSample {
+        CpuHostSample::default()
     }
 
     /// Queries `statvfs` free/total space on `work_dir` alongside current graveyard pending bytes.
@@ -455,6 +470,13 @@ impl SampleProbe for SystemProbe {
         }
     }
 
+    fn read_cpu_host(&self) -> CpuHostSample {
+        gang_os::fs::read_to_string_optional(Path::new("/proc/stat"))
+            .ok()
+            .flatten()
+            .map_or_else(CpuHostSample::default, |text| parse_proc_stat_cpu(&text))
+    }
+
     fn read_disk_space(&self, work_dir: &Path) -> Option<DiskSample> {
         let space = gang_os::fs::space(work_dir).ok()?;
         Some(DiskSample {
@@ -489,6 +511,33 @@ pub fn parse_cpu_stat_usage(text: &str) -> Option<Duration> {
             _ => None,
         }
     })
+}
+
+/// Parses the busy CPU time and the core count of the host from `/proc/stat`. Time there is in
+/// clock ticks of `USER_HZ`, which is 100 on Linux, so a tick is 10,000 microseconds.
+#[must_use]
+pub fn parse_proc_stat_cpu(text: &str) -> CpuHostSample {
+    const MICROS_PER_TICK: u64 = 10_000;
+    let mut sample = CpuHostSample::default();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(core) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if core.is_empty() {
+            // user nice system idle iowait irq softirq steal: everything but the two idle ones.
+            let ticks: Vec<u64> = fields.map_while(|field| field.parse().ok()).collect();
+            let busy = [0, 1, 2, 5, 6, 7]
+                .into_iter()
+                .map(|index| ticks.get(index).copied().unwrap_or(0))
+                .sum::<u64>();
+            sample.usage_usec = (ticks.len() >= 4).then(|| busy.saturating_mul(MICROS_PER_TICK));
+        } else if core.bytes().all(|byte| byte.is_ascii_digit()) {
+            sample.capacity_millicores = sample.capacity_millicores.saturating_add(1_000);
+        }
+    }
+    sample
 }
 
 /// Parses hierarchical `oom_kill` count from a `cgroup` v2 `memory.events` file.
@@ -784,6 +833,8 @@ struct TrackedAttempt {
     last_working_set_bytes: u64,
     cpu_first: Option<(Tick, Duration)>,
     cpu_previous: Option<(Tick, Duration)>,
+    /// The last `RECENT_CPU_INTERVALS + 1` cumulative readings, oldest first.
+    cpu_recent: VecDeque<(Tick, Duration)>,
     cpu_interval: Option<(Tick, Tick, u64)>,
     cpu_starvation: CpuStarvationMonitor,
     cpu_starvation_last_end: Option<Tick>,
@@ -801,7 +852,27 @@ struct TrackedAttempt {
     kill: KillTrigger,
 }
 
+/// How many CPU sampling intervals the mean an attempt reports for admission covers.
+const RECENT_CPU_INTERVALS: usize = 5;
+
 impl TrackedAttempt {
+    /// Mean CPU burn in millicores over the last [`RECENT_CPU_INTERVALS`] sampling intervals, or
+    /// `None` until the attempt has been sampled that long. It follows the attempt's phases: a
+    /// long attempt that turns busy after quiet minutes is reported busy five samples later.
+    fn recent_mean_cpu_millicores(&self) -> Option<u64> {
+        if self.cpu_recent.len() <= RECENT_CPU_INTERVALS {
+            return None;
+        }
+        let (first_at, first_cpu) = *self.cpu_recent.front()?;
+        let (last_at, last_cpu) = *self.cpu_recent.back()?;
+        let span = last_at.saturating_duration_since(first_at);
+        let consumed = last_cpu.checked_sub(first_cpu)?;
+        (!span.is_zero()).then(|| {
+            u64::try_from(consumed.as_nanos().saturating_mul(1_000) / span.as_nanos())
+                .unwrap_or(u64::MAX)
+        })
+    }
+
     /// Running lifetime mean CPU burn in millicores over the attempt's sampled span so far, or
     /// `None` before the sampled span reaches `min_span`.
     fn running_mean_cpu_millicores(&self, min_span: Duration) -> Option<u64> {
@@ -897,10 +968,26 @@ impl SamplingRegistry {
         state.last_admitted_assign_seq = state.last_admitted_assign_seq.max(assign_seq);
     }
 
+    /// What every attempt sampled for [`RECENT_CPU_INTERVALS`] intervals used over them.
+    fn cpu_attempts(&self) -> Vec<proto::AttemptCpu> {
+        let state = self.state.lock();
+        state
+            .attempts
+            .iter()
+            .filter_map(|entry| {
+                Some(proto::AttemptCpu {
+                    attempt: entry.attempt.as_str().to_owned(),
+                    millicores: entry.recent_mean_cpu_millicores()?,
+                    starved: entry.cpu_starvation.is_currently_starved(),
+                })
+            })
+            .collect()
+    }
+
     /// Returns the latest measured worker CPU load, if two samples were observed.
     #[must_use]
     pub fn cpu_load(&self) -> Option<proto::WorkerLoad> {
-        self.state.lock().load
+        self.state.lock().load.clone()
     }
 
     pub(crate) fn cpu_is_saturated(&self, priority: Option<i32>) -> bool {
@@ -1064,6 +1151,7 @@ impl SamplingRegistry {
             last_working_set_bytes: 0,
             cpu_first: None,
             cpu_previous: None,
+            cpu_recent: VecDeque::with_capacity(RECENT_CPU_INTERVALS + 1),
             cpu_interval: None,
             cpu_starvation: CpuStarvationMonitor::default(),
             cpu_starvation_last_end: None,
@@ -1212,6 +1300,9 @@ pub struct WorkerSampler<P> {
     memory_pressure: MemoryPressureMonitor,
     disk_pressure: DiskPressureMonitor,
     cpu_previous: Option<(Tick, CpuPoolSample, u64)>,
+    host_previous: Option<(Tick, u64)>,
+    /// The last `RECENT_CPU_INTERVALS` outside-the-pool readings in millicores, oldest first.
+    outside_recent: VecDeque<u64>,
     cpu_load: Option<proto::WorkerLoad>,
     cpu_sample_seq: u64,
     cpu_session_generation: u64,
@@ -1245,6 +1336,8 @@ impl<P: SampleProbe> WorkerSampler<P> {
             memory_pressure,
             disk_pressure,
             cpu_previous: None,
+            host_previous: None,
+            outside_recent: VecDeque::with_capacity(RECENT_CPU_INTERVALS),
             cpu_load: None,
             cpu_sample_seq: 0,
             cpu_session_generation: 0,
@@ -1259,6 +1352,8 @@ impl<P: SampleProbe> WorkerSampler<P> {
         };
         if session_generation != self.cpu_session_generation {
             self.cpu_previous = None;
+            self.host_previous = None;
+            self.outside_recent.clear();
             self.cpu_load = None;
             self.cpu_session_generation = session_generation;
         }
@@ -1291,17 +1386,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
         let instant =
             u64::try_from(u128::from(delta).saturating_mul(1000) / elapsed).unwrap_or(u64::MAX);
         self.sample_attempt_cpu(now, Some((previous_at, now, instant)));
-        let old = self
-            .cpu_load
-            .map_or(instant, |load| load.observed_cpu_millicores);
-        let window = self.config.cpu.decay_window.get().as_micros();
-        let observed = if instant >= old {
-            instant
-        } else {
-            let decay =
-                u128::from(old - instant).saturating_mul(elapsed) / window.saturating_add(elapsed);
-            old.saturating_sub(u64::try_from(decay).unwrap_or(u64::MAX))
-        };
+        let observed = instant;
         let psi_delta = sample
             .psi_total_usec
             .zip(previous.psi_total_usec)
@@ -1309,12 +1394,58 @@ impl<P: SampleProbe> WorkerSampler<P> {
             .unwrap_or(0);
         let psi = cpu_psi_percent(psi_delta, elapsed);
         self.cpu_sample_seq = self.cpu_sample_seq.saturating_add(1);
-        let load = self.cpu_admission_load(observed, psi, observed_assign_seq, (previous_at, now));
-        self.cpu_load = Some(load);
+        let unattributed = self.unattributed_cpu_millicores(now, delta, elapsed);
+        let load = self.cpu_admission_load(
+            observed,
+            psi,
+            observed_assign_seq,
+            (previous_at, now),
+            unattributed,
+        );
+        self.cpu_load = Some(load.clone());
         let mut state = self.registry.state.lock();
         if state.session_generation == session_generation {
             state.load = Some(load);
         }
+    }
+
+    /// Host CPU that neither the action pool nor the core set aside for the daemon accounts for,
+    /// in millicores, as the mean of the last `RECENT_CPU_INTERVALS` intervals: the daemon beyond
+    /// its core, the kernel and input fetching. `None` while the host cannot be read.
+    fn unattributed_cpu_millicores(
+        &mut self,
+        now: Tick,
+        pool_delta_usec: u64,
+        elapsed: u128,
+    ) -> Option<u64> {
+        let host = self.probe.read_cpu_host();
+        if host.capacity_millicores < self.config.physical_cpu_millicores {
+            return None;
+        }
+        let usage = host.usage_usec?;
+        let (previous_at, previous) = self.host_previous.replace((now, usage))?;
+        let span = now.saturating_duration_since(previous_at).as_micros();
+        if span == 0 || span != elapsed {
+            return None;
+        }
+        let host_delta = usage.checked_sub(previous)?;
+        let outside =
+            u128::from(host_delta.saturating_sub(pool_delta_usec)).saturating_mul(1000) / span;
+        let set_aside = u128::from(
+            host.capacity_millicores
+                .saturating_sub(self.config.physical_cpu_millicores),
+        );
+        let reading = u64::try_from(outside.saturating_sub(set_aside)).unwrap_or(u64::MAX);
+        if self.outside_recent.len() == RECENT_CPU_INTERVALS {
+            self.outside_recent.pop_front();
+        }
+        self.outside_recent.push_back(reading);
+        let total = self
+            .outside_recent
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        Some(total / u64::try_from(self.outside_recent.len()).unwrap_or(1))
     }
 
     fn cpu_admission_load(
@@ -1323,6 +1454,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
         psi: u32,
         observed_assign_seq: u64,
         interval: (Tick, Tick),
+        unattributed: Option<u64>,
     ) -> proto::WorkerLoad {
         let physical = self.config.physical_cpu_millicores;
         let cpu = &self.config.cpu;
@@ -1338,7 +1470,9 @@ impl<P: SampleProbe> WorkerSampler<P> {
             physical,
             observed,
             psi,
-            self.cpu_load.is_some_and(|load| load.cpu_saturated),
+            self.cpu_load
+                .as_ref()
+                .is_some_and(|load| load.cpu_saturated),
         );
         let tier_load = |tier: PriorityTier, previous: Option<proto::TierCpuLoad>| {
             let (retained, lower) = tiers.split_at(tier.dispatch_index() + 1);
@@ -1391,12 +1525,16 @@ impl<P: SampleProbe> WorkerSampler<P> {
             observed_assign_seq,
             gate_cpu: Some(tier_load(
                 PriorityTier::Gate,
-                self.cpu_load.and_then(|load| load.gate_cpu),
+                self.cpu_load.as_ref().and_then(|load| load.gate_cpu),
             )),
             interactive_cpu: Some(tier_load(
                 PriorityTier::Interactive,
-                self.cpu_load.and_then(|load| load.interactive_cpu),
+                self.cpu_load.as_ref().and_then(|load| load.interactive_cpu),
             )),
+            attempt_cpu: Some(proto::AttemptCpuReport {
+                attempts: self.registry.cpu_attempts(),
+                unattributed_cpu_millicores: unattributed.unwrap_or(0),
+            }),
         }
     }
 
@@ -1453,6 +1591,10 @@ impl<P: SampleProbe> WorkerSampler<P> {
             let Some(cpu) = sample.cpu_time else { continue };
             entry.usage.record_cpu_time(cpu);
             entry.cpu_first.get_or_insert((now, cpu));
+            if entry.cpu_recent.len() > RECENT_CPU_INTERVALS {
+                entry.cpu_recent.pop_front();
+            }
+            entry.cpu_recent.push_back((now, cpu));
             let Some((previous_at, previous)) = entry.cpu_previous.replace((now, cpu)) else {
                 continue;
             };
@@ -1466,20 +1608,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
             let instant =
                 u64::try_from(delta.as_micros().saturating_mul(1000) / elapsed).unwrap_or(u64::MAX);
             entry.cpu_interval = Some((previous_at, now, instant));
-            let old = entry.observed_cpu_millicores;
-            entry.observed_cpu_millicores = if instant >= old {
-                instant
-            } else {
-                let decay = u128::from(old - instant).saturating_mul(elapsed)
-                    / self
-                        .config
-                        .cpu
-                        .decay_window
-                        .get()
-                        .as_micros()
-                        .saturating_add(elapsed);
-                old.saturating_sub(u64::try_from(decay).unwrap_or(u64::MAX))
-            };
+            entry.observed_cpu_millicores = instant;
         }
         self.update_cpu_starvation(now, pool_interval);
     }
@@ -1947,6 +2076,7 @@ mod tests {
         attempt_disk: HashMap<PathBuf, u64>,
         memory_pool: MemoryPoolSample,
         cpu_pool: CpuPoolSample,
+        cpu_host: CpuHostSample,
         disk_space: Option<DiskSample>,
     }
 
@@ -1985,6 +2115,10 @@ mod tests {
             self.state.lock().cpu_pool = sample;
         }
 
+        fn set_cpu_host(&self, sample: CpuHostSample) {
+            self.state.lock().cpu_host = sample;
+        }
+
         fn set_disk_space(&self, sample: Option<DiskSample>) {
             self.state.lock().disk_space = sample;
         }
@@ -2014,6 +2148,10 @@ mod tests {
 
         fn read_cpu_pool(&self, _pool_cgroup: Option<&Path>) -> CpuPoolSample {
             self.state.lock().cpu_pool
+        }
+
+        fn read_cpu_host(&self) -> CpuHostSample {
+            self.state.lock().cpu_host
         }
 
         fn read_disk_space(&self, _work_dir: &Path) -> Option<DiskSample> {
@@ -3879,6 +4017,250 @@ mod tests {
                 nanos: 0,
             })
         );
+        Ok(())
+    }
+
+    /// Registers one attempt and walks its cgroup through `seconds` one-second samples whose
+    /// cumulative CPU follows `millicores(second)`, returning the load after each sample.
+    fn walk_attempt(
+        millicores: impl Fn(u64) -> u64,
+        seconds: u64,
+    ) -> Result<Vec<proto::WorkerLoad>, Box<dyn std::error::Error>> {
+        let probe = FakeProbe::default();
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        let attempt = AttemptId::try_new("phased-attempt")?;
+        let (kill, _receiver) = kill_channel();
+        let _guard = registry.register(AttemptRegistration {
+            attempt,
+            attempt_dir: PathBuf::from("/work/phased"),
+            side_channel_dir: PathBuf::from("/side/phased"),
+            reserved_cpu_millicores: 1_000,
+            guaranteed: false,
+            priority: None,
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill,
+        });
+        probe.set_cgroup_path(Path::new("/side/phased"), PathBuf::from("/cg/phased"));
+        let mut loads = Vec::new();
+        let mut cpu_us = 0_u64;
+        for second in 0..=seconds {
+            if second > 0 {
+                cpu_us += millicores(second) * 1_000;
+            }
+            probe.set_attempt_cgroup(
+                Path::new("/cg/phased"),
+                AttemptCgroupSample {
+                    current_memory_bytes: Some(1),
+                    cpu_time: Some(Duration::from_micros(cpu_us)),
+                    ..AttemptCgroupSample::default()
+                },
+            );
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(cpu_us),
+                psi_total_usec: Some(0),
+            });
+            sampler.sample_cpu(t(second * 1_000));
+            if let Some(load) = registry.cpu_load() {
+                loads.push(load);
+            }
+        }
+        Ok(loads)
+    }
+
+    fn listed(load: &proto::WorkerLoad) -> Vec<(String, u64)> {
+        load.attempt_cpu
+            .as_ref()
+            .map(|report| {
+                report
+                    .attempts
+                    .iter()
+                    .map(|attempt| (attempt.attempt.clone(), attempt.millicores))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_attempt_is_listed_once_it_has_been_sampled_for_five_intervals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loads = walk_attempt(|_| 2_000, 8)?;
+        // The first load needs two pool samples; five attempt intervals need six readings.
+        let before: Vec<usize> = loads.iter().map(|load| listed(load).len()).collect();
+        assert_eq!(
+            before,
+            [0, 0, 0, 0, 1, 1, 1, 1],
+            "listed from the fifth interval on"
+        );
+        assert_eq!(
+            listed(&loads[7]),
+            [("phased-attempt".to_owned(), 2_000)],
+            "a steady attempt is reported at its mean"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_attempt_that_turns_busy_is_reported_busy_within_five_samples()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Ten quiet minutes at 1 core, then 12 cores: its lifetime mean would stay near 1 core for
+        // minutes; the mean of its last five samples follows it.
+        let busy_from = 600;
+        let loads = walk_attempt(
+            |second| if second > busy_from { 12_000 } else { 1_000 },
+            busy_from + 5,
+        )?;
+        let last = loads.last().expect("loads");
+        assert_eq!(listed(last), [("phased-attempt".to_owned(), 12_000)]);
+        let quiet = &loads[loads.len() - 7];
+        assert_eq!(listed(quiet), [("phased-attempt".to_owned(), 1_000)]);
+        Ok(())
+    }
+
+    #[test]
+    fn host_cpu_outside_the_pool_is_reported_less_the_core_set_aside() {
+        let probe = FakeProbe::default();
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        // 5 cores host, 4 cores of ledger: one core is set aside for the daemon.
+        let mut pool_us = 0;
+        let mut host_us = 0;
+        let mut reported = Vec::new();
+        for second in 0..=7 {
+            if second > 0 {
+                // The pool burns 2 cores; outside burns 1.5 cores (0.5 beyond the set-aside core),
+                // then spikes to 2.5 cores (1.5 beyond) on the last interval to verify the 5-sample mean.
+                pool_us += 2_000_000;
+                host_us += if second == 7 { 4_500_000 } else { 3_500_000 };
+            }
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(pool_us),
+                psi_total_usec: Some(0),
+            });
+            probe.set_cpu_host(CpuHostSample {
+                usage_usec: Some(host_us),
+                capacity_millicores: 5_000,
+            });
+            sampler.sample_cpu(t(second * 1_000));
+            if let Some(report) = registry.cpu_load().and_then(|load| load.attempt_cpu) {
+                reported.push(report.unattributed_cpu_millicores);
+            }
+        }
+        assert_eq!(
+            reported,
+            [0, 500, 500, 500, 500, 500, 700],
+            "first interval has no prior host reading; final reading averages [500, 500, 500, 500, 1_500]"
+        );
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_read_reports_nothing_outside_the_pool()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loads = walk_attempt(|_| 1_000, 3)?;
+        let report = loads
+            .last()
+            .and_then(|load| load.attempt_cpu.as_ref())
+            .expect("report");
+        assert_eq!(report.unattributed_cpu_millicores, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_still_fills_every_field_an_older_controller_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loads = walk_attempt(|_| 3_000, 7)?;
+        let load = loads.last().expect("load");
+        assert_eq!(load.observed_cpu_millicores, 3_000);
+        assert_eq!(load.non_guaranteed_observed_cpu_millicores, 3_000);
+        assert!(load.sample_seq > 0 && load.reclaimable_cpu_millicores > 0);
+        assert!(load.gate_cpu.is_some() && load.interactive_cpu.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn proc_stat_gives_the_busy_time_and_the_cores_of_the_host() {
+        let text = "cpu  100 10 50 800 20 5 5 10 0 0\ncpu0 50 5 25 400 10 3 2 5 0 0\ncpu1 50 5 25 400 10 2 3 5 0 0\nintr 1 2 3\n";
+        let host = parse_proc_stat_cpu(text);
+        // user + nice + system + irq + softirq + steal = 100 + 10 + 50 + 5 + 5 + 10 ticks of 10 ms.
+        assert_eq!(host.usage_usec, Some(1_800_000));
+        assert_eq!(host.capacity_millicores, 2_000);
+        assert_eq!(
+            parse_proc_stat_cpu("intr 1 2 3\n"),
+            CpuHostSample::default()
+        );
+    }
+
+    #[test]
+    fn proc_stat_rejects_malformed_cpu_columns_and_non_core_prefixes() {
+        let shifted =
+            parse_proc_stat_cpu("cpu  100 10 50 800 bad 5 5 10\ncpufreq 1\ncpu0 1 2 3 4\n");
+        // Parsing stops at `bad`, so only user+nice+system (160 ticks) count and later columns do not shift.
+        assert_eq!(shifted.usage_usec, Some(1_600_000));
+        assert_eq!(shifted.capacity_millicores, 1_000);
+        let early_bad = parse_proc_stat_cpu("cpu  100 bad 50 800 20 5 5 10\n");
+        assert_eq!(early_bad.usage_usec, None);
+    }
+
+    #[test]
+    fn synthetic_worker_capacity_skips_unattributed_host_cpu() {
+        let probe = FakeProbe::default();
+        // Config declares 4 cores (4_000 mc), host reports only 2 cores (2_000 mc).
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        for second in 0..=3 {
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(second * 1_000_000),
+                psi_total_usec: Some(0),
+            });
+            probe.set_cpu_host(CpuHostSample {
+                usage_usec: Some(second * 2_000_000),
+                capacity_millicores: 2_000,
+            });
+            sampler.sample_cpu(t(second * 1_000));
+        }
+        let report = registry
+            .cpu_load()
+            .and_then(|load| load.attempt_cpu)
+            .expect("report");
+        assert_eq!(report.unattributed_cpu_millicores, 0);
+    }
+
+    #[test]
+    fn unattributed_cpu_mean_saturates_instead_of_overflowing() {
+        let probe = FakeProbe::default();
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        let mut host_us = 0_u64;
+        // 1 ms spans make each host_delta of (u64::MAX / 2 + 1) us read as (u64::MAX / 2 + 1) mc,
+        // so summing two samples overflows u64 unless saturating_add is used.
+        for ms in 0..=2 {
+            if ms > 0 {
+                host_us = host_us.saturating_add(u64::MAX / 2 + 1);
+            }
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(0),
+                psi_total_usec: Some(0),
+            });
+            probe.set_cpu_host(CpuHostSample {
+                usage_usec: Some(host_us),
+                capacity_millicores: 4_000,
+            });
+            sampler.sample_cpu(t(ms));
+        }
+        let report = registry
+            .cpu_load()
+            .and_then(|load| load.attempt_cpu)
+            .expect("report");
+        assert_eq!(report.unattributed_cpu_millicores, u64::MAX / 2);
+    }
+
+    #[test]
+    fn a_pool_reading_is_not_smoothed() -> Result<(), Box<dyn std::error::Error>> {
+        // 8 cores for two seconds, then 1 core: the figure drops at once.
+        let loads = walk_attempt(|second| if second <= 3 { 8_000 } else { 1_000 }, 5)?;
+        assert_eq!(loads[2].observed_cpu_millicores, 8_000);
+        assert_eq!(loads.last().expect("load").observed_cpu_millicores, 1_000);
         Ok(())
     }
 }

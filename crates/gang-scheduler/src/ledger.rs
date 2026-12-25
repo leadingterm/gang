@@ -164,7 +164,7 @@ impl WorkerLedger {
     /// Returns [`LedgerError::InsufficientCapacity`] if any dimension exceeds [`Self::free`],
     /// leaving `self` unchanged.
     pub fn try_reserve(&mut self, request: ActionResources) -> Result<(), LedgerError> {
-        self.try_reserve_with_cpu_free(request, self.free().cpu_millicores)
+        self.try_reserve_with_cpu_fit(request, request.cpu_millicores, self.free().cpu_millicores)
     }
 
     pub(crate) fn ratchet_compute(&mut self, cpu: u64, memory: Bytes) -> Result<(), LedgerError> {
@@ -183,13 +183,16 @@ impl WorkerLedger {
         Ok(())
     }
 
-    pub(crate) fn try_reserve_with_cpu_free(
+    /// Reserves `request`, which must leave `cpu_fit` of CPU within `cpu_free`; `cpu_fit` is what
+    /// the reservation is expected to use and need not be all of it.
+    pub(crate) fn try_reserve_with_cpu_fit(
         &mut self,
         request: ActionResources,
+        cpu_fit: u64,
         cpu_free: u64,
     ) -> Result<(), LedgerError> {
         let free = self.free();
-        if request.cpu_millicores > cpu_free {
+        if cpu_fit > cpu_free {
             return Err(LedgerError::InsufficientCapacity {
                 resource: "cpu_millicores",
             });
