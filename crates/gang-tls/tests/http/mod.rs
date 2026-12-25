@@ -9,8 +9,8 @@ use std::task::{Context, Waker};
 use bytes::Bytes;
 use gang_clock::{Clock, SystemClock, TestClock};
 use gang_tls::{
-    Alpn, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpSettings, HttpTransport,
-    RequestBody, ServerTrust, is_certificate_refused,
+    Alpn, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpSettings,
+    HttpTransport, Progress, RequestBody, ServerTrust, Stage, is_certificate_refused,
 };
 use gang_types::{AccessToken, NonZeroBytes, NonZeroDuration, Url};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, LOCATION};
@@ -543,4 +543,146 @@ async fn request_timeout_fires_when_the_server_never_answers() {
         .expect_err("a silent server exceeds the timeout");
     assert!(matches!(error, HttpError::TimedOut), "got {error:?}");
     drop(release);
+}
+
+/// Records the stages a client's connections reach.
+#[derive(Default)]
+struct Stages(parking_lot::Mutex<Vec<Stage>>);
+
+impl Progress for Stages {
+    fn reached(&self, stage: Stage) {
+        self.0.lock().push(stage);
+    }
+}
+
+fn dialing(stages: &Arc<Stages>) -> Dialing {
+    Dialing {
+        redial_floor: None,
+        progress: Some(stages.clone()),
+    }
+}
+
+#[tokio::test]
+async fn a_plain_connection_reports_the_stages_it_goes_through() {
+    let port = serve_plain(Speaks::Http2).await;
+    let stages = Arc::new(Stages::default());
+    let client = HttpClient::try_new_dialing(
+        &plain_settings(HttpProtocol::Http2, MAX_BODY),
+        dialing(&stages),
+    )
+    .expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+
+    client.send(get(&target)).await.expect("the server answers");
+
+    assert_eq!(
+        *stages.0.lock(),
+        [Stage::Connecting, Stage::Awaiting],
+        "an address needs no lookup"
+    );
+}
+
+#[tokio::test]
+async fn a_connection_to_a_name_reports_the_lookup_and_a_tls_one_the_handshake() {
+    let fixture = TransportFixture::new();
+    let port = serve_tls(&fixture).await;
+    let stages = Arc::new(Stages::default());
+    let pin = fixture.ca_pin();
+    let client = HttpClient::try_new_dialing(
+        &tls_settings(ServerTrust::Pin(&pin), fixture.clock()),
+        dialing(&stages),
+    )
+    .expect("tls client builds");
+    // The certificate names 127.0.0.1 only: the handshake fails, after the stages up to it.
+    let target = url(&format!("https://localhost:{port}/"));
+
+    let _ = client.send(get(&target)).await;
+
+    let seen = stages.0.lock().clone();
+    assert_eq!(
+        seen.get(..3),
+        Some(&[Stage::Resolving, Stage::Connecting, Stage::Handshaking][..]),
+        "{seen:?}"
+    );
+}
+
+/// A server that accepts the first `silent` connections and never answers them, then serves.
+async fn serve_after_silence(
+    fixture: &TransportFixture,
+    silent: usize,
+) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener binds");
+    let port = listener
+        .local_addr()
+        .expect("listener has an address")
+        .port();
+    let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = arrivals.clone();
+    let acceptor = fixture.acceptor().clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < silent {
+                held.push(tcp);
+            } else {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        serve_connection(TokioIo::new(tls), Speaks::Http2).await;
+                    }
+                });
+            }
+        }
+    });
+    (port, arrivals)
+}
+
+/// A plain server cannot hold a connection that has not come up, so the silence is on TLS: the
+/// connection is up for TCP and the handshake never answers, as on a link that went away.
+#[tokio::test]
+async fn a_connection_that_does_not_come_up_is_begun_again_at_half_of_the_time_left() {
+    let fixture = TransportFixture::new();
+    let (port, arrivals) = serve_after_silence(&fixture, 1).await;
+    let clock = fixture.clock();
+    let pin = fixture.ca_pin();
+    let window = NonZeroDuration::from_secs(100);
+    let settings = HttpSettings {
+        timeout: window,
+        ..tls_settings(ServerTrust::Pin(&pin), clock.clone())
+    };
+    let client = HttpClient::try_new_dialing(
+        &settings,
+        Dialing {
+            redial_floor: Some(NonZeroDuration::from_secs(10)),
+            progress: None,
+        },
+    )
+    .expect("tls client builds");
+    let target = tls_url(port);
+    let mut request = pin!(client.send(get(&target)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    while arrivals.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+
+    clock.advance(std::time::Duration::from_secs(49));
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 1);
+    clock.advance(std::time::Duration::from_secs(1));
+    let _ = request.as_mut().poll(&mut cx);
+    while arrivals.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        arrivals.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a second connection was begun after half of the 100 s"
+    );
 }

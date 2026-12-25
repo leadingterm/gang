@@ -46,7 +46,7 @@ use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 
-use crate::{Alpn, ConnectorSettings, Dialer, ServerTrust, TlsConnector, TransportError};
+use crate::{Alpn, ConnectorSettings, Dialer, Progress, ServerTrust, TlsConnector, TransportError};
 type StreamingBody =
     http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 
@@ -115,6 +115,18 @@ pub struct HttpSettings<'a> {
     pub max_body: NonZeroBytes,
     /// Clock used for request deadlines and TLS certificate validity.
     pub clock: Arc<dyn Clock>,
+}
+
+/// How a client for a single exchange opens its connections, beyond the plain single try.
+#[derive(Default)]
+pub struct Dialing {
+    /// A connection that has not come up within half of the time left of the exchange's
+    /// [`timeout`](HttpSettings::timeout), but at least this long, is begun again (see
+    /// [`Dialer::with_redial`]). The time counts from the client's construction. `None` gives
+    /// every connection the whole timeout.
+    pub redial_floor: Option<NonZeroDuration>,
+    /// Told the stages the client's connections reach.
+    pub progress: Option<Arc<dyn Progress>>,
 }
 
 /// A request body and the content type that describes it.
@@ -229,6 +241,18 @@ impl HttpClient {
     ///
     /// Returns [`HttpError::Tls`] when the TLS configuration cannot be built.
     pub fn try_new(settings: &HttpSettings<'_>) -> Result<Self, HttpError> {
+        Self::try_new_dialing(settings, Dialing::default())
+    }
+
+    /// Builds a client for `settings` whose connections are opened as `dialing` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::Tls`] when the TLS configuration cannot be built.
+    pub fn try_new_dialing(
+        settings: &HttpSettings<'_>,
+        dialing: Dialing,
+    ) -> Result<Self, HttpError> {
         let alpn = match settings.protocol {
             HttpProtocol::Http2 => Alpn::H2,
             HttpProtocol::Negotiated => Alpn::H2AndHttp1,
@@ -246,9 +270,16 @@ impl HttpClient {
                 Some(connector)
             }
         };
+        let mut dialer = Dialer::new(tls);
+        if let Some(floor) = dialing.redial_floor {
+            dialer = dialer.with_redial(Arc::clone(&settings.clock), settings.timeout, floor);
+        }
+        if let Some(progress) = dialing.progress {
+            dialer = dialer.with_progress(progress);
+        }
         let client = Client::builder(TokioExecutor::new())
             .http2_only(settings.protocol == HttpProtocol::Http2)
-            .build::<_, StreamingBody>(Dialer::new(tls));
+            .build::<_, StreamingBody>(dialer);
         Ok(Self {
             client,
             scheme: settings.transport.scheme(),

@@ -30,6 +30,7 @@ mod dialer;
 mod errors;
 mod http_client;
 mod incoming;
+mod progress;
 mod revocation;
 mod revoked_alert;
 mod stream;
@@ -43,10 +44,11 @@ pub use connector::{ConnectorSettings, TlsConnector};
 pub use dialer::{DialedStream, Dialer};
 pub use errors::{TransportError, is_certificate_refused, is_tls_failure};
 pub use http_client::{
-    HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
+    Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
     HttpStream, HttpTransport, RequestBody,
 };
 pub use incoming::{Failure, Incoming, IncomingSettings, Listener, accept_retrying};
+pub use progress::{Progress, Stage};
 pub use revocation::{RevocationSet, RevocationWatch};
 pub use revoked_alert::{AlertWatched, CertificateRevoked, RevokedAlert};
 pub use rustls_pki_types::ServerName;
