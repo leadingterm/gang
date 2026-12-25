@@ -277,16 +277,14 @@ impl RenewalNotes {
     /// [`RenewalNotes::begin`].
     pub(crate) fn ended(&self, outcome: Result<(), &ClientError>) {
         let _ = match (outcome, self.generation.get()) {
-            (Err(error), Some(generation)) => {
-                self.home.write_renewal(&RenewalRecord::Failed {
-                    id: self.id,
-                    failure: RefreshFailure {
-                        generation: *generation,
-                        at: self.clock.wall(),
-                        failure: RecordedFailure::capture(error),
-                    },
-                })
-            }
+            (Err(error), Some(generation)) => self.home.write_renewal(&RenewalRecord::Failed {
+                id: self.id,
+                failure: RefreshFailure {
+                    generation: *generation,
+                    at: self.clock.wall(),
+                    failure: RecordedFailure::capture(error),
+                },
+            }),
             _ => self.home.clear_renewal(),
         };
     }

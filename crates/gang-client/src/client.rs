@@ -34,8 +34,8 @@ use crate::options::ClientOptions;
 use crate::proof_source::ProofSource;
 use crate::providers::LoginProviders;
 use crate::refresh::{
-    Freshness, RecordedFailure, Refresh, RefreshStarter, RenewalNotes, RenewalRecord,
-    RenewalStall, Zone,
+    Freshness, RecordedFailure, Refresh, RefreshStarter, RenewalNotes, RenewalRecord, RenewalStall,
+    Zone,
 };
 use crate::session::{LoginGeneration, Session, SessionKind};
 use crate::stored::{StoredToken, jwt_expiry};
@@ -765,9 +765,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     ///
     /// The errors of [`Client::token`].
     pub async fn refresh(&self) -> Result<Refresh, ClientError> {
-        // The exchange this one may have to wait for has not begun to overwrite the record the
-        // one before it left: note which that is before queueing.
-        let seen = self.home.read_renewal()?.map(|record| record.id());
+        // A failure already in the record when this renewal queues is an earlier exchange's:
+        // the one waited for either overwrites it as its first act, or died before it could.
+        // Note which it is before queueing; the record of an exchange under way is no failure.
+        let earlier_failure = match self.home.read_renewal()? {
+            Some(RenewalRecord::Failed { id, .. }) => Some(id),
+            _ => None,
+        };
         let (lock, waited) = match self.home.try_lock_renewal()? {
             Some(lock) => (lock, false),
             None if self.stored_token_is_usable()? => return Ok(Refresh::Running),
@@ -779,7 +783,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             // that began since, the one waited for: the record's identity says so, where the
             // reading of a clock could not, and a holder that died leaves the record it found.
             if let Some(RenewalRecord::Failed { id, failure }) = self.home.read_renewal()?
-                && Some(id) != seen
+                && Some(id) != earlier_failure
                 && current == Some(failure.generation)
             {
                 return Err(ClientError::TokenRefreshFailed(failure.failure));
@@ -1172,8 +1176,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// stays valid beyond the configured margin.
     fn stored_id_token(&self, login: &Login) -> Option<Proof> {
         let text = login.id_token.as_ref()?;
-        id_token_fresh(text, self.clock.wall(), self.options.id_token_refresh_margin)
-            .then(|| Proof::new(text.clone()))
+        id_token_fresh(
+            text,
+            self.clock.wall(),
+            self.options.id_token_refresh_margin,
+        )
+        .then(|| Proof::new(text.clone()))
     }
 
     /// The stored bearer token, when one has been minted.
