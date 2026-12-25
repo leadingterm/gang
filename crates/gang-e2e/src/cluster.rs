@@ -2757,7 +2757,7 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use gang_testkit::TestResult;
+    use gang_testkit::{ClosedPort, TestResult};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UnixListener};
     use tokio::time::timeout;
@@ -3008,9 +3008,9 @@ mod tests {
         );
         served?;
         assert!(health.is_none());
-        drop(listener);
+        let closed = ClosedPort::bind()?;
         assert!(
-            super::probe_leadership(address, &policy, DEADLINE)
+            super::probe_leadership(closed.address(), &policy, DEADLINE)
                 .await
                 .is_none()
         );

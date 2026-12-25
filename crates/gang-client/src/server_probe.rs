@@ -315,6 +315,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use gang_clock::{Clock, TestClock, Timestamp};
+    use gang_testkit::ClosedPort;
     use gang_tls::{HttpError, TransportError};
     use gang_types::{AccessToken, Bytes, NonZeroBytes, NonZeroDuration, ProviderName, Url};
     use http::StatusCode;
@@ -657,14 +658,12 @@ mod tests {
         Url::parse(&format!("http://{address}/")).expect("loopback url parses")
     }
 
-    /// The address of a loopback port with nothing listening on it.
-    async fn closed_port() -> Url {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("binding a port");
-        let address = listener.local_addr().expect("a local address");
-        drop(listener);
-        Url::parse(&format!("http://{address}/")).expect("loopback url parses")
+    /// The URL of a port that refuses connections, which the test holds for as long as it
+    /// keeps the port.
+    fn closed_port() -> (ClosedPort, Url) {
+        let port = ClosedPort::bind().expect("binding a port");
+        let url = Url::parse(&format!("http://{}/", port.address())).expect("loopback url parses");
+        (port, url)
     }
 
     #[tokio::test]
@@ -805,7 +804,7 @@ mod tests {
 
     #[tokio::test]
     async fn present_to_a_closed_port_is_unreachable() {
-        let server = closed_port().await;
+        let (_port, server) = closed_port();
         let probe = probe_at(&server, &ClientOptions::default());
 
         let result = probe.present(&AccessToken::new("token")).await;
