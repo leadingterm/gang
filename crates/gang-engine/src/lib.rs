@@ -121,7 +121,7 @@ pub use worker_sampling::{
 };
 pub use worker_service::{
     DEFAULT_REGISTRATION_TIMEOUT, DEFAULT_WORKER_KEEPALIVE_INTERVAL, WorkerGrpcService,
-    WorkerServiceConfig, cache_stats_from_proto,
+    WorkerServiceConfig, cache_stats_from_proto, worker_load,
 };
 pub use worker_session::{
     ConnectError, ConnectedChannel, SessionConfig, SessionConnector, SessionError, SessionEvent,

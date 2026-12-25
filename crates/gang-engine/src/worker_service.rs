@@ -650,7 +650,9 @@ async fn dispatch_keep_alive(
         .map_err(|_| InboundError::ControllerClosed)
 }
 
-fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {
+/// Converts a worker's load report into what the scheduler reads.
+#[must_use]
+pub fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {
     let tier_load = |load: proto::TierCpuLoad| gang_scheduler::TierCpuLoad {
         observed_millicores: load.observed_millicores,
         saturated: load.saturated,
