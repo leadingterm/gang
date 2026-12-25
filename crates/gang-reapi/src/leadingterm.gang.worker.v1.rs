@@ -334,7 +334,7 @@ impl ::prost::Name for KeepAlive {
 /// Worker-wide CPU load derived from consecutive samples.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WorkerLoad {
-    /// Smoothed CPU use in millicores.
+    /// CPU use over the latest 1-second sampling interval, in millicores.
     #[prost(uint64, tag = "1")]
     pub observed_cpu_millicores: u64,
     /// CPU pressure stall percentage over the sampling interval.
@@ -353,7 +353,8 @@ pub struct WorkerLoad {
     /// read it; later ones ignore it.
     #[prost(uint64, tag = "6")]
     pub observed_assign_seq: u64,
-    /// Smoothed CPU use by active attempts whose CPU reservations are not protected.
+    /// CPU use over the latest 1-second sampling interval by active attempts whose CPU reservations
+    /// are not protected.
     #[prost(uint64, tag = "7")]
     pub non_guaranteed_observed_cpu_millicores: u64,
     /// Admission facts after discounting lower-priority CPU use, if supported.

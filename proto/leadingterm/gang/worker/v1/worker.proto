@@ -177,7 +177,7 @@ message KeepAlive {
 
 // Worker-wide CPU load derived from consecutive samples.
 message WorkerLoad {
-  // Smoothed CPU use in millicores.
+  // CPU use over the latest 1-second sampling interval, in millicores.
   uint64 observed_cpu_millicores = 1;
   // CPU pressure stall percentage over the sampling interval.
   uint32 cpu_psi_percent = 2;
@@ -190,7 +190,8 @@ message WorkerLoad {
   // Highest assignment admitted before the sampling interval began. Controllers before v0.4.18
   // read it; later ones ignore it.
   uint64 observed_assign_seq = 6;
-  // Smoothed CPU use by active attempts whose CPU reservations are not protected.
+  // CPU use over the latest 1-second sampling interval by active attempts whose CPU reservations
+  // are not protected.
   uint64 non_guaranteed_observed_cpu_millicores = 7;
   // Admission facts after discounting lower-priority CPU use, if supported.
   TierCpuLoad gate_cpu = 8;

@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashSet;
-#[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::future::Future;
@@ -528,13 +527,13 @@ pub fn parse_proc_stat_cpu(text: &str) -> CpuHostSample {
         };
         if core.is_empty() {
             // user nice system idle iowait irq softirq steal: everything but the two idle ones.
-            let ticks: Vec<u64> = fields.filter_map(|field| field.parse().ok()).collect();
+            let ticks: Vec<u64> = fields.map_while(|field| field.parse().ok()).collect();
             let busy = [0, 1, 2, 5, 6, 7]
                 .into_iter()
                 .map(|index| ticks.get(index).copied().unwrap_or(0))
                 .sum::<u64>();
             sample.usage_usec = (ticks.len() >= 4).then(|| busy.saturating_mul(MICROS_PER_TICK));
-        } else {
+        } else if core.bytes().all(|byte| byte.is_ascii_digit()) {
             sample.capacity_millicores = sample.capacity_millicores.saturating_add(1_000);
         }
     }
@@ -1420,6 +1419,9 @@ impl<P: SampleProbe> WorkerSampler<P> {
         elapsed: u128,
     ) -> Option<u64> {
         let host = self.probe.read_cpu_host();
+        if host.capacity_millicores < self.config.physical_cpu_millicores {
+            return None;
+        }
         let usage = host.usage_usec?;
         let (previous_at, previous) = self.host_previous.replace((now, usage))?;
         let span = now.saturating_duration_since(previous_at).as_micros();
@@ -1438,7 +1440,11 @@ impl<P: SampleProbe> WorkerSampler<P> {
             self.outside_recent.pop_front();
         }
         self.outside_recent.push_back(reading);
-        let total: u64 = self.outside_recent.iter().sum();
+        let total = self
+            .outside_recent
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
         Some(total / u64::try_from(self.outside_recent.len()).unwrap_or(1))
     }
 
@@ -4183,6 +4189,70 @@ mod tests {
             parse_proc_stat_cpu("intr 1 2 3\n"),
             CpuHostSample::default()
         );
+    }
+
+    #[test]
+    fn proc_stat_rejects_malformed_cpu_columns_and_non_core_prefixes() {
+        let shifted =
+            parse_proc_stat_cpu("cpu  100 10 50 800 bad 5 5 10\ncpufreq 1\ncpu0 1 2 3 4\n");
+        // Parsing stops at `bad`, so only user+nice+system (160 ticks) count and later columns do not shift.
+        assert_eq!(shifted.usage_usec, Some(1_600_000));
+        assert_eq!(shifted.capacity_millicores, 1_000);
+        let early_bad = parse_proc_stat_cpu("cpu  100 bad 50 800 20 5 5 10\n");
+        assert_eq!(early_bad.usage_usec, None);
+    }
+
+    #[test]
+    fn synthetic_worker_capacity_skips_unattributed_host_cpu() {
+        let probe = FakeProbe::default();
+        // Config declares 4 cores (4_000 mc), host reports only 2 cores (2_000 mc).
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        for second in 0..=3 {
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(second * 1_000_000),
+                psi_total_usec: Some(0),
+            });
+            probe.set_cpu_host(CpuHostSample {
+                usage_usec: Some(second * 2_000_000),
+                capacity_millicores: 2_000,
+            });
+            sampler.sample_cpu(t(second * 1_000));
+        }
+        let report = registry
+            .cpu_load()
+            .and_then(|load| load.attempt_cpu)
+            .expect("report");
+        assert_eq!(report.unattributed_cpu_millicores, 0);
+    }
+
+    #[test]
+    fn unattributed_cpu_mean_saturates_instead_of_overflowing() {
+        let probe = FakeProbe::default();
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        let mut host_us = 0_u64;
+        // 1 ms spans make each host_delta of (u64::MAX / 2 + 1) us read as (u64::MAX / 2 + 1) mc,
+        // so summing two samples overflows u64 unless saturating_add is used.
+        for ms in 0..=2 {
+            if ms > 0 {
+                host_us = host_us.saturating_add(u64::MAX / 2 + 1);
+            }
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(0),
+                psi_total_usec: Some(0),
+            });
+            probe.set_cpu_host(CpuHostSample {
+                usage_usec: Some(host_us),
+                capacity_millicores: 4_000,
+            });
+            sampler.sample_cpu(t(ms));
+        }
+        let report = registry
+            .cpu_load()
+            .and_then(|load| load.attempt_cpu)
+            .expect("report");
+        assert_eq!(report.unattributed_cpu_millicores, u64::MAX / 2);
     }
 
     #[test]
