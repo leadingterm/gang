@@ -1644,8 +1644,14 @@ mod tests {
             spawn_worker_server(WorkerGrpcService::with_defaults(controller.clone())).await?;
         let execution = crate::reapi_execution::ExecutionService::with_defaults(
             controller.clone(),
-            Arc::clone(&content),
             Arc::clone(&actions),
+            crate::Inliner::new(
+                Arc::clone(&content),
+                crate::InflightBlobBudget::new(gang_types::NonZeroBytes::mib(16)),
+                4 * 1024 * 1024,
+                Arc::new(SystemClock::new()),
+                &opentelemetry::global::meter("gang.action_cache"),
+            ),
         );
         for kind in 0..3 {
             let tmp = tempfile::TempDir::new()?;

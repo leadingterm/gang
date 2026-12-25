@@ -1,6 +1,6 @@
 //! Reusable contract suite and in-memory doubles for [`ContentStore`] and [`ActionStore`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -74,8 +74,8 @@ struct ContentState {
     usage: Mutex<Option<EngineStore>>,
     faults: Mutex<ContentFaults>,
     small_blob_limit: AtomicU64,
-    /// While set, a read waits until the held gate opens.
-    read_gate: Mutex<Option<watch::Receiver<bool>>>,
+    /// The blobs whose reads wait until the gate opens, while one is held.
+    read_gate: Mutex<Option<(HashSet<Digest>, watch::Receiver<bool>)>>,
     find_missing_calls: AtomicUsize,
     read_calls: AtomicUsize,
     write_calls: AtomicUsize,
@@ -129,12 +129,13 @@ impl MemoryContentStore {
         self
     }
 
-    /// Makes every read wait until the returned [`ReadHold`] is released or dropped, as a store
-    /// that is slow to answer does. Reads that arrive are counted by [`Self::read_calls`] at once.
+    /// Makes every read of `digests` wait until the returned [`ReadHold`] is released or dropped,
+    /// as a store that is slow to answer does. Reads that arrive are counted by
+    /// [`Self::read_calls`] at once.
     #[must_use]
-    pub fn hold_reads(&self) -> ReadHold {
+    pub fn hold_reads(&self, digests: impl IntoIterator<Item = Digest>) -> ReadHold {
         let (gate, held) = watch::channel(false);
-        *self.state.read_gate.lock() = Some(held);
+        *self.state.read_gate.lock() = Some((digests.into_iter().collect(), held));
         ReadHold { gate }
     }
 
@@ -333,7 +334,13 @@ impl ContentStore for MemoryContentStore {
         range: ByteRange,
     ) -> Result<Option<BlobStream>, PortError> {
         self.state.read_calls.fetch_add(1, Ordering::Relaxed);
-        let gate = self.state.read_gate.lock().clone();
+        let gate = self
+            .state
+            .read_gate
+            .lock()
+            .as_ref()
+            .filter(|(held, _)| held.contains(&digest))
+            .map(|(_, open)| open.clone());
         if let Some(mut open) = gate {
             // A dropped hold opens the gate too: the wait ends in an error then.
             let _ = open.wait_for(|open| *open).await;

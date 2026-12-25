@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gang_clock::{Clock, SystemClock};
 use gang_reapi::build::bazel::remote::execution::v2::action_cache_server::{
     ActionCache, ActionCacheServer,
 };
@@ -19,58 +18,33 @@ use tonic::{Request, Response, Status};
 
 use crate::cache_frame::framed_len;
 use crate::cache_limit::{PrechargedResponse, charged_unary};
-use crate::reapi_cas::{
-    InflightBlobBudget, map_port_error, parse_proto_digest, validate_sha256_function,
-};
+use crate::reapi_cas::{map_port_error, parse_proto_digest, validate_sha256_function};
 use crate::reapi_inline::{InlineHints, Inliner};
 
 /// `REAPI v2` `ActionCache` gRPC server backed by an [`ActionStore`].
 #[derive(Debug, Clone)]
 pub struct ActionCacheService<C, A> {
     actions: Arc<A>,
-    content: Arc<C>,
-    budget: InflightBlobBudget,
     inliner: Inliner<C>,
     guard_pins: bool,
 }
 
 impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
-    /// Creates an [`ActionCacheService`] with a shared payload budget.
+    /// Creates an [`ActionCacheService`] whose blobs, payload budget, message limit and clock are
+    /// those of `inliner`.
     #[must_use]
-    pub fn new(actions: Arc<A>, content: Arc<C>, budget: InflightBlobBudget) -> Self {
-        let message_limit = gang_config::Http2Config::default()
-            .max_message_size
-            .as_u64();
+    pub const fn new(actions: Arc<A>, inliner: Inliner<C>) -> Self {
         Self {
             actions,
-            inliner: Inliner::new(
-                Arc::clone(&content),
-                budget.clone(),
-                message_limit,
-                Arc::new(SystemClock::new()),
-            ),
-            content,
-            budget,
+            inliner,
             guard_pins: false,
         }
-    }
-
-    /// Overrides the [`Clock`] that bounds how long a lookup waits for the bytes it inlines.
-    #[must_use]
-    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.inliner = self.inliner.with_clock(clock);
-        self
     }
 
     /// Refuses client updates for actions pinned to a worker rootfs: only a worker of that rootfs
     /// can have produced the result, so a client upload could key it under a rootfs that did not.
     pub(crate) const fn guarding_pins(mut self) -> Self {
         self.guard_pins = true;
-        self
-    }
-
-    pub(crate) fn with_message_limit(mut self, limit: u64) -> Self {
-        self.inliner = self.inliner.with_message_limit(limit);
         self
     }
 
@@ -140,18 +114,19 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
                 "cached action result exceeds the message size limit",
             ));
         }
-        let mut permit = self.budget.acquire(size + framed_len(size)).await?;
+        let mut permit = self
+            .inliner
+            .budget()
+            .acquire(size + framed_len(size))
+            .await?;
         let raw = read.collect().await.map_err(|err| map_port_error(&err))?;
         let mut result = ActionResult::decode(raw)
             .map_err(|err| Status::internal(format!("corrupt cached ActionResult: {err}")))?;
         // The bytes asked for are read while the result's blobs are checked, and the check covers
         // every digest, those read included: a cached copy proves the bytes were once there.
-        let content = Arc::clone(&self.content);
         let (complete, inlined) = self
             .inliner
-            .fill(&mut result, &InlineHints::from(&req), |copy| async move {
-                action_result_is_complete(content.as_ref(), &copy).await
-            })
+            .fill_checked(&mut result, &InlineHints::from(&req))
             .await;
         if !complete.map_err(|err| map_port_error(&err))? {
             return Err(Status::not_found(format!(
@@ -179,7 +154,7 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         if self.guard_pins {
             // Every action is pinned, so a client may never write a result: workers do. An
             // action without a valid pin is refused as at admission.
-            crate::reapi_execution::action_pin(self.content.as_ref(), digest).await?;
+            crate::reapi_execution::action_pin(self.inliner.content().as_ref(), digest).await?;
             return Err(Status::permission_denied(
                 "results of actions pinned to a worker rootfs are written by workers \
                  only; build with --noremote_upload_local_results",
@@ -195,7 +170,7 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
                     "action result expands beyond its request frame when encoded",
                 ));
             }
-            None => Some(self.budget.acquire(space).await?),
+            None => Some(self.inliner.budget().acquire(space).await?),
         };
         let encoded = Bytes::from(action_result.encode_to_vec());
         self.actions
@@ -227,9 +202,11 @@ mod tests {
     use prost::Message as _;
     use tonic::{Code, Request};
 
-    use super::{ActionCacheService, InflightBlobBudget};
+    use super::ActionCacheService;
+    use crate::InflightBlobBudget;
     use crate::cache_limit::CacheAdmission;
     use crate::config::EngineConfig;
+    use crate::reapi_inline::inliner_for_tests;
 
     fn test_budget() -> InflightBlobBudget {
         InflightBlobBudget::new(NonZeroBytes::mib(16))
@@ -290,8 +267,10 @@ mod tests {
                 reads: Arc::clone(&reads),
                 result: bytes,
             }),
-            Arc::new(MemoryContentStore::new()),
-            budget.with_admission(&admission),
+            inliner_for_tests(
+                Arc::new(MemoryContentStore::new()),
+                budget.with_admission(&admission),
+            ),
         );
         let held = budget.acquire(1).await?;
         let mut attempt = Box::pin(service.get_action_result(Request::new(request.clone())));
@@ -337,8 +316,10 @@ mod tests {
         use gang_reapi::build::bazel::remote::execution::v2::OutputDirectory;
         let actions = Arc::new(MemoryActionStore::new());
         let content = Arc::new(gang_testkit::MemoryContentStore::new());
-        let service =
-            ActionCacheService::new(Arc::clone(&actions), Arc::clone(&content), test_budget());
+        let service = ActionCacheService::new(
+            Arc::clone(&actions),
+            inliner_for_tests(Arc::clone(&content), test_budget()),
+        );
         let action = Digest::from_bytes(b"action");
         let blob = Digest::from_bytes(b"output");
         let proto = to_proto(&blob).expect("digest");
@@ -406,7 +387,10 @@ mod tests {
     async fn get_and_update_roundtrip_and_handle_misses_and_invalid_digests() {
         let store = Arc::new(MemoryActionStore::new());
         let content = Arc::new(gang_testkit::MemoryContentStore::new().with_small_blob_limit(1024));
-        let svc = ActionCacheService::new(Arc::clone(&store), Arc::clone(&content), test_budget());
+        let svc = ActionCacheService::new(
+            Arc::clone(&store),
+            inliner_for_tests(Arc::clone(&content), test_budget()),
+        );
         let action_digest = Digest::from_bytes(b"action-1");
         let proto_digest = to_proto(&action_digest).expect("digest");
 
@@ -498,8 +482,10 @@ mod tests {
         let store = Arc::new(MemoryActionStore::new());
         let svc = ActionCacheService::new(
             Arc::clone(&store),
-            Arc::new(gang_testkit::MemoryContentStore::new()),
-            test_budget(),
+            inliner_for_tests(
+                Arc::new(gang_testkit::MemoryContentStore::new()),
+                test_budget(),
+            ),
         );
         let action_digest = Digest::from_bytes(b"action-2");
 
