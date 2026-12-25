@@ -587,6 +587,14 @@ impl SchedulerPort for Stub {
         Ok(())
     }
 
+    async fn learned_history_changes(
+        &self,
+        _now: Timestamp,
+        _into: &mut Vec<gang_spi::LearnedChange>,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
     async fn restore_learned_history(
         &self,
         now: Timestamp,

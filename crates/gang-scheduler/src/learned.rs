@@ -9,7 +9,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use gang_clock::Timestamp;
 use gang_config::{ActionsConfig, ScalingConfig};
-use gang_spi::LearnedHistory;
+use gang_spi::{LearnedChange, LearnedHistory};
 
 use crate::durations::ActionDurations;
 use crate::history::Histories;
@@ -100,6 +100,12 @@ impl Learned {
     /// first (`§5.6`, `§6.1`).
     pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
         self.histories.snapshot(now, into);
+    }
+
+    /// Appends and forgets the changes since the previous call or restore (see
+    /// [`Histories::drain_changes`]).
+    pub fn drain_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
+        self.histories.drain_changes(now, into);
     }
 
     /// Restores compatible live resource and duration records, discarding expired or mismatched

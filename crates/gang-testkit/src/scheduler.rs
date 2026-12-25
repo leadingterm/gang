@@ -18,9 +18,10 @@ use gang_spi::{
     ActionStore, ActionsView, Admitted, ApiRequestBody, ApiResponseBody, ApiService,
     BoxedConnection, ContentStore, ControllerConnections, ControllerDrain, ControllerEndpoints,
     ControllerReady, ControllerSpec, ControllerStores, DrainingWorker, FleetSupply, GateDecision,
-    LeaderUnavailable, LearnedHistory, Listening, ListingLimits, Peer, PortError, RecordKind,
-    Rejection, ReplacementReason, RequestGate, RequestScope, SchedulerPort, SchedulerSnapshot,
-    SchedulerWorker, StoreAccess, WorkerSpec, WorkerStores, WorkerTls, full_body,
+    LeaderUnavailable, LearnedChange, LearnedHistory, Listening, ListingLimits, Peer, PortError,
+    RecordKind, Rejection, ReplacementReason, RequestGate, RequestScope, SchedulerPort,
+    SchedulerSnapshot, SchedulerWorker, StoreAccess, WorkerSpec, WorkerStores, WorkerTls,
+    full_body,
 };
 use gang_types::{Bytes, FleetName, FleetProperties, InstanceId, NonZeroDuration, WorkerLifetime};
 use parking_lot::Mutex;
@@ -352,6 +353,8 @@ struct SchedulerState {
     operation: Option<gang_spi::OperationAttribution>,
     /// Live learned histories in recency order.
     history: Vec<LearnedHistory>,
+    /// Changes to `history` since they were last handed over.
+    changes: Vec<LearnedChange>,
     /// The operations that fail.
     failing: Failing,
     /// Whether `run_controller` returns at once without serving the connections it was handed.
@@ -530,6 +533,33 @@ struct ControlAcquisition {
 }
 
 impl FakeScheduler {
+    /// The learned histories this scheduler holds, in recency order.
+    #[must_use]
+    pub fn learned(&self) -> Vec<LearnedHistory> {
+        self.state.lock().history.clone()
+    }
+
+    /// Learns every record of `records`, as [`Self::learn`] does with a [`LearnedChange::Put`].
+    pub fn learn_all(&self, records: &[LearnedHistory]) {
+        for record in records {
+            self.learn(LearnedChange::Put(record.clone()));
+        }
+    }
+
+    /// Learns `change` as an observation would: it updates the held histories and is handed over
+    /// once by [`SchedulerPort::learned_history_changes`].
+    pub fn learn(&self, change: LearnedChange) {
+        let mut state = self.state.lock();
+        match &change {
+            LearnedChange::Put(record) => {
+                state.history.retain(|held| held.key != record.key);
+                state.history.push(record.clone());
+            }
+            LearnedChange::Delete(key) => state.history.retain(|held| held.key != *key),
+        }
+        state.changes.push(change);
+    }
+
     /// Sets the operation available to the attribution API fixture.
     pub fn set_operation_attribution(&self, operation: Option<gang_spi::OperationAttribution>) {
         self.state.lock().operation = operation;
@@ -613,6 +643,7 @@ impl FakeScheduler {
                 actions: ActionsView::default(),
                 operation: None,
                 history: Vec::new(),
+                changes: Vec::new(),
                 failing: Failing::default(),
                 finish_controller: false,
                 retain_drains_fails: false,
@@ -1012,6 +1043,16 @@ impl SchedulerPort for FakeScheduler {
         Ok(())
     }
 
+    async fn learned_history_changes(
+        &self,
+        _now: Timestamp,
+        into: &mut Vec<LearnedChange>,
+    ) -> Result<(), PortError> {
+        into.clear();
+        into.append(&mut self.state.lock().changes);
+        Ok(())
+    }
+
     async fn restore_learned_history(
         &self,
         now: Timestamp,
@@ -1019,6 +1060,7 @@ impl SchedulerPort for FakeScheduler {
     ) -> Result<(), PortError> {
         let mut state = self.state.lock();
         state.history.clear();
+        state.changes.clear();
         state.history.extend(
             records
                 .iter()
@@ -1475,7 +1517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn learned_history_roundtrip_preserves_order_and_expiry() -> TestResult {
+    async fn learned_changes_are_handed_over_once_and_restore_forgets_them() -> TestResult {
         let scheduler = FakeScheduler::new()?;
         let now = Timestamp::from_unix_millis(10);
         let records = vec![
@@ -1505,16 +1547,32 @@ mod tests {
             },
         ];
         scheduler.restore_learned_history(now, &records).await?;
-        let mut out = vec![records[2].clone()];
-        scheduler.learned_history(now, &mut out).await?;
-        assert_eq!(out, records[..2]);
-        scheduler
-            .learned_history(Timestamp::from_unix_millis(20), &mut out)
-            .await?;
-        assert_eq!(out, records[1..2]);
-        scheduler.restore_learned_history(now, &[]).await?;
-        scheduler.learned_history(now, &mut out).await?;
-        assert!(out.is_empty());
+        assert_eq!(
+            scheduler.learned(),
+            records[..2],
+            "restore drops the expired"
+        );
+        let mut out = Vec::new();
+        scheduler.learned_history_changes(now, &mut out).await?;
+        assert!(out.is_empty(), "a restore is not a change");
+
+        scheduler.learn(LearnedChange::Put(records[2].clone()));
+        scheduler.learn(LearnedChange::Delete(records[0].key));
+        scheduler.learned_history_changes(now, &mut out).await?;
+        assert_eq!(
+            out,
+            [
+                LearnedChange::Put(records[2].clone()),
+                LearnedChange::Delete(records[0].key)
+            ]
+        );
+        assert_eq!(
+            scheduler.learned(),
+            [records[1].clone(), records[2].clone()]
+        );
+        out.clear();
+        scheduler.learned_history_changes(now, &mut out).await?;
+        assert!(out.is_empty(), "each change is handed over once");
         Ok(())
     }
 

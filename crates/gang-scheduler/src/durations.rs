@@ -3,13 +3,14 @@
 //! Produces records and keys without a `serde_json` dependency.
 
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
-use gang_spi::{LearnedHistory, RecordKey, RecordKind};
+use gang_spi::{LearnedChange, LearnedHistory, RecordKey, RecordKind};
 
 use crate::history::history_id;
 use crate::sketch::LruMap;
@@ -43,6 +44,18 @@ enum Key {
 enum KeyParts<'a> {
     Target { mnemonic: &'a str, target: &'a str },
     Mnemonic(&'a str),
+}
+
+impl From<KeyParts<'_>> for Key {
+    fn from(parts: KeyParts<'_>) -> Self {
+        match parts {
+            KeyParts::Target { mnemonic, target } => Self::Target {
+                mnemonic: mnemonic.to_owned(),
+                target: target.to_owned(),
+            },
+            KeyParts::Mnemonic(mnemonic) => Self::Mnemonic(mnemonic.to_owned()),
+        }
+    }
 }
 
 trait KeyView {
@@ -242,6 +255,9 @@ pub(crate) struct Runtime {
 pub struct ActionDurations {
     half_window_ms: u64,
     entries: LruMap<Key, Entry>,
+    /// Keys whose persisted record is stale: recorded into or evicted since the last
+    /// [`Self::drain_changes`]. Bounded by the keys touched in between.
+    changed: HashSet<Key>,
 }
 
 impl ActionDurations {
@@ -251,6 +267,7 @@ impl ActionDurations {
         Self {
             half_window_ms: window.get().as_secs() * 1_000 / 2,
             entries: LruMap::new(keys),
+            changed: HashSet::new(),
         }
     }
 
@@ -302,19 +319,19 @@ impl ActionDurations {
             entry.settle(period);
             entry.last_seen_ms = now_ms;
             entry.current.record(execution_ms, slot_ms);
+            if !self.changed.contains(query) {
+                self.changed.insert(Key::from(parts));
+            }
             return;
         }
         let mut entry = Entry::new(period);
         entry.last_seen_ms = now_ms;
         entry.current.record(execution_ms, slot_ms);
-        let owned = match parts {
-            KeyParts::Target { mnemonic, target } => Key::Target {
-                mnemonic: mnemonic.to_owned(),
-                target: target.to_owned(),
-            },
-            KeyParts::Mnemonic(mnemonic) => Key::Mnemonic(mnemonic.to_owned()),
-        };
-        self.entries.put(owned, entry);
+        let owned = Key::from(parts);
+        self.changed.insert(owned.clone());
+        if let Some((evicted, _)) = self.entries.put(owned, entry) {
+            self.changed.insert(evicted);
+        }
     }
 
     /// Returns the learned mean duration for `(target, mnemonic)`, falling back to `mnemonic`.
@@ -415,9 +432,34 @@ impl ActionDurations {
         }
     }
 
+    /// Appends the change of every key whose persisted record is stale, and forgets them: the
+    /// live record of a resident key, or the deletion of one that was evicted or expired.
+    pub fn drain_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
+        let window_ms = self.half_window_ms * 2;
+        for key in self.changed.drain() {
+            let live = self.entries.peek(&key).and_then(|entry| {
+                let expires = entry.last_seen_ms.saturating_add(window_ms);
+                let mut settled = entry.clone();
+                settled.settle(now.as_unix_millis() / self.half_window_ms);
+                (expires > now.as_unix_millis() && settled.expected().is_some()).then(|| {
+                    LearnedHistory {
+                        key: key.record_key(),
+                        body: encode_stored_duration(DURATION_GENERATION, window_ms, &key, entry),
+                        expires_at: Timestamp::from_unix_millis(expires),
+                    }
+                })
+            });
+            into.push(live.map_or_else(
+                || LearnedChange::Delete(key.record_key()),
+                LearnedChange::Put,
+            ));
+        }
+    }
+
     /// Replaces all entries with compatible live records sorted oldest-seen first.
     pub fn restore(&mut self, now: Timestamp, records: &[LearnedHistory]) {
         self.entries.clear();
+        self.changed.clear();
         let window_ms = self.half_window_ms * 2;
         let mut entries = Vec::new();
         for record in records {
@@ -444,7 +486,9 @@ impl ActionDurations {
         }
         entries.sort_by_key(|stored| stored.entry.last_seen_ms);
         for stored in entries {
-            self.entries.put(stored.key, stored.entry);
+            if let Some((evicted, _)) = self.entries.put(stored.key, stored.entry) {
+                self.changed.insert(evicted);
+            }
         }
     }
 }

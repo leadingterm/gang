@@ -14,7 +14,7 @@ use std::time::Duration;
 use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, ScalingConfig};
 use gang_spi::{
-    ActionsView, ControllerDrain, LearnedHistory, ListingLimits, Phase, QueueEnd,
+    ActionsView, ControllerDrain, LearnedChange, LearnedHistory, ListingLimits, Phase, QueueEnd,
     ReplacementReason, SchedulerSnapshot, WorkerCacheStats,
 };
 use gang_types::{
@@ -1726,6 +1726,12 @@ impl Scheduler {
     /// Snapshots all live learned resource and duration histories into `into` (`§5.6`).
     pub fn learned_history(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
         self.learned.snapshot(now, into);
+    }
+
+    /// Appends and forgets the learned histories that changed since the previous call or
+    /// restore: each key once, carrying its latest state (`§5.6`).
+    pub fn learned_history_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
+        self.learned.drain_changes(now, into);
     }
 
     /// Restores compatible live learned resource and duration histories (`§5.6`). Returns how

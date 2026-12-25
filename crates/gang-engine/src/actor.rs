@@ -33,10 +33,10 @@ use gang_scheduler::{
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
-    ExecutionTimes, Fence, InputHydration, KillReason, LearnedHistory, LeaseEpoch, ListingLimits,
-    Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError, QueueEnd, Queued,
-    RecordVersion, Rejection, ReplacementReason, SchedulerSnapshot, WorkerEvacuation,
-    WorkerRetirementApproval,
+    ExecutionTimes, Fence, InputHydration, KillReason, LearnedChange, LearnedHistory, LeaseEpoch,
+    ListingLimits, Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError,
+    QueueEnd, Queued, RecordVersion, Rejection, ReplacementReason, SchedulerSnapshot,
+    WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
     ActionResources, AttemptId, BuildId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
@@ -513,6 +513,13 @@ pub enum ControlMsg {
         into: Vec<LearnedHistory>,
         /// Reply channel returning the filled buffer.
         reply: oneshot::Sender<Vec<LearnedHistory>>,
+    },
+    /// Drain the changes to the learned resource and duration histories.
+    LearnedChanges {
+        /// Wall-clock reading for expiration filtering.
+        now: Timestamp,
+        /// Reply channel returning the changes, each key once.
+        reply: oneshot::Sender<Vec<LearnedChange>>,
     },
     /// Restore compatible live learned resource and duration histories.
     RestoreLearnedHistory {
@@ -1222,6 +1229,11 @@ impl<C: Clock + 'static> ControllerActor<C> {
             } => {
                 self.scheduler.learned_history(wall, &mut into);
                 let _ = reply.send(into);
+            }
+            ControlMsg::LearnedChanges { now: wall, reply } => {
+                let mut changes = Vec::new();
+                self.scheduler.learned_history_changes(wall, &mut changes);
+                let _ = reply.send(changes);
             }
             ControlMsg::RestoreLearnedHistory {
                 now: wall,

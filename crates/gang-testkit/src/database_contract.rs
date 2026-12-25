@@ -55,7 +55,7 @@ macro_rules! database_contract {
     (@history $fresh:expr, $module:path) => {
         $crate::database_contract!(@history_cases $fresh, $module;
             history_restart, history_expiry, history_eviction, history_resource_eviction,
-            history_new_leader, history_incompatible
+            history_new_leader, history_incompatible, history_flush_prefixes
         );
     };
     (@history_cases $fresh:expr, $module:path; $($case:ident),+ $(,)?) => {

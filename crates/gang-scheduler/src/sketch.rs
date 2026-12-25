@@ -9,7 +9,7 @@
 //! attempts teach nothing. Command keys stay on probation until their second sighting or a kill.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -1162,6 +1162,9 @@ struct Inner {
     samples: [u64; 3],
     bytes: [u64; 3],
     probation_bytes: u64,
+    /// Keys whose persisted record is stale: recorded into or evicted since the last
+    /// [`ResourceSketch::drain_changes`]. Bounded by the keys touched in between.
+    changed: HashSet<SketchKey>,
 }
 
 fn key_bytes(key: &SketchKey) -> u64 {
@@ -1213,6 +1216,7 @@ impl Inner {
             };
             self.bytes[i] -= entry_charge(&removed);
             self.evictions[i] += 1;
+            self.changed.insert(removed);
         }
         self.lineage += 1;
         entry.lineage = self.lineage;
@@ -1339,6 +1343,7 @@ impl ResourceSketch {
                 samples: [0; 3],
                 bytes: [0; 3],
                 probation_bytes: 0,
+                changed: HashSet::new(),
             })
             .collect();
         Self {
@@ -1398,6 +1403,7 @@ impl ResourceSketch {
                 family.clear();
             }
             inner.probation.clear();
+            inner.changed.clear();
             inner.bytes = [0; 3];
             inner.probation_bytes = 0;
         }
@@ -1514,12 +1520,14 @@ impl ResourceSketch {
         let entry = if inner.families[family.index()].contains(&key) {
             inner.families[family.index()].get_mut(&key)
         } else {
-            inner.insert(key, Entry::default())
+            inner.insert(key.clone(), Entry::default())
         };
         let Some(entry) = entry else {
             return false;
         };
-        entry.record(observation, window_s, half_life_s, peaks);
+        if entry.record(observation, window_s, half_life_s, peaks) {
+            inner.changed.insert(key);
+        }
         true
     }
 
@@ -1545,6 +1553,7 @@ impl ResourceSketch {
         if !entry.seeded && entry.last_seen_s < cutoff {
             map.pop(key);
             inner.bytes[key.family().index()] -= entry_charge(key);
+            inner.changed.insert(key.clone());
             return None;
         }
         Some(entry.clone())
@@ -1596,6 +1605,7 @@ impl ResourceSketch {
                 let reclaimed = stale.iter().map(entry_charge).sum::<u64>();
                 for key in stale {
                     map.pop(&key);
+                    inner.changed.insert(key);
                 }
                 inner.bytes[family.index()] -= reclaimed;
             }
@@ -1618,6 +1628,26 @@ impl ResourceSketch {
                         visit(key, entry);
                     }
                 }
+            }
+        }
+    }
+
+    /// Hands `visit` every key whose persisted record is stale, and forgets them: `Some(entry)`
+    /// when the key is resident and live, `None` when it was evicted, expired or dropped.
+    pub(crate) fn drain_changes(
+        &mut self,
+        now_s: u64,
+        mut visit: impl FnMut(&SketchKey, Option<&Entry>),
+    ) {
+        let cutoff = now_s.saturating_sub(self.window_s());
+        for inner in &mut self.shards {
+            for key in inner.changed.drain() {
+                let entry = inner.families[key.family().index()]
+                    .peek(&key)
+                    .filter(|entry| {
+                        entry.seeded || (entry.samples > 0 && entry.last_seen_s >= cutoff)
+                    });
+                visit(&key, entry);
             }
         }
     }
@@ -1901,7 +1931,7 @@ impl Entry {
         window_s: u64,
         half_life_s: u64,
         peaks: &mut OperationPeaks,
-    ) {
+    ) -> bool {
         if self.seeded {
             *self = Self {
                 lineage: self.lineage,
@@ -1919,7 +1949,7 @@ impl Entry {
             .checked_sub(obs_period)
             .is_none_or(|age| age > 1)
         {
-            return;
+            return false;
         }
         self.advance(observation.now_s, half_life_s);
         self.samples = self.samples.saturating_add(1);
@@ -1964,6 +1994,7 @@ impl Entry {
             );
         }
         self.seeded = false;
+        true
     }
 
     /// Raises an operation's `contribution` to the dimension `field` selects to `kb`, filing it

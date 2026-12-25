@@ -23,9 +23,9 @@ use gang_scheduler::{Learned, PolicyError, RatesError, Scheduler, SchedulerPolic
 use gang_spi::{
     ActionStore, ActionsView, ApiRequestBody, ApiService, BoxedError, ContentStore,
     ControllerConnections, ControllerDrain, ControllerEndpoints, ControllerReady, ControllerSpec,
-    ControllerStores, EngineStore, FleetSupply, LearnedHistory, ListingLimits, ObservationSink,
-    PortError, ReplacementReason, RequestGate, SchedulerPort, SchedulerSnapshot, SchedulerWorker,
-    WorkerSpec, WorkerStores, WorkerTls,
+    ControllerStores, EngineStore, FleetSupply, LearnedChange, LearnedHistory, ListingLimits,
+    ObservationSink, PortError, ReplacementReason, RequestGate, SchedulerPort, SchedulerSnapshot,
+    SchedulerWorker, WorkerSpec, WorkerStores, WorkerTls,
 };
 use gang_tls::{Alpn, ClientIdentity, ConnectorSettings, Dialer, ServerTrust, TlsConnector};
 use gang_types::{
@@ -413,6 +413,20 @@ impl Engine {
         self.learned.learned_history(now, into).await
     }
 
+    /// Replaces `into` with the learned-history changes since the previous call or restore,
+    /// from live or post-exit retained state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Unavailable`] if no learned state is live or retained.
+    pub async fn learned_history_changes(
+        &self,
+        now: Timestamp,
+        into: &mut Vec<LearnedChange>,
+    ) -> Result<(), PortError> {
+        self.learned.learned_history_changes(now, into).await
+    }
+
     /// Restores compatible learned histories into live or retained learned state.
     ///
     /// # Errors
@@ -741,6 +755,14 @@ impl SchedulerPort for Engine {
         into: &mut Vec<LearnedHistory>,
     ) -> Result<(), PortError> {
         Self::learned_history(self, now, into).await
+    }
+
+    async fn learned_history_changes(
+        &self,
+        now: Timestamp,
+        into: &mut Vec<LearnedChange>,
+    ) -> Result<(), PortError> {
+        Self::learned_history_changes(self, now, into).await
     }
 
     async fn restore_learned_history(
