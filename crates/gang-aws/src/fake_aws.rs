@@ -215,12 +215,6 @@ impl FakeAws {
         imds_client(http_client(), UNREACHABLE_DEADLINE, Some(&self.endpoint))
     }
 
-    /// Stops the endpoint so subsequent requests fail with a connection I/O error.
-    pub(crate) async fn stop(&mut self) {
-        self.server.abort();
-        let _ = (&mut self.server).await;
-    }
-
     /// Locks the fake's state for seeding or inspection.
     ///
     /// The server locks the same state while answering, so hold the guard only briefly and
