@@ -9,10 +9,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use gang_clock::{Clock, Timestamp};
 use gang_tls::{
-    HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
-    HttpTransport, RequestBody, ServerTrust,
+    Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
+    HttpTransport, Progress, RequestBody, ServerTrust,
 };
-use gang_types::{AccessToken, CertSerial, DeviceSecret, Identity, Url};
+use gang_types::{AccessToken, CertSerial, DeviceSecret, Identity, NonZeroDuration, Url};
 use gang_wire::routes::{self, Method, Route};
 use gang_wire::{
     AuthenticateRequest, AuthenticateResponse, Certificate, CreateCertificateRequest,
@@ -26,6 +26,15 @@ use serde::de::DeserializeOwned;
 
 use crate::errors::ClientError;
 use crate::options::ClientOptions;
+
+/// An exchange that nobody waits for, so it may take as long as `window` and is told what it is
+/// waiting for.
+pub(crate) struct Detached {
+    /// How long one exchange may take, retries included.
+    pub window: Duration,
+    /// Told the stages the exchange's connections reach.
+    pub progress: Arc<dyn Progress>,
+}
 
 /// An HTTP client bound to one Gang server.
 ///
@@ -67,19 +76,57 @@ impl ServerApi {
         options: &ClientOptions,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ClientError> {
+        Self::build(base, trust, options, clock, None)
+    }
+
+    /// As [`ServerApi::try_new`], for an exchange nobody waits for: the attempt and the budget
+    /// are at least the `window`, and a connection that has not come up within half of what is
+    /// left of it, but at least the HTTP timeout, is begun again.
+    pub(crate) fn try_new_detached(
+        base: &Url,
+        trust: ServerTrust<'_>,
+        options: &ClientOptions,
+        clock: Arc<dyn Clock>,
+        detached: Detached,
+    ) -> Result<Self, ClientError> {
+        Self::build(base, trust, options, clock, Some(detached))
+    }
+
+    fn build(
+        base: &Url,
+        trust: ServerTrust<'_>,
+        options: &ClientOptions,
+        clock: Arc<dyn Clock>,
+        detached: Option<Detached>,
+    ) -> Result<Self, ClientError> {
         let scheme = HttpScheme::of(base)
             .ok_or_else(|| ClientError::UnsupportedServerUrl { url: base.clone() })?;
         let (transport, protocol) = match scheme {
             HttpScheme::Https => (HttpTransport::Tls { trust }, HttpProtocol::Negotiated),
             HttpScheme::Http => (HttpTransport::Plain, HttpProtocol::Http2),
         };
-        let http = HttpClient::try_new(&HttpSettings {
-            transport,
-            protocol,
-            timeout: options.http_timeout,
-            max_body: options.max_response_size,
-            clock: clock.clone(),
-        })
+        let mut timeout = options.http_timeout;
+        let mut retry_budget = options.api_retry_budget;
+        let mut dialing = Dialing::default();
+        if let Some(Detached { window, progress }) = detached {
+            let window = NonZeroDuration::try_new(window).unwrap_or(options.http_timeout);
+            timeout = timeout.max(window);
+            retry_budget = retry_budget.max(window);
+            dialing = Dialing {
+                redial_floor: Some(options.http_timeout),
+                progress: Some(progress),
+            };
+        }
+        let http = HttpClient::try_new_dialing(
+            &HttpSettings {
+                transport,
+                protocol,
+                timeout,
+                max_body: options.max_response_size,
+                clock: clock.clone(),
+            },
+            dialing,
+        )
         .map_err(|error| client_error(base, error))?;
         Ok(Self {
             http,
@@ -88,7 +135,7 @@ impl ServerApi {
             clock,
             retry_initial: options.api_retry_initial_backoff.get(),
             retry_max: options.api_retry_max_backoff.get(),
-            retry_budget: options.api_retry_budget.get(),
+            retry_budget: retry_budget.get(),
         })
     }
 

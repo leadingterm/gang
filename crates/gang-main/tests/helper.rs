@@ -183,6 +183,10 @@ fn expiring_token_fails_within_the_deadline_while_the_refresh_goes_on() -> TestR
         "{stderr}"
     );
     assert!(
+        stderr.contains("the renewal has been waiting for the server's answer"),
+        "the error names what the renewal waits for: {stderr}"
+    );
+    assert!(
         elapsed >= Duration::from_secs(2),
         "the helper gave up after {elapsed:?}, before its deadline"
     );

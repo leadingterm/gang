@@ -12,6 +12,7 @@ mod client {
     mod interactive;
     mod revoke;
     mod session_pin;
+    mod slow;
     mod token;
     mod whoami;
     mod workload;

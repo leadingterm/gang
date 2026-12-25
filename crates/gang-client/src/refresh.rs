@@ -11,11 +11,15 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
-use gang_clock::Timestamp;
+use std::sync::Arc;
+
+use gang_clock::{Clock, Timestamp};
+use gang_tls::{Progress, Stage};
 use gang_types::{Fix, error_chain};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ClientError;
+use crate::home::ClientHome;
 use crate::options::ClientOptions;
 use crate::session::LoginGeneration;
 use crate::stored::StoredToken;
@@ -96,6 +100,79 @@ pub struct RefreshFailure {
     pub at: Timestamp,
     /// The failure, as the process that met it reports it.
     pub failure: RecordedFailure,
+}
+
+/// What the renewal that holds the client lock is doing, kept in the client directory while it
+/// runs, so that a `gang get` that gives up on waiting for it can say what it is stuck on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshProgress {
+    /// The login the renewal belongs to; a record of another login is ignored.
+    pub(crate) generation: Option<LoginGeneration>,
+    /// When the renewal began what it is doing now.
+    pub since: Timestamp,
+    /// What it is doing, as the end of "the renewal has been ...".
+    pub doing: String,
+}
+
+/// What the renewal a caller gave up on is stuck on: the cause of a
+/// [`ClientError::TokenRefreshTimedOut`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewalStall {
+    /// What the renewal has been doing, as the end of "the renewal has been ...".
+    pub doing: String,
+    /// For how long.
+    pub for_how_long: std::time::Duration,
+}
+
+impl fmt::Display for RenewalStall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the renewal has been {} for {}",
+            self.doing,
+            gang_types::duration::display(self.for_how_long)
+        )
+    }
+}
+
+impl Error for RenewalStall {}
+
+/// The writer of the [`RefreshProgress`] of one renewal. It is told each stage the renewal's
+/// connections reach and writes it down.
+pub(crate) struct ProgressFile {
+    home: ClientHome,
+    clock: Arc<dyn Clock>,
+    generation: Option<LoginGeneration>,
+}
+
+impl ProgressFile {
+    pub(crate) fn new(
+        home: ClientHome,
+        clock: Arc<dyn Clock>,
+        generation: Option<LoginGeneration>,
+    ) -> Self {
+        Self {
+            home,
+            clock,
+            generation,
+        }
+    }
+
+    /// Records that the renewal has begun `doing`. A directory that cannot be written is the
+    /// one the renewal cannot use either, and its own error is the better report.
+    pub(crate) fn doing(&self, doing: impl Into<String>) {
+        let _ = self.home.write_refresh_progress(&RefreshProgress {
+            generation: self.generation,
+            since: self.clock.wall(),
+            doing: doing.into(),
+        });
+    }
+}
+
+impl Progress for ProgressFile {
+    fn reached(&self, stage: Stage) {
+        self.doing(stage.to_string());
+    }
 }
 
 /// A [`ClientError`] captured where it happened: its message, the remedy it names, and its
@@ -208,15 +285,15 @@ mod tests {
     }
 
     #[test]
-    fn default_margins_split_a_ten_minute_token_at_two_minutes_and_thirty_seconds() {
+    fn default_margins_split_a_ten_minute_token_at_half_of_its_life_and_thirty_seconds() {
         let token = stored(issued(), Duration::from_mins(10));
         let options = ClientOptions::default();
         let expires = token.expires_at;
         let ms = Duration::from_millis(1);
 
         let cases = [
-            (Duration::from_mins(2) + ms, Zone::Fresh),
-            (Duration::from_mins(2), Zone::Stale),
+            (Duration::from_mins(5) + ms, Zone::Fresh),
+            (Duration::from_mins(5), Zone::Stale),
             (Duration::from_secs(30) + ms, Zone::Stale),
             (Duration::from_secs(30), Zone::Expiring),
             (Duration::ZERO, Zone::Expiring),
@@ -240,7 +317,7 @@ mod tests {
         let stale = Freshness::of(&token, expires - Duration::from_mins(1), &options);
         let expiring = Freshness::of(&token, expires - Duration::from_secs(5), &options);
 
-        assert_eq!(fresh.reuse_until, expires - Duration::from_mins(2));
+        assert_eq!(fresh.reuse_until, expires - Duration::from_mins(5));
         assert_eq!(stale.reuse_until, expires - Duration::from_secs(30));
         assert_eq!(expiring.reuse_until, expires);
     }
@@ -295,45 +372,50 @@ mod tests {
     }
 
     /// With the default options, a token that lives as long as the shortest the server issues
-    /// (20 seconds) or one minute still has a stale zone that a helper can answer from.
+    /// (20 seconds) or one minute is renewed at half of its life and still has a stale zone that
+    /// a helper can answer from.
     #[test]
     fn short_lived_tokens_keep_a_stale_zone_under_the_default_options() {
         let options = ClientOptions::default();
         let ms = Duration::from_millis(1);
 
-        // (lifetime, remaining, zone): the refresh margin is 20% of the lifetime, the expiry
+        // (lifetime, remaining, zone): the refresh margin is half of the lifetime, the expiry
         // margin half of that.
         let cases = [
             (
                 Duration::from_secs(20),
-                Duration::from_secs(4) + ms,
+                Duration::from_secs(10) + ms,
                 Zone::Fresh,
             ),
-            (Duration::from_secs(20), Duration::from_secs(4), Zone::Stale),
             (
                 Duration::from_secs(20),
-                Duration::from_secs(2) + ms,
+                Duration::from_secs(10),
                 Zone::Stale,
             ),
             (
                 Duration::from_secs(20),
-                Duration::from_secs(2),
+                Duration::from_secs(5) + ms,
+                Zone::Stale,
+            ),
+            (
+                Duration::from_secs(20),
+                Duration::from_secs(5),
                 Zone::Expiring,
             ),
             (
                 Duration::from_mins(1),
-                Duration::from_secs(12) + ms,
+                Duration::from_secs(30) + ms,
                 Zone::Fresh,
             ),
-            (Duration::from_mins(1), Duration::from_secs(12), Zone::Stale),
+            (Duration::from_mins(1), Duration::from_secs(30), Zone::Stale),
             (
                 Duration::from_mins(1),
-                Duration::from_secs(6) + ms,
+                Duration::from_secs(15) + ms,
                 Zone::Stale,
             ),
             (
                 Duration::from_mins(1),
-                Duration::from_secs(6),
+                Duration::from_secs(15),
                 Zone::Expiring,
             ),
         ];
@@ -345,6 +427,31 @@ mod tests {
                 "a {lifetime:?} token with {remaining:?} left"
             );
         }
+    }
+
+    /// A long token is renewed when five minutes of it are left, not at half of its life: more
+    /// patience than that buys nothing, and a renewal every half hour is wasted.
+    #[test]
+    fn a_long_token_is_renewed_five_minutes_before_its_end() {
+        let token = stored(issued(), Duration::from_hours(1));
+        let ms = Duration::from_millis(1);
+
+        assert_eq!(
+            zone(
+                &token,
+                token.expires_at - Duration::from_mins(5) - ms,
+                &ClientOptions::default()
+            ),
+            Zone::Fresh
+        );
+        assert_eq!(
+            zone(
+                &token,
+                token.expires_at - Duration::from_mins(5),
+                &ClientOptions::default()
+            ),
+            Zone::Stale
+        );
     }
 
     #[test]

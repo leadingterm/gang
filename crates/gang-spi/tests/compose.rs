@@ -866,7 +866,7 @@ fn identity_ports_reach_their_plugin() -> Result<(), Box<dyn Error>> {
     let grant = ready(identity.complete_login(challenge.session, &callback_url))?;
     assert_eq!(grant.proof.expose(), "7");
     assert!(matches!(
-        ready(identity.renew(&RefreshToken::new("r"), None)),
+        ready(identity.renew(&RefreshToken::new("r"), None, None)),
         Err(PortError::Unsupported { operation: "renew" })
     ));
     assert_eq!(identity.login(), LoginSupport::Interactive);

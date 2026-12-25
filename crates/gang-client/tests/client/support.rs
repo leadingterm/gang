@@ -1049,6 +1049,7 @@ struct ProviderState {
     revoked: AtomicBool,
     withhold: AtomicBool,
     latest_refresh: Mutex<Option<String>>,
+    patience: Mutex<Vec<Option<NonZeroDuration>>>,
 }
 
 /// Identity providers whose behaviour the test scripts; every provider built from one
@@ -1092,6 +1093,12 @@ impl FakeProviders {
     #[must_use]
     pub fn renew_calls(&self) -> usize {
         self.state.renews.load(Ordering::SeqCst)
+    }
+
+    /// The time each renewal was given to take as a whole, in order.
+    #[must_use]
+    pub fn renew_patience(&self) -> Vec<Option<NonZeroDuration>> {
+        self.state.patience.lock().clone()
     }
 
     /// Makes every refresh token fail to renew, including the latest one.
@@ -1211,9 +1218,11 @@ impl LoginPort for FakeProvider {
         &self,
         refresh_token: &RefreshToken,
         _client: Option<&LoginClient>,
+        patience: Option<NonZeroDuration>,
     ) -> Result<LoginGrant, PortError> {
         let state = &self.providers.state;
         state.renews.fetch_add(1, Ordering::SeqCst);
+        state.patience.lock().push(patience);
         let current = state.latest_refresh.lock().as_deref() == Some(refresh_token.expose());
         if !current || state.revoked.load(Ordering::SeqCst) {
             return Err(PortError::refused(Rejection::InvalidProof));

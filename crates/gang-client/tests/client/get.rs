@@ -68,7 +68,7 @@ fn expires(reply: &str) -> Timestamp {
 }
 
 /// Logs in and moves the clock to `remaining` before the token's expiry. Tokens last ten
-/// minutes; the refresh margin is two minutes and the expiry margin thirty seconds.
+/// minutes; the refresh margin is five minutes and the expiry margin thirty seconds.
 async fn logged_in_with(remaining: Duration) -> Harness {
     let harness = logged_in_harness().await;
     harness
@@ -96,9 +96,9 @@ async fn reply_carries_the_bearer_token_and_when_to_ask_again() {
         parsed(&reply),
         serde_json::json!({
             "headers": {"authorization": ["Bearer gang-token-1"]},
-            "expires": "2024-01-01T00:08:00Z",
+            "expires": "2024-01-01T00:05:00Z",
         }),
-        "a fresh token is cached until it turns stale, two minutes before its expiry"
+        "a fresh token is cached until it turns stale, at half of its life"
     );
     assert_eq!(starts.count(), 0, "a fresh token needs no replacement");
 }
@@ -229,7 +229,7 @@ async fn slow_replacement_of_an_expiring_token_stops_the_wait_and_not_the_exchan
     let error = get.await.expect_err("the replacement never ends");
 
     assert!(
-        matches!(error, ClientError::TokenRefreshTimedOut { deadline: d } if d == deadline),
+        matches!(error, ClientError::TokenRefreshTimedOut { deadline: d, .. } if d == deadline),
         "got {error:?}"
     );
     assert!(

@@ -387,3 +387,44 @@ async fn renewal_without_a_rotated_refresh_token_keeps_the_stored_one() {
         Some(&(provider("google"), renewed_proof))
     );
 }
+
+/// An interactive login whose bearer token and ID token have both lapsed, as after a night.
+async fn lapsed_login() -> Harness {
+    let harness = Harness::start_tls(ConsoleMode::Browser, google()).await;
+    harness.server.accept_proof("google", &proof(1, START));
+    let _logged_in = login(&harness, ClientOptions::default(), None)
+        .await
+        .expect("the loopback login succeeds");
+    harness.providers.withhold_rotated_refresh_tokens();
+    harness.server.accept_proof(
+        "google",
+        &proof(2, START + Duration::from_hours(1) + Duration::from_secs(1)),
+    );
+    harness
+        .clock
+        .advance(Duration::from_hours(1) + Duration::from_secs(1));
+    harness
+}
+
+#[tokio::test]
+async fn a_renewal_nobody_waits_for_gives_the_identity_provider_its_own_time() {
+    let harness = lapsed_login().await;
+
+    let outcome = harness.client().refresh().await.expect("the renewal works");
+
+    assert_eq!(outcome, gang_client::Refresh::Minted);
+    assert_eq!(
+        harness.providers.renew_patience(),
+        [Some(ClientOptions::default().api_retry_budget)],
+        "an absent token leaves the budget of an interactive command"
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_a_caller_waits_for_keeps_the_identity_providers_own_limits() {
+    let harness = lapsed_login().await;
+
+    harness.client().token().await.expect("the token is minted");
+
+    assert_eq!(harness.providers.renew_patience(), [None]);
+}

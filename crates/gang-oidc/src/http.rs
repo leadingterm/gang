@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use gang_clock::Clock;
 use gang_tls::{
-    HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
+    Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
     HttpTransport, RequestBody, ServerTrust,
 };
-use gang_types::Url;
+use gang_types::{NonZeroDuration, Url};
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +29,35 @@ impl Http {
     /// issuer is reached in plaintext. The configured timeout bounds one whole request,
     /// including reading the body, and `max_response_size` caps every response body.
     pub(crate) fn new(config: &OidcConfig, clock: Arc<dyn Clock>) -> Result<Self, OidcError> {
+        Self::build(config, clock, config.http.timeout, Dialing::default())
+    }
+
+    /// As [`Http::new`], for an exchange nobody waits for: one request may take as long as
+    /// `patience` when that is longer than the configured timeout, and a connection that has
+    /// not come up within half of the time left, but at least the configured timeout, is begun
+    /// again.
+    pub(crate) fn patient(
+        config: &OidcConfig,
+        clock: Arc<dyn Clock>,
+        patience: NonZeroDuration,
+    ) -> Result<Self, OidcError> {
+        Self::build(
+            config,
+            clock,
+            config.http.timeout.max(patience),
+            Dialing {
+                redial_floor: Some(config.http.timeout),
+                progress: None,
+            },
+        )
+    }
+
+    fn build(
+        config: &OidcConfig,
+        clock: Arc<dyn Clock>,
+        timeout: NonZeroDuration,
+        dialing: Dialing,
+    ) -> Result<Self, OidcError> {
         let transport = if HttpScheme::of(config.issuer_url.as_url()) == Some(HttpScheme::Https) {
             HttpTransport::Tls {
                 trust: ServerTrust::Bundled,
@@ -36,13 +65,16 @@ impl Http {
         } else {
             HttpTransport::Plain
         };
-        let client = HttpClient::try_new(&HttpSettings {
-            transport,
-            protocol: HttpProtocol::Negotiated,
-            timeout: config.http.timeout,
-            max_body: config.http.max_response_size,
-            clock,
-        })?;
+        let client = HttpClient::try_new_dialing(
+            &HttpSettings {
+                transport,
+                protocol: HttpProtocol::Negotiated,
+                timeout,
+                max_body: config.http.max_response_size,
+                clock,
+            },
+            dialing,
+        )?;
         Ok(Self { client })
     }
 

@@ -12,7 +12,7 @@ use gang_types::{Fix, NonZeroBytes, ProviderName};
 use url::Url;
 
 use crate::bazelrc::display_url;
-use crate::refresh::RecordedFailure;
+use crate::refresh::{RecordedFailure, RenewalStall};
 
 /// The fix of a server that cannot be reached.
 pub(crate) const REACH_FIX: &str = "check --server; for a farm on this machine, run gang local up";
@@ -241,6 +241,9 @@ pub enum ClientError {
     TokenRefreshTimedOut {
         /// The time allowed.
         deadline: Duration,
+        /// What the renewal was doing when the time ran out, when it says.
+        #[source]
+        stalled: Option<RenewalStall>,
     },
     /// The replacement of a bearer token that is about to expire failed. This is the failure
     /// of the refresh process, reported as it reported it: the same message, causes and fix.
@@ -523,6 +526,10 @@ mod tests {
             },
             ClientError::TokenRefreshTimedOut {
                 deadline: Duration::from_secs(5),
+                stalled: Some(RenewalStall {
+                    doing: "connecting to the server".to_owned(),
+                    for_how_long: Duration::from_secs(5),
+                }),
             },
             ClientError::TokenRefreshFailed(RecordedFailure::capture(
                 &ClientError::TokenCommandFailed {
@@ -710,7 +717,10 @@ mod tests {
             (Duration::from_secs(5), "5s"),
             (Duration::from_millis(1500), "1500ms"),
         ] {
-            let error = ClientError::TokenRefreshTimedOut { deadline };
+            let error = ClientError::TokenRefreshTimedOut {
+                deadline,
+                stalled: None,
+            };
 
             assert_eq!(
                 error.to_string(),

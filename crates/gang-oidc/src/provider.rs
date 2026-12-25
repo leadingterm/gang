@@ -63,7 +63,8 @@ impl Provider {
         &self.keys
     }
 
-    pub(crate) async fn discovery(&self) -> Result<Arc<Discovery>, OidcError> {
+    /// The issuer's discovery document, fetched through `http` when none is held.
+    pub(crate) async fn discovery(&self, http: &Http) -> Result<Arc<Discovery>, OidcError> {
         self.discovery
             .get(self.clock(), || async {
                 let mut audiences = vec![self.config.audience.as_str()];
@@ -73,7 +74,7 @@ impl Provider {
                         .iter()
                         .map(Audience::as_str),
                 );
-                Discovery::fetch(&self.http, self.config.issuer_url.as_url(), &audiences).await
+                Discovery::fetch(http, self.config.issuer_url.as_url(), &audiences).await
             })
             .await
     }

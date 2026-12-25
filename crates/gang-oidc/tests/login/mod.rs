@@ -410,7 +410,7 @@ async fn provider_without_a_login_table_is_unsupported() {
     ));
     assert!(matches!(
         provider
-            .renew(&RefreshToken::new("unused-refresh-token"), None)
+            .renew(&RefreshToken::new("unused-refresh-token"), None, None)
             .await,
         Err(PortError::Unsupported { operation: "login" })
     ));
@@ -437,7 +437,7 @@ async fn renew_with_the_stored_refresh_token_yields_a_verifiable_proof() {
     let first = login(&issuer, &provider, &claims).await;
     let refresh = first.refresh_token.expect("login issues a refresh token");
     let renewed = provider
-        .renew(&refresh, None)
+        .renew(&refresh, None, None)
         .await
         .expect("renewal succeeds");
 
@@ -458,7 +458,7 @@ async fn rotating_issuer_replaces_the_refresh_token_and_retires_the_old_one() {
     let first_refresh = first.refresh_token.expect("login issues a refresh token");
 
     let rotated = provider
-        .renew(&first_refresh, None)
+        .renew(&first_refresh, None, None)
         .await
         .expect("renewal succeeds");
     let second_refresh = rotated
@@ -469,11 +469,11 @@ async fn rotating_issuer_replaces_the_refresh_token_and_retires_the_old_one() {
     assert_eq!(verified(&provider, &rotated).await, expected);
 
     provider
-        .renew(&second_refresh, None)
+        .renew(&second_refresh, None, None)
         .await
         .expect("the rotated refresh token renews");
     assert_eq!(
-        rejection(provider.renew(&first_refresh, None).await),
+        rejection(provider.renew(&first_refresh, None, None).await),
         Rejection::InvalidProof
     );
 }
@@ -490,7 +490,7 @@ async fn renewal_without_an_id_token_is_invalid_proof() {
 
     issuer.set_refresh_mode(RefreshMode::NoIdToken);
     assert_eq!(
-        rejection(provider.renew(&refresh, None).await),
+        rejection(provider.renew(&refresh, None, None).await),
         Rejection::InvalidProof
     );
 }
@@ -504,7 +504,7 @@ async fn unknown_refresh_token_is_rejected() {
     assert_eq!(
         rejection(
             provider
-                .renew(&RefreshToken::new("never-issued-refresh-token"), None)
+                .renew(&RefreshToken::new("never-issued-refresh-token"), None, None)
                 .await
         ),
         Rejection::InvalidProof
@@ -626,7 +626,7 @@ async fn renew_without_a_client_uses_the_configured_client() {
         .expect("login completes");
     let refresh = first.refresh_token.expect("login issues a refresh token");
     let renewed = provider
-        .renew(&refresh, None)
+        .renew(&refresh, None, None)
         .await
         .expect("renewal succeeds");
 
@@ -655,7 +655,7 @@ async fn renew_with_the_web_client_uses_that_client() {
         .expect("login completes");
     let refresh = first.refresh_token.expect("login issues a refresh token");
     let renewed = provider
-        .renew(&refresh, Some(&web))
+        .renew(&refresh, Some(&web), None)
         .await
         .expect("renewal succeeds");
 

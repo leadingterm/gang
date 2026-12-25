@@ -1,16 +1,19 @@
 //! `OpenID` Connect login: authorization-code flow with PKCE, and renewal.
 
+use std::sync::Arc;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
 };
-use gang_types::{ClientSecret, LoginSession, Proof, RefreshToken, Url};
+use gang_types::{ClientSecret, LoginSession, NonZeroDuration, Proof, RefreshToken, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::LoginConfig;
 use crate::errors::OidcError;
+use crate::http::Http;
 use crate::provider::Provider;
 
 /// The plugin's secret state of a login in progress, serialized into the [`LoginSession`].
@@ -62,7 +65,7 @@ impl Provider {
     async fn begin(&self, request: &LoginRequest<'_>) -> Result<LoginChallenge, OidcError> {
         let login = self.login_config()?;
         let (client_id, client_secret) = self.client_credentials(request.client);
-        let discovery = self.discovery().await?;
+        let discovery = self.discovery(self.http()).await?;
         let endpoint = discovery.authorization_endpoint()?;
         let state = random_token()?;
         let nonce = random_token()?;
@@ -140,7 +143,7 @@ impl Provider {
             .try_into()
             .map_err(|_| OidcError::MissingCode)?;
 
-        let discovery = self.discovery().await?;
+        let discovery = self.discovery(self.http()).await?;
         let token_endpoint = discovery.token_endpoint()?;
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
@@ -158,7 +161,7 @@ impl Provider {
             .identity
             .ok_or(OidcError::MissingClaim("id_token"))?;
         let principal = self
-            .verify_id_token(&id_token, Some(session.nonce.as_str()))
+            .verify_id_token(self.http(), &id_token, Some(session.nonce.as_str()))
             .await?;
         Ok(LoginGrant {
             proof: Proof::new(id_token),
@@ -171,21 +174,26 @@ impl Provider {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
+        patience: Option<NonZeroDuration>,
     ) -> Result<LoginGrant, OidcError> {
         self.login_config()?;
+        let patient = patience
+            .map(|patience| Http::patient(self.config(), Arc::clone(self.clock()), patience))
+            .transpose()?;
+        let http = patient.as_ref().unwrap_or_else(|| self.http());
         let (client_id, client_secret) = self.client_credentials(client);
-        let discovery = self.discovery().await?;
+        let discovery = self.discovery(http).await?;
         let token_endpoint = discovery.token_endpoint()?;
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.expose()),
         ];
         push_client(&mut form, &client_id, client_secret.as_ref());
-        let response: TokenResponse = self.http().post_form_json(token_endpoint, &form).await?;
+        let response: TokenResponse = http.post_form_json(token_endpoint, &form).await?;
         let id_token = response
             .identity
             .ok_or(OidcError::MissingClaim("id_token"))?;
-        let principal = self.verify_id_token(&id_token, None).await?;
+        let principal = self.verify_id_token(http, &id_token, None).await?;
         Ok(LoginGrant {
             proof: Proof::new(id_token),
             principal,
@@ -221,8 +229,9 @@ impl LoginPort for Provider {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
+        patience: Option<NonZeroDuration>,
     ) -> Result<LoginGrant, PortError> {
-        self.renew_grant(refresh_token, client)
+        self.renew_grant(refresh_token, client, patience)
             .await
             .map_err(PortError::from)
     }

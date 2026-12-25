@@ -30,8 +30,8 @@ use gang_spi::{
 };
 use gang_types::{
     ActionResources, AuthenticationSettings, Bytes, CertSerial, Digest, Fleet, FleetName, FleetSet,
-    Identity, InstanceId, InstanceLifecycle, Isa, LoginSession, MemorySettings, Principal, Proof,
-    ProviderName, RefreshToken, Url, WorkerLifetime,
+    Identity, InstanceId, InstanceLifecycle, Isa, LoginSession, MemorySettings, NonZeroDuration,
+    Principal, Proof, ProviderName, RefreshToken, Url, WorkerLifetime,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -1477,6 +1477,7 @@ impl LoginPort for Token {
         &self,
         _refresh_token: &RefreshToken,
         _client: Option<&LoginClient>,
+        _patience: Option<NonZeroDuration>,
     ) -> Result<LoginGrant, PortError> {
         Err(PortError::Unsupported { operation: "renew" })
     }

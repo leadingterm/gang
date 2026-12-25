@@ -65,7 +65,8 @@ pub struct ClientOptions {
     /// before it fails; the replacement itself goes on. Bazel kills a helper after its default
     /// ten seconds (`--credential_helper_timeout`), so it must stay below that. Must not be zero.
     pub token_refresh_deadline: NonZeroDuration,
-    /// Maximum bearer-token refresh margin as a percentage of its lifetime. Defaults to 20%.
+    /// Maximum bearer-token refresh margin as a percentage of its lifetime. Defaults to 50%: a
+    /// token is renewed at the latest at half of its life.
     pub token_refresh_cap: Percent,
     /// A stored ID token is fresh only while more than this margin remains. Defaults to one
     /// minute; zero is valid.
@@ -126,10 +127,10 @@ impl Default for ClientOptions {
             max_error_message_chars: DEFAULT_MAX_ERROR_MESSAGE_CHARS,
             login_timeout: NonZeroDuration::from_mins(5),
             callback_read_timeout: NonZeroDuration::from_secs(5),
-            token_refresh_margin: Duration::from_mins(2),
+            token_refresh_margin: Duration::from_mins(5),
             token_expiry_margin: Duration::from_secs(30),
             token_refresh_deadline: NonZeroDuration::from_secs(8),
-            token_refresh_cap: Percent::from_percent(20),
+            token_refresh_cap: Percent::from_percent(50),
             id_token_refresh_margin: Duration::from_mins(1),
             browser_command: None,
             max_clock_skew: NonZeroDuration::from_secs(30),
@@ -168,13 +169,13 @@ mod tests {
         );
         assert_eq!(options.login_timeout, NonZeroDuration::from_mins(5));
         assert_eq!(options.callback_read_timeout, NonZeroDuration::from_secs(5));
-        assert_eq!(options.token_refresh_margin, Duration::from_mins(2));
+        assert_eq!(options.token_refresh_margin, Duration::from_mins(5));
         assert_eq!(options.token_expiry_margin, Duration::from_secs(30));
         assert_eq!(
             options.token_refresh_deadline,
             NonZeroDuration::from_secs(8)
         );
-        assert_eq!(options.token_refresh_cap, Percent::from_percent(20));
+        assert_eq!(options.token_refresh_cap, Percent::from_percent(50));
         assert_eq!(options.id_token_refresh_margin, Duration::from_mins(1));
         assert_eq!(options.browser_command, None);
         assert_eq!(options.max_clock_skew, NonZeroDuration::from_secs(30));
@@ -268,13 +269,13 @@ mod tests {
         assert_eq!(options.max_response_size, NonZeroBytes::mib(1));
         assert_eq!(options.callback_max_head_size, NonZeroBytes::kib(64));
         assert_eq!(options.callback_read_timeout, NonZeroDuration::from_secs(5));
-        assert_eq!(options.token_refresh_margin, Duration::from_mins(2));
+        assert_eq!(options.token_refresh_margin, Duration::from_mins(5));
         assert_eq!(options.token_expiry_margin, Duration::from_secs(30));
         assert_eq!(
             options.token_refresh_deadline,
             NonZeroDuration::from_secs(8)
         );
-        assert_eq!(options.token_refresh_cap, Percent::from_percent(20));
+        assert_eq!(options.token_refresh_cap, Percent::from_percent(50));
         assert_eq!(options.id_token_refresh_margin, Duration::from_mins(1));
         assert_eq!(
             options.max_error_message_chars,

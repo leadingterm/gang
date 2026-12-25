@@ -10,7 +10,8 @@ pub mod __private {
     pub use gang_types;
     pub use gang_types::{
         AuthenticationSettings, CertSerial, Digest, Fleet, Identity, InstanceId, LoginSession,
-        Principal, Proof, ProviderName, RefreshToken, Url, WorkerId, WorkerLifetime, string_enum,
+        NonZeroDuration, Principal, Proof, ProviderName, RefreshToken, Url, WorkerId,
+        WorkerLifetime, string_enum,
     };
     pub use serde;
 }

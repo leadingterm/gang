@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use gang_os::PathIo;
 use gang_os::fs::{self, Mode, PRIVATE_FILE, PUBLIC_FILE, PrivateDir};
 
-use crate::refresh::RefreshFailure;
+use crate::refresh::{RefreshFailure, RefreshProgress};
 use crate::session::Session;
 use crate::{ClientError, ClientOptions};
 
@@ -41,6 +41,9 @@ const TOKEN_FILE: &str = "token";
 
 /// File holding the failure of the latest background token refresh (see `RefreshFailure`).
 const REFRESH_FAILURE_FILE: &str = "refresh-failure.json";
+
+/// File holding what the background token refresh under way is doing (see `RefreshProgress`).
+const REFRESH_PROGRESS_FILE: &str = "refresh-progress.json";
 
 /// File holding the identity provider's refresh token.
 const REFRESH_TOKEN_FILE: &str = "refresh-token";
@@ -154,6 +157,40 @@ impl ClientHome {
     #[must_use]
     pub fn refresh_failure_file(&self) -> PathBuf {
         self.dir.join(REFRESH_FAILURE_FILE)
+    }
+
+    /// What the background token refresh under way is doing.
+    #[must_use]
+    pub fn refresh_progress_file(&self) -> PathBuf {
+        self.dir.join(REFRESH_PROGRESS_FILE)
+    }
+
+    /// What the refresh under way for the stored login is doing, if one is under way and says.
+    ///
+    /// # Errors
+    ///
+    /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
+    pub fn refresh_progress(&self) -> Result<Option<RefreshProgress>, ClientError> {
+        let path = self.refresh_progress_file();
+        let Some(bytes) = self.read(&path)? else {
+            return Ok(None);
+        };
+        let progress: RefreshProgress = serde_json::from_slice(&bytes)
+            .map_err(|source| ClientError::Session { path, source })?;
+        let current = Session::load(self)?.and_then(|session| session.generation);
+        Ok((current == progress.generation).then_some(progress))
+    }
+
+    pub(crate) fn write_refresh_progress(
+        &self,
+        progress: &RefreshProgress,
+    ) -> Result<(), ClientError> {
+        let path = self.refresh_progress_file();
+        let bytes = serde_json::to_vec(progress).map_err(|source| ClientError::Session {
+            path: path.clone(),
+            source,
+        })?;
+        self.write_private(&path, &bytes)
     }
 
     /// The failure of the latest refresh of the stored login, if no token was minted since. A

@@ -1,6 +1,8 @@
 //! Identity providers: verifying proofs on the server, obtaining them on the client.
 
-use gang_types::{Ec2InstanceArn, LoginSession, Principal, Proof, RefreshToken, Url};
+use gang_types::{
+    Ec2InstanceArn, LoginSession, NonZeroDuration, Principal, Proof, RefreshToken, Url,
+};
 
 use crate::{PortError, port};
 
@@ -72,6 +74,10 @@ pub trait LoginPort: Send + Sync {
     /// client's id and secret, as a login does. The provider verifies the returned proof and
     /// principal.
     ///
+    /// `patience` is how long the renewal may take as a whole when nobody waits for it (a
+    /// background renewal that is cut off can lose a rotated refresh token), the provider's own
+    /// per-request limits being the floor; `None` keeps the provider's own limits.
+    ///
     /// # Errors
     ///
     /// [`PortError::Unsupported`] (the default) when the provider has no interactive login,
@@ -82,6 +88,7 @@ pub trait LoginPort: Send + Sync {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
+        patience: Option<NonZeroDuration>,
     ) -> Result<LoginGrant, PortError>;
 }
 

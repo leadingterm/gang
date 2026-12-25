@@ -104,7 +104,7 @@ impl RenewalFlights {
                     &seal,
                     &token,
                     verifier.as_ref(),
-                    || verifier.renew(&token, Some(&client)),
+                    || verifier.renew(&token, Some(&client), None),
                 )
                 .await
         });
