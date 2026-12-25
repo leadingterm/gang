@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use gang_clock::{Clock, Patience, SystemClock, TestClock};
 use gang_tls::{
-    Alpn, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpSettings,
+    Alpn, Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpSettings,
     HttpTransport, Progress, RequestBody, ServerTrust, Stage, is_certificate_refused,
 };
 use gang_types::{AccessToken, NonZeroBytes, NonZeroDuration, Url};
@@ -574,8 +574,8 @@ impl Progress for Stages {
 
 fn observed(stages: &Arc<Stages>) -> Dialing {
     Dialing {
-        patience: None,
         progress: Some(stages.clone()),
+        ..Dialing::default()
     }
 }
 
@@ -672,6 +672,7 @@ fn patient(patience: Patience, stages: Option<&Arc<Stages>>) -> Dialing {
     Dialing {
         patience: Some(patience),
         progress: stages.map(|stages| stages.clone() as Arc<dyn Progress>),
+        ..Dialing::default()
     }
 }
 
@@ -762,6 +763,43 @@ async fn a_request_that_was_sent_and_not_answered_ends_after_the_timeout_from_th
         TIMEOUT.get(),
         "the answer was waited for exactly the timeout, counted from the connection"
     );
+}
+
+/// The share of an answer: the first request is waited for half of the patience left, not the
+/// timeout, and is then sent again on a new connection.
+#[tokio::test]
+async fn an_answer_with_a_share_is_waited_for_half_of_the_time_left() {
+    let (port, arrivals) = serve_plain_after_silence(1).await;
+    let clock = Arc::new(TestClock::default());
+    let settings = HttpSettings {
+        clock: clock.clone(),
+        ..plain_settings(HttpProtocol::Http2, MAX_BODY)
+    };
+    let dialing = Dialing {
+        answer: Answer::Share,
+        ..patient(patience_of(&clock, 100), None)
+    };
+    let client = HttpClient::try_new_dialing(&settings, dialing).expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+    let mut request = pin!(client.send_patiently(get(&target)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    while arrivals.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+    }
+
+    // Past the 5 s timeout the answer is still waited for: its share is 50 s.
+    clock.advance(Duration::from_secs(49));
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 1);
+    clock.advance(Duration::from_secs(1));
+    let reply = drive(request, &clock, Duration::from_millis(1), 50)
+        .await
+        .expect("the second connection is served");
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// A dial that fails is dialed again after the wait the patience prescribes, until a server

@@ -42,17 +42,6 @@ impl ClientHome {
             .map(|lock| RenewalLock { _lock: lock }))
     }
 
-    /// Takes the renewal lock, waiting for the exchange that holds it; the wait is a blocking
-    /// thread's, so it does not stall the async runtime, and it is the caller's to bound.
-    pub(crate) async fn lock_renewal(&self) -> Result<RenewalLock, ClientError> {
-        let dir = self.ensure_dir()?;
-        let path = self.dir().join(RENEWAL_LOCK_FILE);
-        let lock = tokio::task::spawn_blocking(move || dir.lock(RENEWAL_LOCK_FILE))
-            .await
-            .map_err(|join| PathIo::new("lock", &path, io::Error::other(join)))??;
-        Ok(RenewalLock { _lock: lock })
-    }
-
     /// Whether an exchange holds the renewal lock now. A record that says an exchange is under
     /// way is true only while this is.
     pub(crate) fn renewal_running(&self) -> Result<bool, ClientError> {

@@ -44,7 +44,7 @@ pub use connector::{ConnectorSettings, TlsConnector};
 pub use dialer::{DialedStream, Dialer};
 pub use errors::{TransportError, is_certificate_refused, is_tls_failure};
 pub use http_client::{
-    Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
+    Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
     HttpStream, HttpTransport, RequestBody,
 };
 pub use incoming::{Failure, Incoming, IncomingSettings, Listener, accept_retrying};

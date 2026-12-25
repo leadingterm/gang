@@ -122,6 +122,21 @@ pub struct HttpSettings<'a> {
     pub clock: Arc<dyn Clock>,
 }
 
+/// How long a request that was sent is waited for before it is sent again, for a client with
+/// patience.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Answer {
+    /// The settings' timeout, counted from the connection coming up. For a server that treats a
+    /// request that arrives twice as the one: a repeat is then never worse than waiting longer.
+    #[default]
+    Timeout,
+    /// The share a connection is given: half of the patience that is left when the connection
+    /// comes up, at least the timeout. For a server that does not: a repeat may be refused as
+    /// the reuse of something already spent, and is the wrong default for an answer that is only
+    /// slow.
+    Share,
+}
+
 /// How a client for a single exchange that nobody waits for opens its connections, beyond the
 /// plain single try.
 ///
@@ -137,6 +152,8 @@ pub struct Dialing {
     pub patience: Option<Patience>,
     /// Told the stages the client's connections reach.
     pub progress: Option<Arc<dyn Progress>>,
+    /// How long a sent request is waited for. Only a client with patience repeats it.
+    pub answer: Answer,
 }
 
 /// A request body and the content type that describes it.
@@ -252,6 +269,7 @@ pub struct HttpClient {
     /// then counts from there.
     connected: Option<Arc<Notify>>,
     patience: Option<Patience>,
+    answer: Answer,
     /// Told when an attempt failed and is made again.
     progress: Option<Arc<dyn Progress>>,
 }
@@ -323,6 +341,7 @@ impl HttpClient {
             clock: Arc::clone(&settings.clock),
             connected,
             patience,
+            answer: dialing.answer,
             progress,
         })
     }
@@ -437,7 +456,13 @@ impl HttpClient {
             result = &mut exchange => return result,
             () = &mut up => {}
         }
-        Clock::timeout(&self.clock, self.timeout.get(), exchange)
+        let answer = match (self.answer, self.patience) {
+            (Answer::Share, Some(patience)) => {
+                (patience.left(&self.clock) / 2).max(self.timeout.get())
+            }
+            _ => self.timeout.get(),
+        };
+        Clock::timeout(&self.clock, answer, exchange)
             .await
             .unwrap_or(Err(HttpError::NoAnswer))
     }

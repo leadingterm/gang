@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gang_clock::{Clock, Patience};
 use gang_tls::{
-    Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
+    Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
     HttpTransport, RequestBody, ServerTrust,
 };
 use gang_types::Url;
@@ -33,9 +33,16 @@ impl Http {
     }
 
     /// As [`Http::new`], for an exchange nobody waits for: every connection takes its share of
-    /// what is left of `patience`, never less than the configured timeout, and a request that
-    /// was sent and not answered is sent again on a new connection until `patience` is spent,
-    /// the configured timeout being how long each answer is waited for.
+    /// what is left of `patience`, never less than the configured timeout, and so does every
+    /// answer.
+    ///
+    /// Nothing at the identity provider shares a grant between two presentations of a refresh
+    /// token, so a request that is sent again after only the configured timeout is the wrong
+    /// default for an answer that is slow rather than lost: a provider that refuses reuse
+    /// (strict rotation, with revocation of the family) would refuse the repeat, and the login
+    /// a longer wait would have kept is gone. The request is therefore sent again only after the
+    /// answer has had the same share as a connection, which is the difference from requests to
+    /// Gang, whose server answers a repeat with the grant it already gave.
     pub(crate) fn patient(
         config: &OidcConfig,
         clock: Arc<dyn Clock>,
@@ -46,7 +53,8 @@ impl Http {
             clock,
             Dialing {
                 patience: Some(patience),
-                progress: None,
+                answer: Answer::Share,
+                ..Dialing::default()
             },
         )
     }

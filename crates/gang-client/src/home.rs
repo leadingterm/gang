@@ -190,7 +190,7 @@ impl ClientHome {
     ///
     /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
     pub fn refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
-        let Some(RenewalRecord::Failed(failure)) = self.read_renewal()? else {
+        let Some(RenewalRecord::Failed { failure, .. }) = self.read_renewal()? else {
             return Ok(None);
         };
         let current = Session::load(self)?.and_then(|session| session.generation);

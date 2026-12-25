@@ -77,9 +77,11 @@ impl ServerApi {
     ///
     /// Sending it again is never worse than giving up. If the first request was processed, its
     /// answer and anything it rotated are lost whether or not it is presented again; if it
-    /// never arrived, the old credential is still good and only a repeat uses it. Many repeats
-    /// fall inside the time the server shares one grant between presentations of a token, which
-    /// is what the short wait for each answer buys.
+    /// never arrived, the old credential is still good and only a repeat uses it. Gang's server
+    /// answers a token presented again with the grant it gave the first time, for its reuse
+    /// window, and a repeat that arrives while the first is still running joins it: that is why
+    /// the answer is waited for only `http_timeout` here, where requests to the identity
+    /// provider, which shares nothing, wait for the share of a dial (see `gang-oidc`).
     pub(crate) fn for_exchange(
         base: &Url,
         trust: ServerTrust<'_>,

@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gang_clock::{Clock, Timestamp};
 use gang_tls::{Progress, Stage};
@@ -106,16 +106,40 @@ pub struct RefreshFailure {
     pub failure: RecordedFailure,
 }
 
+/// Names one exchange: each begins by writing a record with a new one, so that whoever waited
+/// for the lock can tell the exchange it waited for from an earlier one, by the record's
+/// identity and not by the reading of a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExchangeId([u8; 16]);
+
+impl ExchangeId {
+    pub(crate) fn generate() -> Result<Self, ClientError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(ClientError::LoginEntropy)?;
+        Ok(Self(bytes))
+    }
+}
+
 /// The record of the renewal of the stored login's bearer token, kept in the client directory by
-/// whoever holds the renewal lock. An exchange begins by overwriting it, so it describes the
-/// latest exchange and no earlier one; it is absent after one that succeeded.
+/// whoever holds the renewal lock. An exchange begins by overwriting it, as the first thing it
+/// does with the lock, so it describes the latest exchange and no earlier one; it is absent after
+/// one that succeeded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum RenewalRecord {
+    /// An exchange holds the lock and has not yet read the stored login.
+    Starting {
+        /// The exchange.
+        id: ExchangeId,
+        /// When it took the lock.
+        since: Timestamp,
+    },
     /// An exchange is under way, or its holder died: only the renewal lock tells which.
     Renewing {
+        /// The exchange.
+        id: ExchangeId,
         /// The login the exchange belongs to.
-        generation: Option<LoginGeneration>,
+        generation: LoginGeneration,
         /// When the exchange began what it is doing now.
         since: Timestamp,
         /// What it is doing, as the end of "the renewal has been ...".
@@ -125,7 +149,21 @@ pub(crate) enum RenewalRecord {
         last_failure: Option<String>,
     },
     /// The exchange failed.
-    Failed(RefreshFailure),
+    Failed {
+        /// The exchange.
+        id: ExchangeId,
+        /// The failure and the login it belongs to.
+        failure: RefreshFailure,
+    },
+}
+
+impl RenewalRecord {
+    /// The exchange that wrote the record.
+    pub(crate) fn id(&self) -> ExchangeId {
+        match self {
+            Self::Starting { id, .. } | Self::Renewing { id, .. } | Self::Failed { id, .. } => *id,
+        }
+    }
 }
 
 /// What the renewal a caller gave up on is stuck on: the cause of a
@@ -163,34 +201,40 @@ impl Error for RenewalStall {}
 pub(crate) struct RenewalNotes {
     home: ClientHome,
     clock: Arc<dyn Clock>,
-    generation: Option<LoginGeneration>,
+    id: ExchangeId,
+    /// The login the exchange belongs to, once it has read it.
+    generation: OnceLock<LoginGeneration>,
 }
 
 impl RenewalNotes {
-    pub(crate) fn new(
-        home: ClientHome,
-        clock: Arc<dyn Clock>,
-        generation: Option<LoginGeneration>,
-    ) -> Self {
-        Self {
-            home,
-            clock,
-            generation,
-        }
-    }
-
-    /// Begins the record of this exchange, overwriting the one of the exchange before it. A
+    /// Begins the record of a new exchange, overwriting the one of the exchange before it. A
     /// directory that cannot be written is the one the exchange cannot use either, and its own
     /// error is the better report.
-    pub(crate) fn begin(&self, doing: impl Into<String>) {
-        self.write(doing.into(), None);
+    pub(crate) fn begin(home: ClientHome, clock: Arc<dyn Clock>) -> Result<Self, ClientError> {
+        let notes = Self {
+            home,
+            clock,
+            id: ExchangeId::generate()?,
+            generation: OnceLock::new(),
+        };
+        let _ = notes.home.write_renewal(&RenewalRecord::Starting {
+            id: notes.id,
+            since: notes.clock.wall(),
+        });
+        Ok(notes)
+    }
+
+    /// Says which login the exchange belongs to, and what it does first.
+    pub(crate) fn login(&self, generation: LoginGeneration, doing: impl Into<String>) {
+        let _ = self.generation.set(generation);
+        self.doing(doing);
     }
 
     /// Records that the exchange has begun `doing`, keeping how its latest repeated attempt
     /// failed, if one did: the record is the one state there is.
     pub(crate) fn doing(&self, doing: impl Into<String>) {
         let last_failure = self.renewing().and_then(|(_, _, failure)| failure);
-        self.write(doing.into(), last_failure);
+        self.put(self.clock.wall(), doing.into(), last_failure);
     }
 
     /// Records how the latest attempt that is made again failed, beside what the exchange is
@@ -205,44 +249,45 @@ impl RenewalNotes {
     fn renewing(&self) -> Option<(Timestamp, String, Option<String>)> {
         match self.home.read_renewal().ok().flatten()? {
             RenewalRecord::Renewing {
-                generation,
+                id,
                 since,
                 doing,
                 last_failure,
-            } if generation == self.generation => Some((since, doing, last_failure)),
+                ..
+            } if id == self.id => Some((since, doing, last_failure)),
             _ => None,
         }
     }
 
-    fn write(&self, doing: String, last_failure: Option<String>) {
-        self.put(self.clock.wall(), doing, last_failure);
-    }
-
     fn put(&self, since: Timestamp, doing: String, last_failure: Option<String>) {
+        let Some(generation) = self.generation.get() else {
+            return;
+        };
         let _ = self.home.write_renewal(&RenewalRecord::Renewing {
-            generation: self.generation,
+            id: self.id,
+            generation: *generation,
             since,
             doing,
             last_failure,
         });
     }
 
-    /// Records how the exchange ended: nothing after a success, the failure after a failure.
-    /// Best effort, for the reason of [`RenewalNotes::doing`].
+    /// Records how the exchange ended: nothing after a success, or when it never read a login to
+    /// fail for; the failure after a failure. Best effort, for the reason of
+    /// [`RenewalNotes::begin`].
     pub(crate) fn ended(&self, outcome: Result<(), &ClientError>) {
-        let _ = match outcome {
-            Ok(()) => self.home.clear_renewal(),
-            Err(error) => match self.generation {
-                Some(generation) => {
-                    self.home
-                        .write_renewal(&RenewalRecord::Failed(RefreshFailure {
-                            generation,
-                            at: self.clock.wall(),
-                            failure: RecordedFailure::capture(error),
-                        }))
-                }
-                None => self.home.clear_renewal(),
-            },
+        let _ = match (outcome, self.generation.get()) {
+            (Err(error), Some(generation)) => {
+                self.home.write_renewal(&RenewalRecord::Failed {
+                    id: self.id,
+                    failure: RefreshFailure {
+                        generation: *generation,
+                        at: self.clock.wall(),
+                        failure: RecordedFailure::capture(error),
+                    },
+                })
+            }
+            _ => self.home.clear_renewal(),
         };
     }
 }

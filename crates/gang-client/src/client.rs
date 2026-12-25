@@ -5,6 +5,7 @@
 //! concurrent processes never interleave their writes.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,8 +34,8 @@ use crate::options::ClientOptions;
 use crate::proof_source::ProofSource;
 use crate::providers::LoginProviders;
 use crate::refresh::{
-    Freshness, RecordedFailure, Refresh, RefreshStarter, RenewalNotes, RenewalRecord, RenewalStall,
-    Zone,
+    Freshness, RecordedFailure, Refresh, RefreshStarter, RenewalNotes, RenewalRecord,
+    RenewalStall, Zone,
 };
 use crate::session::{LoginGeneration, Session, SessionKind};
 use crate::stored::{StoredToken, jwt_expiry};
@@ -74,6 +75,19 @@ enum Exchanged {
 struct Renewal {
     notes: Arc<RenewalNotes>,
     patience: Option<Patience>,
+}
+
+/// The stored login as an exchange reads it, once, under the client lock, when it begins. The
+/// exchange never reads those files again: a login that replaces them while it runs is a
+/// different login, whose refresh token the exchange must not spend.
+struct Login {
+    /// The session, with the generation the exchange's results are written under.
+    session: Session,
+    generation: LoginGeneration,
+    token: Option<StoredToken>,
+    refresh_token: Option<RefreshToken>,
+    /// The identity provider's proof as stored, fresh or not.
+    id_token: Option<String>,
 }
 
 /// The successful authorization from either login path.
@@ -579,7 +593,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// Takes the renewal lock, waiting for the exchange that holds it within the retry budget.
     async fn await_renewal_lock(&self) -> Result<RenewalLock, ClientError> {
         let budget = self.options.api_retry_budget.get();
-        Clock::timeout(&self.clock, budget, self.home.lock_renewal())
+        Clock::timeout(&self.clock, budget, self.lock_renewal())
             .await
             .map_err(|_| ClientError::TokenRefreshTimedOut {
                 deadline: budget,
@@ -587,24 +601,57 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             })?
     }
 
-    /// The stored login and its token as an exchange under the renewal lock sees them. A login
-    /// from before bearer generations is given one, under the client lock, which is held only
-    /// for that.
-    async fn current_login(&self) -> Result<(Session, Option<StoredToken>), ClientError> {
+    /// Takes the renewal lock, trying it again after each retry delay on the client's clock until
+    /// it is free. Nothing blocks a thread, so a caller that gives up leaves nothing behind.
+    async fn lock_renewal(&self) -> Result<RenewalLock, ClientError> {
+        let every = self.options.api_retry_initial_backoff.get();
+        loop {
+            if let Some(lock) = self.home.try_lock_renewal()? {
+                return Ok(lock);
+            }
+            self.clock.sleep(every).await;
+        }
+    }
+
+    /// The stored login as an exchange under the renewal lock sees it, read under the client lock,
+    /// which is held only for that. A login from before bearer generations is given one.
+    async fn current_login(&self) -> Result<Login, ClientError> {
         let _lock = self.home.lock().await?;
         let mut session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
-        let mut stored = self
+        let mut token = self
             .stored_token()?
             .filter(|stored| stored.generation == session.generation);
-        if session.generation.is_none() {
-            session.generation = Some(LoginGeneration::generate()?);
-            if let Some(stored) = &mut stored {
-                stored.generation = session.generation;
-                self.write_bearer(stored)?;
+        let generation = match session.generation {
+            Some(generation) => generation,
+            None => {
+                let generation = LoginGeneration::generate()?;
+                session.generation = Some(generation);
+                if let Some(token) = &mut token {
+                    token.generation = Some(generation);
+                    self.write_bearer(token)?;
+                }
+                session.store(&self.home)?;
+                generation
             }
-            session.store(&self.home)?;
-        }
-        Ok((session, stored))
+        };
+        let read = |path: PathBuf| self.home.read(&path);
+        Ok(Login {
+            refresh_token: read(self.home.refresh_token_file())?
+                .map(|bytes| RefreshToken::new(String::from_utf8_lossy(&bytes).trim())),
+            id_token: read(self.home.id_token_file())?
+                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned()),
+            session,
+            generation,
+            token,
+        })
+    }
+
+    /// Whether a login other than the one `generation` names is stored now.
+    async fn replaced_since(&self, generation: LoginGeneration) -> Result<bool, ClientError> {
+        let _lock = self.home.lock().await?;
+        Ok(Session::load(&self.home)?
+            .and_then(|session| session.generation)
+            .is_some_and(|stored| stored != generation))
     }
 
     /// The stored session's token as the holder of the renewal lock sees it: the stored one when
@@ -617,20 +664,29 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         _lock: &RenewalLock,
         waiter: Waiter,
     ) -> Result<Exchanged, ClientError> {
-        let (session, stored) = self.current_login().await?;
+        // The exchange begins by overwriting the record of the one before it, before anything
+        // else that can wait.
+        let notes = Arc::new(RenewalNotes::begin(self.home.clone(), self.clock.clone())?);
+        let login = self.current_login().await;
+        let login = match login {
+            Ok(login) => login,
+            Err(error) => {
+                notes.ended(Err(&error));
+                return Err(error);
+            }
+        };
         let now = self.clock.wall();
         // How long the stored token can still be served as it is: nobody is hurt by an exchange
         // that takes until then. No token, or one that is expiring, leaves the limits of an
         // interactive command.
         let mut servable = now + self.options.api_retry_budget.get();
-        let mut session = session;
-        if let Some(stored) = stored {
-            let lease = Lease::new(session, &stored, now, &self.options);
+        if let Some(token) = &login.token {
+            let lease = Lease::new(login.session.clone(), token, now, &self.options);
             if lease.freshness.zone == Zone::Fresh {
+                notes.ended(Ok(()));
                 return Ok(Exchanged::Current(lease));
             }
             servable = servable.max(lease.freshness.reuse_until);
-            session = lease.session;
         }
         let patience = match waiter {
             Waiter::Caller => None,
@@ -640,34 +696,33 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 self.options.api_retry_max_backoff.get(),
             )),
         };
-        let renewal = Renewal {
-            notes: Arc::new(RenewalNotes::new(
-                self.home.clone(),
-                self.clock.clone(),
-                session.generation,
-            )),
-            patience,
-        };
-        // The exchange begins by overwriting the record of the one before it.
-        renewal.notes.begin("starting");
+        let renewal = Renewal { notes, patience };
+        renewal.notes.login(login.generation, "starting");
         let api = ServerApi::for_exchange(
-            &session.server,
-            ServerTrust::from(session.ca_pin.as_ref()),
+            &login.session.server,
+            ServerTrust::from(login.session.ca_pin.as_ref()),
             &self.options,
             self.clock.clone(),
             Dialing {
                 patience,
                 progress: Some(renewal.notes.clone()),
+                ..Dialing::default()
             },
         );
         let minted = match api {
-            Ok(api) => self.mint(&api, &session, &renewal).await,
+            Ok(api) => self.mint(&api, &login, &renewal).await,
             Err(error) => Err(error),
+        };
+        // Whatever the exchange came to, a login that replaced the one it began with is the one
+        // that stands: the command that asked uses it.
+        let minted = match minted {
+            Err(_) if self.replaced_since(login.generation).await.unwrap_or(false) => Ok(None),
+            other => other,
         };
         renewal.notes.ended(minted.as_ref().map(|_| ()));
         Ok(match minted? {
             Some(minted) => {
-                let lease = Lease::new(session, &minted, self.clock.wall(), &self.options);
+                let lease = Lease::new(login.session, &minted, self.clock.wall(), &self.options);
                 Exchanged::Minted(lease)
             }
             None => Exchanged::Superseded,
@@ -679,12 +734,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// did not run.
     async fn commit<T>(
         &self,
-        generation: Option<LoginGeneration>,
+        generation: LoginGeneration,
         write: impl FnOnce() -> Result<T, ClientError>,
     ) -> Result<Option<T>, ClientError> {
         let _lock = self.home.lock().await?;
         let stored = Session::load(&self.home)?.and_then(|session| session.generation);
-        if stored != generation {
+        if stored != Some(generation) {
             return Ok(None);
         }
         write().map(Some)
@@ -710,14 +765,21 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     ///
     /// The errors of [`Client::token`].
     pub async fn refresh(&self) -> Result<Refresh, ClientError> {
+        // The exchange this one may have to wait for has not begun to overwrite the record the
+        // one before it left: note which that is before queueing.
+        let seen = self.home.read_renewal()?.map(|record| record.id());
         let (lock, waited) = match self.home.try_lock_renewal()? {
             Some(lock) => (lock, false),
             None if self.stored_token_is_usable()? => return Ok(Refresh::Running),
-            None => (self.home.lock_renewal().await?, true),
+            None => (self.lock_renewal().await?, true),
         };
         if waited {
             let current = Session::load(&self.home)?.and_then(|session| session.generation);
-            if let Some(RenewalRecord::Failed(failure)) = self.home.read_renewal()?
+            // A failure that is not the one noted before queueing is the failure of an exchange
+            // that began since, the one waited for: the record's identity says so, where the
+            // reading of a clock could not, and a holder that died leaves the record it found.
+            if let Some(RenewalRecord::Failed { id, failure }) = self.home.read_renewal()?
+                && Some(id) != seen
                 && current == Some(failure.generation)
             {
                 return Err(ClientError::TokenRefreshFailed(failure.failure));
@@ -824,7 +886,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         // The failure of a login the server refused outright is of a login that is gone.
         let current = Session::load(&self.home)?.and_then(|session| session.generation);
         let failure = match self.home.read_renewal()? {
-            Some(RenewalRecord::Failed(failure))
+            Some(RenewalRecord::Failed { failure, .. })
                 if current.is_none_or(|generation| generation == failure.generation) =>
             {
                 failure.failure
@@ -850,12 +912,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             since,
             doing,
             last_failure,
+            ..
         } = self.home.read_renewal().ok().flatten()?
         else {
             return None;
         };
         let current = Session::load(&self.home).ok().flatten()?.generation;
-        (current == generation).then(|| RenewalStall {
+        (current == Some(generation)).then(|| RenewalStall {
             doing,
             for_how_long: self.clock.wall().saturating_duration_since(since),
             last_failure,
@@ -957,14 +1020,20 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     async fn mint(
         &self,
         api: &ServerApi,
-        session: &Session,
+        login: &Login,
         renewal: &Renewal,
     ) -> Result<Option<StoredToken>, ClientError> {
-        let generation = session.generation;
+        let session = &login.session;
+        let generation = login.generation;
         if matches!(&session.kind, SessionKind::Device) {
             let request = AuthenticateRequest {
                 provider: session.provider.clone(),
-                credential: Credential::RefreshToken(self.stored_refresh_token()?),
+                credential: Credential::RefreshToken(
+                    login
+                        .refresh_token
+                        .clone()
+                        .ok_or(ClientError::NoRefreshToken)?,
+                ),
             };
             let requested_at = self.clock.wall();
             let response = match api.authenticate(&request).await {
@@ -989,13 +1058,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 .await;
         }
         let stored = match &session.kind {
-            SessionKind::Interactive { .. } => self.stored_id_token()?,
+            SessionKind::Interactive { .. } => self.stored_id_token(login),
             SessionKind::Workload { .. } | SessionKind::Device => None,
         };
         let mut from_store = stored.is_some();
         let mut proof = match stored {
             Some(proof) => proof,
-            None => match self.renew_proof(session, renewal).await? {
+            None => match self.renew_proof(login, renewal).await? {
                 Some(proof) => proof,
                 None => return Ok(None),
             },
@@ -1015,7 +1084,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                     },
                 ) if from_store => {
                     from_store = false;
-                    proof = match self.renew_proof(session, renewal).await? {
+                    proof = match self.renew_proof(login, renewal).await? {
                         Some(proof) => proof,
                         None => return Ok(None),
                     };
@@ -1054,13 +1123,13 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// when a login replaced the stored one meanwhile.
     async fn renew_proof(
         &self,
-        session: &Session,
+        login: &Login,
         renewal: &Renewal,
     ) -> Result<Option<Proof>, ClientError> {
+        let session = &login.session;
         match &session.kind {
-            SessionKind::Interactive { login } => {
-                self.renew(&session.provider, login, session.generation, renewal)
-                    .await
+            SessionKind::Interactive { login: section } => {
+                self.renew(&session.provider, section, login, renewal).await
             }
             SessionKind::Workload { source } => {
                 source.read(&self.clock, &self.options).await.map(Some)
@@ -1074,15 +1143,19 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     async fn renew(
         &self,
         name: &ProviderName,
-        login: &Value,
-        generation: Option<LoginGeneration>,
+        section: &Value,
+        login: &Login,
         renewal: &Renewal,
     ) -> Result<Option<Proof>, ClientError> {
-        let token = self.stored_refresh_token()?;
-        let provider = self.build_provider(name, login)?;
+        let token = login
+            .refresh_token
+            .as_ref()
+            .ok_or(ClientError::NoRefreshToken)?;
+        let generation = login.generation;
+        let provider = self.build_provider(name, section)?;
         renewal.notes.doing(format!("signing in with {name}"));
         let grant = provider
-            .renew(&token, None, renewal.patience)
+            .renew(token, None, renewal.patience)
             .await
             .map_err(renewal_error)?;
         self.commit(generation, || {
@@ -1095,15 +1168,12 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         .await
     }
 
-    /// The stored identity-provider proof, when it stays valid beyond the configured margin.
-    fn stored_id_token(&self) -> Result<Option<Proof>, ClientError> {
-        let Some(bytes) = self.home.read(&self.home.id_token_file())? else {
-            return Ok(None);
-        };
-        let text = String::from_utf8_lossy(&bytes).trim().to_owned();
-        let now = self.clock.wall();
-        let fresh = id_token_fresh(&text, now, self.options.id_token_refresh_margin);
-        Ok(fresh.then(|| Proof::new(text)))
+    /// The identity-provider proof of the login as it was read when the exchange began, when it
+    /// stays valid beyond the configured margin.
+    fn stored_id_token(&self, login: &Login) -> Option<Proof> {
+        let text = login.id_token.as_ref()?;
+        id_token_fresh(text, self.clock.wall(), self.options.id_token_refresh_margin)
+            .then(|| Proof::new(text.clone()))
     }
 
     /// The stored bearer token, when one has been minted.
@@ -1143,15 +1213,6 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     fn forget_interactive_login(&self) -> Result<(), ClientError> {
         self.remove_refresh_token()?;
         self.home.remove(&self.home.id_token_file())
-    }
-
-    /// Reads the stored refresh token.
-    fn stored_refresh_token(&self) -> Result<RefreshToken, ClientError> {
-        let bytes = self
-            .home
-            .read(&self.home.refresh_token_file())?
-            .ok_or(ClientError::NoRefreshToken)?;
-        Ok(RefreshToken::new(String::from_utf8_lossy(&bytes).trim()))
     }
 
     /// Builds the provider of an interactive login and checks that it offers one.
