@@ -4,4 +4,4 @@
 
 ### Upgrade notes
 
-- `gang.cache.small_blob.lookups` falls on upgrade, mostly its `absent` series, because existence checks are no longer counted in it: alarms and dashboards on it need new thresholds.
+- `gang.cache.small_blob.lookups` falls on upgrade, mostly its `absent` series, because existence checks are no longer counted in it: alarms and dashboards on it need new thresholds, and a rollback to v0.4.16 counts them again.
