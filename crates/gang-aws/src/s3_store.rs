@@ -1474,7 +1474,7 @@ impl S3ContentStore {
             || self
                 .small
                 .as_ref()
-                .is_some_and(|cache| cache.get(digest, now).is_some())
+                .is_some_and(|cache| cache.contains_fresh(digest, now))
             || self.backend.existence.contains_fresh(digest, now)
     }
 }
@@ -8201,6 +8201,59 @@ mod tests {
         content.find_missing(&[digests[0]], &mut missing).await?;
         assert_eq!(missing, vec![digests[0]]);
         assert_eq!(fake.state.lock().head_requests, heads_before + 1);
+        Ok(())
+    }
+
+    /// A client asks whether a blob is present before it uploads, for every blob of every action;
+    /// that must not make the blob look recently used, or the checks alone decide what stays.
+    #[tokio::test]
+    async fn an_existence_check_does_not_refresh_a_small_blob() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        // A small-blob cache that holds two blobs of 100 bytes and no third.
+        let cache = make_cache(
+            &fake,
+            clock,
+            json!({"chunking": "none", "tuning": {
+                "small_blob_cache_bytes": "2400B", "small_blob_max_bytes": "128B",
+            }}),
+        )
+        .await?;
+        let store = cache.controller_content_store()?;
+        let blobs: Vec<(Digest, Bytes)> = (0_u8..3)
+            .map(|index| {
+                let bytes = Bytes::from(vec![index; 100]);
+                (Digest::from_bytes(&bytes), bytes)
+            })
+            .collect();
+        for (digest, bytes) in &blobs[..2] {
+            store
+                .write(*digest, BlobStream::from_bytes(bytes.clone()))
+                .await?;
+        }
+
+        let mut missing = Vec::new();
+        store.find_missing(&[blobs[0].0], &mut missing).await?;
+        assert!(missing.is_empty(), "the check finds it");
+        store
+            .write(blobs[2].0, BlobStream::from_bytes(blobs[2].1.clone()))
+            .await?;
+
+        let gets = fake.state.lock().get_requests;
+        let read = store.read(blobs[1].0, ByteRange::FULL).await?;
+        assert_eq!(read.ok_or("missing")?.collect().await?, blobs[1].1);
+        assert_eq!(
+            fake.state.lock().get_requests,
+            gets,
+            "the blob nobody asked about was kept, so the check did not make the other one newer"
+        );
+        let read = store.read(blobs[0].0, ByteRange::FULL).await?;
+        assert_eq!(read.ok_or("missing")?.collect().await?, blobs[0].1);
+        assert_eq!(
+            fake.state.lock().get_requests,
+            gets + 1,
+            "the cache holds two blobs: the one that was asked about was the oldest, and went"
+        );
         Ok(())
     }
 

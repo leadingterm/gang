@@ -963,12 +963,11 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
                 .await
                 .map_err(|err| map_port_error(&err))?
         {
-            let action_result = ActionResult::decode(raw_result).map_err(|err| {
+            let mut action_result = ActionResult::decode(raw_result).map_err(|err| {
                 Status::internal(format!(
                     "corrupt cached ActionResult for {action_digest}: {err}"
                 ))
             })?;
-            let mut action_result = action_result;
             let (complete, held) = self
                 .inliner
                 .fill_checked(&mut action_result, &InlineHints::from(&req))

@@ -149,6 +149,26 @@ impl SmallBlobCache {
         found
     }
 
+    /// Whether a fresh entry is held, for a caller that wants to know and not to read: it is no
+    /// lookup, so it is not reported to the observer, copies nothing and leaves the entry's
+    /// recency alone. An entry past its expiry is removed, as [`Self::get`] would.
+    ///
+    /// A blob that a client's existence check finds here is read next only if a worker lacks it,
+    /// and that read marks it recently used; the check itself says nothing the read will not.
+    pub fn contains_fresh(&self, digest: &Digest, now: Timestamp) -> bool {
+        let mut state = self.state.lock();
+        match state.entries.peek(digest) {
+            Some((_, expiry)) if now < *expiry => true,
+            Some(_) => {
+                if let Some((bytes, _)) = state.entries.pop(digest) {
+                    state.bytes -= bytes.len() as u64 + NODE_OVERHEAD_BYTES;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Removes an entry known to be stale.
     pub fn invalidate(&self, digest: &Digest) {
         let mut state = self.state.lock();
@@ -261,6 +281,40 @@ mod tests {
                 SmallBlobEvent::Expired,
                 SmallBlobEvent::Hit,
             ]
+        );
+    }
+
+    #[test]
+    fn asking_whether_a_blob_is_held_is_no_lookup_and_no_use() {
+        let (cache, events) = observed(2 * (ENTRY_OVERHEAD_BYTES + 2), 3);
+        let now = Timestamp::from_unix_millis(1);
+        let expiry = Timestamp::from_unix_millis(2);
+        let (a, b, c) = (
+            Digest::from_bytes(b"aa"),
+            Digest::from_bytes(b"bb"),
+            Digest::from_bytes(b"cc"),
+        );
+        cache.insert(a, b"aa", expiry, now);
+        cache.insert(b, b"bb", expiry, now);
+
+        assert!(cache.contains_fresh(&a, now));
+        assert!(!cache.contains_fresh(&c, now));
+        assert!(
+            events.lock().is_empty(),
+            "neither answer is a lookup: nothing is reported"
+        );
+        cache.insert(c, b"cc", expiry, now);
+        assert!(
+            !cache.contains_fresh(&a, now),
+            "asking did not make `a` recently used: it was the one pushed out"
+        );
+        assert!(cache.contains_fresh(&b, now));
+
+        assert!(!cache.contains_fresh(&b, expiry), "past its expiry");
+        assert_eq!(
+            cache.resident_bytes(),
+            ENTRY_OVERHEAD_BYTES + 2 + INDEX_OVERHEAD_BYTES,
+            "the expired entry was released, the index charge stays"
         );
     }
 
