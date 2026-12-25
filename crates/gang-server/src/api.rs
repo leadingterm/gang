@@ -17,7 +17,7 @@ use gang_clock::{Clock, Timestamp};
 use gang_insight::{BuildFilter, Builds};
 use gang_spi::{
     ApiRequestBody, ApiResponseBody, ApiService, Authenticated, AuthenticationPort,
-    CertificateIssue, CredentialLifecyclePort, ExpiringRecordPort, LeaderUnavailable, LoginPort,
+    CertificateIssue, CredentialLifecyclePort, ExpiringRecordPort, LeaderUnavailable,
     PortError, ScalingEventSeq, StateRepositoryPort, TokenIssue, WaitingCounts,
 };
 use gang_types::{Identity, NonZeroDuration, Proof, ProviderName, RefreshToken};
@@ -307,14 +307,7 @@ impl<K: Stack> Api<K> {
                 let core = &self.0.core;
                 let grant = device
                     .flights
-                    .renew(
-                        &core.host.repository,
-                        core.host.clock.as_ref(),
-                        device.seal.as_ref(),
-                        &token,
-                        device.verifier.as_ref(),
-                        || device.verifier.renew(&token, Some(&device.client)),
-                    )
+                    .renew_detached(core, &device.seal, &token, &device.verifier, &device.client)
                     .await
                     .map_err(|error| match error {
                         RenewalFailure::Rejected => Status::from(ErrorReason::ProofRejected),

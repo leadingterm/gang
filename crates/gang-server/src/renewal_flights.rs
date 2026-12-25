@@ -1,10 +1,12 @@
 //! Cross-controller single-flight sharing of browser refresh grants.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_clock::Clock;
 use gang_spi::{
-    ExpiringRecordPort, Insert, LoginGrant, PortError, ProofVerifierPort, RecordKind, RecordVersion,
+    ExpiringRecordPort, Insert, LoginClient, LoginGrant, LoginPort, PortError, ProofVerifierPort,
+    RecordKind, RecordVersion,
 };
 use gang_types::{Proof, RefreshToken};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,21 @@ struct Grant {
     refresh_token: Option<String>,
 }
 
+/// What a flight needs of the server it runs in, owned, so that a grant that has begun can run
+/// on a task of its own.
+pub(crate) trait FlightHost: Send + Sync + 'static {
+    /// The shared record store the flights live in.
+    type Repository: ExpiringRecordPort;
+    /// The clock that times them.
+    type Clock: Clock;
+
+    /// The shared record store.
+    fn repository(&self) -> &Self::Repository;
+
+    /// The clock.
+    fn clock(&self) -> &Self::Clock;
+}
+
 /// The reuse window for shared refresh grants.
 pub(crate) struct RenewalFlights {
     reuse: Duration,
@@ -50,6 +67,51 @@ impl RenewalFlights {
     /// Creates a flight store with the given reuse window.
     pub(crate) fn new(reuse: Duration) -> Self {
         Self { reuse }
+    }
+
+    /// Joins an existing flight or performs the one grant for this token, as [`Self::renew`] does,
+    /// with the grant and the writing of its record on a task of their own.
+    ///
+    /// A grant that has begun must finish and be recorded, whoever is still listening: the
+    /// provider may have rotated the token, and only the record hands the new one to anyone. A
+    /// client that hangs up (the connection closes, the handler is dropped) leaves the task
+    /// running, and a client that asks again joins the flight like any other waiter instead of
+    /// meeting an `InFlight` record that nobody will finish for [`IN_FLIGHT_TTL`] and then a
+    /// second grant of the same token. The task is bounded by that same limit, so a hung
+    /// provider or a server that is stopping leaves the record to expire within it.
+    pub(crate) async fn renew_detached<H, V>(
+        self: &Arc<Self>,
+        host: &Arc<H>,
+        seal: &Arc<RenewalSeal>,
+        token: &RefreshToken,
+        verifier: &Arc<V>,
+        client: &LoginClient,
+    ) -> Result<LoginGrant, RenewalFailure>
+    where
+        H: FlightHost,
+        V: ProofVerifierPort + LoginPort + 'static,
+    {
+        let flights = Arc::clone(self);
+        let host = Arc::clone(host);
+        let seal = Arc::clone(seal);
+        let verifier = Arc::clone(verifier);
+        let (token, client) = (token.clone(), client.clone());
+        let task = tokio::spawn(async move {
+            flights
+                .renew(
+                    host.repository(),
+                    host.clock(),
+                    &seal,
+                    &token,
+                    verifier.as_ref(),
+                    || verifier.renew(&token, Some(&client)),
+                )
+                .await
+        });
+        task.await.unwrap_or_else(|error| {
+            tracing::error!(%error, "renewal flight task ended abnormally");
+            Err(RenewalFailure::Unavailable)
+        })
     }
 
     /// Joins an existing flight or performs the one grant for this token.
@@ -194,16 +256,19 @@ impl RenewalFlights {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use gang_clock::TestClock;
-    use gang_spi::{LoginGrant, LoginSupport, PortError, Rejection};
+    use gang_spi::{LoginClient, LoginGrant, LoginSupport, PortError, Rejection};
     use gang_testkit::{FakeRepository, TestResult};
     use gang_types::{ClientSecret, Principal, Proof, RefreshToken};
     use tokio::sync::Notify;
 
-    use super::{IN_FLIGHT_TTL, POLL_INTERVAL, RenewalFailure, RenewalFlights};
+    use super::{
+        FlightHost, IN_FLIGHT_TTL, POLL_INTERVAL, RenewalFailure, RenewalFlights,
+    };
     use crate::renewal_seal::RenewalSeal;
     use crate::test_support_verifier::FakeVerifier;
 
@@ -226,8 +291,146 @@ mod tests {
         verifier
     }
 
+    /// A server with nothing but what a flight runs on.
+    struct TestHost {
+        repository: FakeRepository,
+        clock: TestClock,
+    }
+
+    impl FlightHost for TestHost {
+        type Repository = FakeRepository;
+        type Clock = TestClock;
+
+        fn repository(&self) -> &FakeRepository {
+            &self.repository
+        }
+
+        fn clock(&self) -> &TestClock {
+            &self.clock
+        }
+    }
+
+    fn host() -> Arc<TestHost> {
+        Arc::new(TestHost {
+            repository: FakeRepository::default(),
+            clock: TestClock::default(),
+        })
+    }
+
+    fn web_client() -> LoginClient {
+        LoginClient {
+            id: "web-client".to_owned(),
+            secret: ClientSecret::new("web-secret"),
+        }
+    }
+
+    /// Advances the host's clock by one poll interval after every few turns of the scheduler,
+    /// until `done` says it is over, at most as often as the flight's whole time to live needs.
+    async fn polling_time(host: &TestHost, done: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            host.clock.advance(POLL_INTERVAL);
+        }
+        panic!("the flight did not end in 25 s of test time");
+    }
+
     fn principal() -> Principal {
         Principal::try_new("user@example.org").expect("fixture principal is valid")
+    }
+
+    /// A client that hangs up during the grant drops its handler; the grant has begun and the
+    /// provider may have rotated the token, so it runs to its end and is recorded, and a client
+    /// that asks again joins it: one grant at the provider, the same result.
+    #[tokio::test]
+    async fn a_grant_that_has_begun_finishes_when_the_caller_hangs_up() -> TestResult {
+        let host = host();
+        let seal = Arc::new(RenewalSeal::new(
+            &ClientSecret::new("secret"),
+            "https://example.org",
+        ));
+        let flights = Arc::new(RenewalFlights::new(Duration::from_mins(1)));
+        let verifier = Arc::new(verifier());
+        let token = RefreshToken::new("token");
+        let client = web_client();
+        verifier.renew_to("token", "proof", Some("rotated"));
+        let (started, release) = verifier.pause_renewal();
+        let first = flights.renew_detached(&host, &seal, &token, &verifier, &client);
+        let mut first = std::pin::pin!(first);
+        tokio::select! {
+            () = started.notified() => {}
+            _ = &mut first => panic!("the grant ended before it was released"),
+        }
+
+        // The client hangs up: the handler, and with it this future, is dropped.
+        drop(first);
+        let second = flights.renew_detached(&host, &seal, &token, &verifier, &client);
+        let finished = Arc::new(AtomicUsize::new(0));
+        release.notify_one();
+        let (second, ()) = tokio::join!(
+            async {
+                let grant = second.await;
+                finished.store(1, Ordering::SeqCst);
+                grant
+            },
+            polling_time(&host, || finished.load(Ordering::SeqCst) == 1),
+        );
+
+        let second = second.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(second.proof.expose(), "proof");
+        assert!(
+            second
+                .refresh_token
+                .ok_or("the rotated token is handed to the one that asked again")?
+                .matches("rotated")
+        );
+        assert_eq!(
+            verifier.renewals().len(),
+            1,
+            "one grant at the provider, whoever asked"
+        );
+        Ok(())
+    }
+
+    /// The task is bounded as the flight is: a provider that never answers leaves the record to
+    /// expire within the time to live, and the next ask makes its own grant.
+    #[tokio::test]
+    async fn a_hung_grant_of_a_departed_caller_ends_within_the_time_to_live() -> TestResult {
+        let host = host();
+        let seal = Arc::new(RenewalSeal::new(
+            &ClientSecret::new("secret"),
+            "https://example.org",
+        ));
+        let flights = Arc::new(RenewalFlights::new(Duration::from_mins(1)));
+        let verifier = Arc::new(verifier());
+        let token = RefreshToken::new("token");
+        let client = web_client();
+        verifier.renew_to("token", "proof", None);
+        let (started, _never_released) = verifier.pause_renewal();
+        let first = flights.renew_detached(&host, &seal, &token, &verifier, &client);
+        let mut first = std::pin::pin!(first);
+        tokio::select! {
+            () = started.notified() => {}
+            _ = &mut first => panic!("the grant ended before it was released"),
+        }
+        drop(first);
+
+        host.clock.advance(IN_FLIGHT_TTL);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let second = flights
+            .renew_detached(&host, &seal, &token, &verifier, &web_client())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+
+        assert_eq!(second.proof.expose(), "proof");
+        assert_eq!(verifier.renewals().len(), 2, "the hung grant, then a new one");
+        Ok(())
     }
 
     #[tokio::test]

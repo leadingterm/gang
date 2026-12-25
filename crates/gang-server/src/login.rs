@@ -600,17 +600,12 @@ impl<K: Stack> SessionRoutes<K> {
         let core = &self.0.core;
         let refreshed = mounted
             .flights
-            .renew(
-                &core.host.repository,
-                core.host.clock.as_ref(),
+            .renew_detached(
+                core,
                 &mounted.seal,
                 &renewal.refresh_token,
-                mounted.verifier.as_ref(),
-                || {
-                    mounted
-                        .verifier
-                        .renew(&renewal.refresh_token, Some(&mounted.settings.client))
-                },
+                &mounted.verifier,
+                &mounted.settings.client,
             )
             .await;
         if matches!(refreshed, Err(RenewalFailure::StorageUnavailable)) {
@@ -722,17 +717,12 @@ impl<K: Stack> SessionRoutes<K> {
         }
         let grant = match mounted
             .flights
-            .renew(
-                &core.host.repository,
-                core.host.clock.as_ref(),
+            .renew_detached(
+                core,
                 &mounted.seal,
                 &renewal.refresh_token,
-                mounted.verifier.as_ref(),
-                || {
-                    mounted
-                        .verifier
-                        .renew(&renewal.refresh_token, Some(&login.client))
-                },
+                &mounted.verifier,
+                &login.client,
             )
             .await
         {
