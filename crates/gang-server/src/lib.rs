@@ -67,6 +67,7 @@ mod responses;
 mod revocation;
 mod revocation_refresh;
 mod rollout;
+mod runtime_delay;
 mod security;
 mod server;
 mod settings;
@@ -172,6 +173,7 @@ pub use endpoint::{EndpointRole, PublicEndpoint};
 pub use errors::ServerError;
 pub use history::{HistoryError, LearnedHistoryStore};
 pub use identity::{Provider, Providers};
+pub use runtime_delay::{RuntimeRole, watch_runtime_delay};
 pub use server::Server;
 pub use settings::{
     DeviceSettings, HandshakeSettings, LoginSettings, RequestLimits, ServerSettings, TlsSettings,
