@@ -529,6 +529,7 @@ mod tests {
                 stalled: Some(RenewalStall {
                     doing: "connecting to the server".to_owned(),
                     for_how_long: Duration::from_secs(5),
+                    last_failure: Some("connection refused".to_owned()),
                 }),
             },
             ClientError::TokenRefreshFailed(RecordedFailure::capture(

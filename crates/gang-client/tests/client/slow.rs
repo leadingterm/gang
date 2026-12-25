@@ -333,6 +333,7 @@ async fn the_error_names_what_the_renewal_is_waiting_for() {
     let stalled = stalled.as_ref().expect("the renewal says what it does");
     assert_eq!(stalled.doing, "waiting for the server's answer");
     assert_eq!(stalled.for_how_long, deadline);
+    assert_eq!(stalled.last_failure, None, "no attempt has failed yet");
     assert_eq!(
         error.to_string(),
         "the bearer token was not renewed within 8s"

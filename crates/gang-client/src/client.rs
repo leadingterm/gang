@@ -649,7 +649,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             patience,
         };
         // The exchange begins by overwriting the record of the one before it.
-        renewal.notes.doing("starting");
+        renewal.notes.begin("starting");
         let api = ServerApi::for_exchange(
             &session.server,
             ServerTrust::from(session.ca_pin.as_ref()),
@@ -849,6 +849,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             generation,
             since,
             doing,
+            last_failure,
         } = self.home.read_renewal().ok().flatten()?
         else {
             return None;
@@ -857,6 +858,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         (current == generation).then(|| RenewalStall {
             doing,
             for_how_long: self.clock.wall().saturating_duration_since(since),
+            last_failure,
         })
     }
 

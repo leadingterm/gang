@@ -221,6 +221,9 @@ impl Dialer {
             if left.is_zero() || is_certificate_refused(error.as_ref()) {
                 return Err(error);
             }
+            if let Some(progress) = &self.progress {
+                progress.failed(error.as_ref());
+            }
             if !timed_out {
                 let wait = redial.patience.retry_delay(failures).min(left);
                 redial.clock.sleep(wait).await;

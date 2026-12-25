@@ -548,11 +548,27 @@ async fn request_timeout_fires_when_the_server_never_answers() {
 
 /// Records the stages a client's connections reach.
 #[derive(Default)]
-struct Stages(parking_lot::Mutex<Vec<Stage>>);
+struct Stages(
+    parking_lot::Mutex<Vec<Stage>>,
+    parking_lot::Mutex<Vec<String>>,
+);
+
+impl Stages {
+    /// How each attempt that was made again failed, in order.
+    fn failures(&self) -> Vec<String> {
+        self.1.lock().clone()
+    }
+}
 
 impl Progress for Stages {
     fn reached(&self, stage: Stage) {
         self.0.lock().push(stage);
+    }
+
+    fn failed(&self, error: &(dyn std::error::Error + 'static)) {
+        self.1
+            .lock()
+            .push(gang_types::error_chain(error).to_string());
     }
 }
 
@@ -762,8 +778,10 @@ async fn a_dial_that_is_refused_is_dialed_again_until_the_server_listens() {
         clock: clock.clone(),
         ..plain_settings(HttpProtocol::Http2, MAX_BODY)
     };
-    let client = HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 60), None))
-        .expect("plain client builds");
+    let stages = Arc::new(Stages::default());
+    let client =
+        HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 60), Some(&stages)))
+            .expect("plain client builds");
     let target = url(&format!("http://127.0.0.1:{port}/"));
     let mut request = pin!(client.send(get(&target)));
     let mut cx = Context::from_waker(Waker::noop());
@@ -787,6 +805,14 @@ async fn a_dial_that_is_refused_is_dialed_again_until_the_server_listens() {
         .expect("a dial after the server listens works");
 
     assert_eq!(reply.status, StatusCode::OK);
+    let failures = stages.failures();
+    assert!(!failures.is_empty(), "every refused dial was reported");
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.to_lowercase().contains("refused")),
+        "each names why: {failures:?}"
+    );
 }
 
 #[tokio::test]
@@ -843,8 +869,10 @@ async fn a_request_that_is_not_answered_is_sent_again_on_a_new_connection() {
         clock: clock.clone(),
         ..plain_settings(HttpProtocol::Http2, MAX_BODY)
     };
-    let client = HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 300), None))
-        .expect("plain client builds");
+    let stages = Arc::new(Stages::default());
+    let client =
+        HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 300), Some(&stages)))
+            .expect("plain client builds");
     let target = url(&format!("http://127.0.0.1:{port}/"));
 
     let reply = drive(
@@ -861,6 +889,13 @@ async fn a_request_that_is_not_answered_is_sent_again_on_a_new_connection() {
         arrivals.load(std::sync::atomic::Ordering::SeqCst),
         3,
         "every request went out on a connection of its own"
+    );
+    assert_eq!(
+        stages.failures(),
+        [
+            "the request was sent and not answered",
+            "the request was sent and not answered"
+        ]
     );
 }
 

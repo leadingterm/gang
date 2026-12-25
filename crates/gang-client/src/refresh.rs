@@ -120,6 +120,9 @@ pub(crate) enum RenewalRecord {
         since: Timestamp,
         /// What it is doing, as the end of "the renewal has been ...".
         doing: String,
+        /// How the latest attempt that failed and was made again failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_failure: Option<String>,
     },
     /// The exchange failed.
     Failed(RefreshFailure),
@@ -133,6 +136,9 @@ pub struct RenewalStall {
     pub doing: String,
     /// For how long.
     pub for_how_long: std::time::Duration,
+    /// How the latest attempt that failed and was made again failed: whether the server refuses,
+    /// the name does not resolve or the network is gone is the first thing a person needs.
+    pub last_failure: Option<String>,
 }
 
 impl fmt::Display for RenewalStall {
@@ -142,7 +148,11 @@ impl fmt::Display for RenewalStall {
             "the renewal has been {} for {}",
             self.doing,
             gang_types::duration::display(self.for_how_long)
-        )
+        )?;
+        match &self.last_failure {
+            Some(failure) => write!(formatter, "; the last attempt failed: {failure}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -169,13 +179,51 @@ impl RenewalNotes {
         }
     }
 
-    /// Records that the exchange has begun `doing`. A directory that cannot be written is the
-    /// one the exchange cannot use either, and its own error is the better report.
+    /// Begins the record of this exchange, overwriting the one of the exchange before it. A
+    /// directory that cannot be written is the one the exchange cannot use either, and its own
+    /// error is the better report.
+    pub(crate) fn begin(&self, doing: impl Into<String>) {
+        self.write(doing.into(), None);
+    }
+
+    /// Records that the exchange has begun `doing`, keeping how its latest repeated attempt
+    /// failed, if one did: the record is the one state there is.
     pub(crate) fn doing(&self, doing: impl Into<String>) {
+        let last_failure = self.renewing().and_then(|(_, _, failure)| failure);
+        self.write(doing.into(), last_failure);
+    }
+
+    /// Records how the latest attempt that is made again failed, beside what the exchange is
+    /// doing. Only the latest is kept, and none until an attempt has failed.
+    fn attempt_failed(&self, error: &(dyn Error + 'static)) {
+        if let Some((since, doing, _)) = self.renewing() {
+            self.put(since, doing, Some(error_chain(error).to_string()));
+        }
+    }
+
+    /// What the record of this exchange says now.
+    fn renewing(&self) -> Option<(Timestamp, String, Option<String>)> {
+        match self.home.read_renewal().ok().flatten()? {
+            RenewalRecord::Renewing {
+                generation,
+                since,
+                doing,
+                last_failure,
+            } if generation == self.generation => Some((since, doing, last_failure)),
+            _ => None,
+        }
+    }
+
+    fn write(&self, doing: String, last_failure: Option<String>) {
+        self.put(self.clock.wall(), doing, last_failure);
+    }
+
+    fn put(&self, since: Timestamp, doing: String, last_failure: Option<String>) {
         let _ = self.home.write_renewal(&RenewalRecord::Renewing {
             generation: self.generation,
-            since: self.clock.wall(),
-            doing: doing.into(),
+            since,
+            doing,
+            last_failure,
         });
     }
 
@@ -202,6 +250,10 @@ impl RenewalNotes {
 impl Progress for RenewalNotes {
     fn reached(&self, stage: Stage) {
         self.doing(stage.to_string());
+    }
+
+    fn failed(&self, error: &(dyn Error + 'static)) {
+        self.attempt_failed(error);
     }
 }
 

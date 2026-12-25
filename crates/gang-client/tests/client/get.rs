@@ -336,9 +336,18 @@ async fn an_unreachable_server_is_reported_with_the_reach_fix() {
     let ClientError::TokenRefreshTimedOut { stalled, .. } = &helper_error else {
         panic!("got {helper_error:?}");
     };
-    assert_eq!(
-        stalled.as_ref().map(|stalled| stalled.doing.as_str()),
-        Some("connecting to the server")
+    let stalled = stalled.as_ref().expect("the renewal says what it does");
+    assert_eq!(stalled.doing, "connecting to the server");
+    assert!(
+        stalled
+            .last_failure
+            .as_deref()
+            .is_some_and(|failure| failure.to_lowercase().contains("refused")),
+        "the last attempt's failure is named: {stalled}"
+    );
+    assert!(
+        stalled.to_string().contains("; the last attempt failed: "),
+        "{stalled}"
     );
 
     let error = with_time_passing(&helper.clock, client.refresh())

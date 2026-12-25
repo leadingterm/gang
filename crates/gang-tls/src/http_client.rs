@@ -252,6 +252,8 @@ pub struct HttpClient {
     /// then counts from there.
     connected: Option<Arc<Notify>>,
     patience: Option<Patience>,
+    /// Told when an attempt failed and is made again.
+    progress: Option<Arc<dyn Progress>>,
 }
 
 impl HttpClient {
@@ -306,8 +308,9 @@ impl HttpClient {
             connected = Some(Arc::clone(dialer.connected()));
             builder.pool_max_idle_per_host(0);
         }
-        if let Some(progress) = dialing.progress {
-            dialer = dialer.with_progress(progress);
+        let progress = dialing.progress;
+        if let Some(progress) = &progress {
+            dialer = dialer.with_progress(Arc::clone(progress));
         }
         let client = builder
             .http2_only(settings.protocol == HttpProtocol::Http2)
@@ -320,6 +323,7 @@ impl HttpClient {
             clock: Arc::clone(&settings.clock),
             connected,
             patience,
+            progress,
         })
     }
 
@@ -361,6 +365,9 @@ impl HttpClient {
             let left = patience.left(&self.clock);
             if left.is_zero() || is_certificate_refused(&error) {
                 return Err(error);
+            }
+            if let Some(progress) = &self.progress {
+                progress.failed(&error);
             }
             if matches!(error, HttpError::Connect(_)) {
                 self.clock

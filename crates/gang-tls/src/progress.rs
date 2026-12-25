@@ -1,6 +1,7 @@
 //! What a client's exchange with a server is waiting for, so that a caller that gives up can say
 //! why.
 
+use std::error::Error;
 use std::fmt;
 
 /// A step an exchange with a server goes through, in order.
@@ -35,4 +36,8 @@ impl fmt::Display for Stage {
 pub trait Progress: Send + Sync {
     /// The latest connection has reached `stage`.
     fn reached(&self, stage: Stage);
+
+    /// An attempt failed and is being made again: a connection that did not come up, or a
+    /// request that was sent and not answered.
+    fn failed(&self, error: &(dyn Error + 'static));
 }
