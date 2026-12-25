@@ -290,7 +290,9 @@ mod tests {
     };
     use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
     use aws_smithy_runtime_api::client::result::ConnectorError;
+    use gang_aws_sdk::http_client;
     use gang_clock::{Clock, TestClock};
+    use gang_testkit::ClosedPort;
 
     use super::*;
     use crate::fake_aws::{FakeAws, FakeFailure};
@@ -846,11 +848,34 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    /// Whether `error` or a cause of it is a refused connection.
+    fn is_refused(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut cause = Some(error);
+        while let Some(error) = cause {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+            {
+                return true;
+            }
+            cause = error.source();
+        }
+        false
+    }
+
+    /// A refused connection ends the token PUT as a transient failure. The time is the real one:
+    /// the kernel decides when the refusal arrives, and a clock that jumps to the next timer
+    /// whenever the runtime waits would end the attempt at its limit first.
+    #[tokio::test]
     async fn token_put_io_failure_is_transient() -> Result<(), Box<dyn std::error::Error>> {
-        let mut fake = FakeAws::start().await?;
-        let client = fake.imds_client()?;
-        fake.stop().await;
+        let closed = ClosedPort::bind()?;
+        let config = ProviderConfig::default().with_http_client(http_client());
+        let client = Client::builder()
+            .configure(&config)
+            .endpoint(format!("http://{}", closed.address()))
+            .map_err(|error| error.to_string())?
+            .max_attempts(1)
+            .build();
         let error = client
             .get(TARGET_LIFECYCLE_PATH)
             .await
@@ -860,12 +885,14 @@ mod tests {
             matches!(&error, ImdsError::FailedToLoadToken(token) if token.is_dispatch_failure()),
             "{error:?}"
         );
+        assert!(is_refused(&error), "not a refused connection: {error:?}");
         assert!(matches!(
             imds_error(error),
             AwsError::Call(CallError::Transient { .. })
         ));
         Ok(())
     }
+
     #[tokio::test]
     async fn refused_target_state_failure_is_refused() -> Result<(), Box<dyn std::error::Error>> {
         let fake = FakeAws::start().await?;
