@@ -703,6 +703,64 @@ async fn renewal_in_the_final_fractional_second_preserves_the_refresh_token() {
     assert!(new.expire_time > original.expire_time);
 }
 
+/// A client that hangs up in the middle of a renewal drops its handler. The provider may have
+/// rotated the refresh token by then, so the grant runs to its end and is recorded, and the same
+/// client asking again joins it: one grant at the provider, and the rotated token reaches the
+/// one that asks again.
+#[tokio::test]
+async fn a_client_that_hangs_up_during_a_renewal_does_not_cut_the_grant_off() {
+    let harness = Harness::<TlsDeployment>::token(HarnessOptions::default());
+    let cookie = renewal_cookie(&harness).await;
+    harness
+        .verifier
+        .renew_to("refresh", "admin-proof", Some("rotated"));
+    let (started, release) = harness.verifier.pause_renewal();
+    let mut first = Box::pin(renew(&harness, Some(&cookie)));
+    tokio::select! {
+        () = started.notified() => {}
+        _ = &mut first => panic!("the renewal ended before the provider answered"),
+    }
+
+    drop(first);
+    release.notify_one();
+    let second = renew(&harness, Some(&cookie));
+    let mut second = std::pin::pin!(second);
+    // Time moves a quarter of a second at a time, as it does while a request waits for a flight;
+    // less than the fifteen seconds a flight may stay in flight, which is the old behaviour's wait.
+    let mut waited = 0;
+    let reply = loop {
+        if let std::task::Poll::Ready(reply) = futures::poll!(second.as_mut()) {
+            break reply;
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        harness.clock.advance(Duration::from_millis(250));
+        waited += 1;
+        assert!(
+            waited < 56,
+            "the second request waited longer than 14 s for a grant that was finished"
+        );
+    };
+
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        open_renewal(
+            &reply
+                .set_cookie_value(RENEWAL_COOKIE)
+                .expect("the rotated token is handed to the one that asked again")
+        )
+        .refresh_token
+        .expose(),
+        "rotated"
+    );
+    assert_eq!(
+        harness.verifier.renewals(),
+        vec![("refresh".into(), Some("web-client".into()))],
+        "one grant at the provider"
+    );
+}
+
 #[tokio::test]
 async fn renewal_finishing_after_the_absolute_deadline_issues_no_session() {
     for rotated in [None, Some("rotated")] {
