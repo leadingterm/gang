@@ -17,8 +17,8 @@ use gang_clock::{Clock, Timestamp};
 use gang_insight::{BuildFilter, Builds};
 use gang_spi::{
     ApiRequestBody, ApiResponseBody, ApiService, Authenticated, AuthenticationPort,
-    CertificateIssue, CredentialLifecyclePort, ExpiringRecordPort, LeaderUnavailable,
-    PortError, ScalingEventSeq, StateRepositoryPort, TokenIssue, WaitingCounts,
+    CertificateIssue, CredentialLifecyclePort, ExpiringRecordPort, LeaderUnavailable, PortError,
+    ScalingEventSeq, StateRepositoryPort, TokenIssue, WaitingCounts,
 };
 use gang_types::{Identity, NonZeroDuration, Proof, ProviderName, RefreshToken};
 use gang_wire::name::{self, SESSION};

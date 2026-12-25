@@ -266,9 +266,7 @@ mod tests {
     use gang_types::{ClientSecret, Principal, Proof, RefreshToken};
     use tokio::sync::Notify;
 
-    use super::{
-        FlightHost, IN_FLIGHT_TTL, POLL_INTERVAL, RenewalFailure, RenewalFlights,
-    };
+    use super::{FlightHost, IN_FLIGHT_TTL, POLL_INTERVAL, RenewalFailure, RenewalFlights};
     use crate::renewal_seal::RenewalSeal;
     use crate::test_support_verifier::FakeVerifier;
 
@@ -360,7 +358,7 @@ mod tests {
         verifier.renew_to("token", "proof", Some("rotated"));
         let (started, release) = verifier.pause_renewal();
         let first = flights.renew_detached(&host, &seal, &token, &verifier, &client);
-        let mut first = std::pin::pin!(first);
+        let mut first = Box::pin(first);
         tokio::select! {
             () = started.notified() => {}
             _ = &mut first => panic!("the grant ended before it was released"),
@@ -412,7 +410,7 @@ mod tests {
         verifier.renew_to("token", "proof", None);
         let (started, _never_released) = verifier.pause_renewal();
         let first = flights.renew_detached(&host, &seal, &token, &verifier, &client);
-        let mut first = std::pin::pin!(first);
+        let mut first = Box::pin(first);
         tokio::select! {
             () = started.notified() => {}
             _ = &mut first => panic!("the grant ended before it was released"),
@@ -429,7 +427,11 @@ mod tests {
             .map_err(|error| format!("{error:?}"))?;
 
         assert_eq!(second.proof.expose(), "proof");
-        assert_eq!(verifier.renewals().len(), 2, "the hung grant, then a new one");
+        assert_eq!(
+            verifier.renewals().len(),
+            2,
+            "the hung grant, then a new one"
+        );
         Ok(())
     }
 

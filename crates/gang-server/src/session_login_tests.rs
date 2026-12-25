@@ -715,7 +715,7 @@ async fn a_client_that_hangs_up_during_a_renewal_does_not_cut_the_grant_off() {
         .verifier
         .renew_to("refresh", "admin-proof", Some("rotated"));
     let (started, release) = harness.verifier.pause_renewal();
-    let mut first = std::pin::pin!(renew(&harness, Some(&cookie)));
+    let mut first = Box::pin(renew(&harness, Some(&cookie)));
     tokio::select! {
         () = started.notified() => {}
         _ = &mut first => panic!("the renewal ended before the provider answered"),
