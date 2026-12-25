@@ -122,21 +122,21 @@ impl<K: Clock + 'static> RefreshStarter for InProcessRefresh<'_, K> {
 
 /// A [`RefreshStarter`] that runs the replacement as a task of its own, as `gang __refresh` runs it
 /// beside the helper, and whose wait never ends: the helper's own deadline ends it.
-pub struct SpawnedRefresh {
-    client: Arc<Client<FakeProviders, FakeConsole, Arc<TestClock>>>,
+pub struct SpawnedRefresh<K> {
+    client: Arc<Client<FakeProviders, FakeConsole, K>>,
 }
 
-impl SpawnedRefresh {
+impl<K> SpawnedRefresh<K> {
     /// A starter that refreshes through `client`.
     #[must_use]
-    pub fn through(client: &Arc<Client<FakeProviders, FakeConsole, Arc<TestClock>>>) -> Self {
+    pub fn through(client: &Arc<Client<FakeProviders, FakeConsole, K>>) -> Self {
         Self {
             client: client.clone(),
         }
     }
 }
 
-impl RefreshStarter for SpawnedRefresh {
+impl<K: Clock + 'static> RefreshStarter for SpawnedRefresh<K> {
     fn start(&self) -> impl Future<Output = ()> {
         let client = self.client.clone();
         drop(tokio::spawn(async move { client.refresh().await }));
@@ -164,6 +164,15 @@ pub fn credential_request(harness: &Harness) -> String {
         .join("/cache/blob")
         .expect("the path joins onto the server url");
     serde_json::json!({ "uri": uri }).to_string()
+}
+
+/// Waits for `awaited`, which the test clock cannot drive (real I/O, or a task that waits for
+/// it), for at most half a minute of real time: a test that waits for something that never
+/// comes fails, naming it, instead of hanging.
+pub async fn awaiting<F: Future>(what: &str, awaited: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(30), awaited)
+        .await
+        .unwrap_or_else(|_| panic!("still waiting for {what} after 30 s"))
 }
 
 /// A future being polled by [`join_all`], and its output once it has one.
@@ -385,6 +394,8 @@ struct ServerState {
     forced: Option<ForcedResponse>,
     scripted: VecDeque<ForcedResponse>,
     requests: Vec<(String, String, Option<String>, String)>,
+    /// Told each time a request is recorded.
+    request_notify: Arc<Notify>,
     device_answers: VecDeque<(u16, Option<u64>)>,
     device_calls: Vec<(String, Timestamp)>,
     device_notify: Arc<Notify>,
@@ -395,6 +406,8 @@ struct ServerState {
     mint_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// How many token exchanges are processed and then never answered.
     lost_answers: usize,
+    /// Told each time an exchange has been processed and its answer withheld.
+    answer_lost: Arc<Notify>,
     /// Whether a credential presented again gets the grant it was given the first time.
     share_grants: bool,
     /// The grants given so far, by the credential they answered.
@@ -557,9 +570,12 @@ impl FakeServer {
         gate
     }
 
-    /// Processes the next token exchange fully and never answers it: the answer is lost.
-    pub fn lose_next_answer(&self) {
-        self.state.lock().lost_answers += 1;
+    /// Processes the next token exchange fully and never answers it: the answer is lost. The
+    /// returned signal is given once the exchange has been processed and its answer withheld.
+    pub fn lose_next_answer(&self) -> Arc<Notify> {
+        let mut state = self.state.lock();
+        state.lost_answers += 1;
+        state.answer_lost.clone()
     }
 
     /// Answers a credential that is presented again with the grant it was given before, as the
@@ -629,6 +645,29 @@ impl FakeServer {
         self.state.lock().requests.clone()
     }
 
+    /// How many token exchanges the server has received, answered or not.
+    #[must_use]
+    pub fn exchanges(&self) -> usize {
+        self.state
+            .lock()
+            .requests
+            .iter()
+            .filter(|(_, path, _, _)| path.ends_with(":authenticate"))
+            .count()
+    }
+
+    /// Waits until `count` token exchanges have been received.
+    pub async fn exchanges_reaching(&self, count: usize) {
+        let notify = self.state.lock().request_notify.clone();
+        loop {
+            let arrival = notify.notified();
+            if self.exchanges() >= count {
+                return;
+            }
+            arrival.await;
+        }
+    }
+
     /// Answers every later request of every endpoint with `status` and `body`.
     pub fn force_response(&self, status: u16, body: Vec<u8>) {
         self.force_response_with_headers(status, &[], body);
@@ -679,6 +718,7 @@ fn new_state(info: Server<serde_json::Value>, clock: Arc<TestClock>) -> SharedSe
         token_requests: Vec::new(),
         mint_gate: None,
         lost_answers: 0,
+        answer_lost: Arc::new(Notify::new()),
         share_grants: false,
         granted: std::collections::BTreeMap::new(),
         token_ttl: DEFAULT_TOKEN_TTL,
@@ -692,6 +732,7 @@ fn new_state(info: Server<serde_json::Value>, clock: Arc<TestClock>) -> SharedSe
         forced: None,
         scripted: VecDeque::new(),
         requests: Vec::new(),
+        request_notify: Arc::new(Notify::new()),
         device_answers: VecDeque::new(),
         device_calls: Vec::new(),
         device_notify: Arc::new(Notify::new()),
@@ -763,7 +804,7 @@ async fn dispatch(
         }
     }
     let (response, lost) = {
-        let mut lost = false;
+        let mut lost = None;
         let mut state = shared.lock();
         let bearer = bearer_token(&headers);
         state.requests.push((
@@ -772,6 +813,7 @@ async fn dispatch(
             bearer.clone(),
             body.clone(),
         ));
+        state.request_notify.notify_waiters();
         if let Some(answer) = state.scripted.pop_front() {
             return forced_response(&answer);
         }
@@ -808,7 +850,7 @@ async fn dispatch(
             let answer = authenticate(&mut state, &body);
             if state.lost_answers > 0 {
                 state.lost_answers -= 1;
-                lost = true;
+                lost = Some(state.answer_lost.clone());
             }
             answer
         } else if *route == routes::CREATE_DEVICE_AUTHORIZATION
@@ -829,7 +871,8 @@ async fn dispatch(
         };
         (response, lost)
     };
-    if lost {
+    if let Some(answer_lost) = lost {
+        answer_lost.notify_one();
         std::future::pending::<()>().await;
     }
     response
@@ -1138,6 +1181,7 @@ struct ProviderState {
     withhold: AtomicBool,
     latest_refresh: Mutex<Option<String>>,
     patience: Mutex<Vec<Option<Patience>>>,
+    renewed_with: Mutex<Vec<String>>,
 }
 
 /// Identity providers whose behaviour the test scripts; every provider built from one
@@ -1187,6 +1231,12 @@ impl FakeProviders {
     #[must_use]
     pub fn renew_patience(&self) -> Vec<Option<Patience>> {
         self.state.patience.lock().clone()
+    }
+
+    /// The refresh token each renewal presented, in order.
+    #[must_use]
+    pub fn renewed_with(&self) -> Vec<String> {
+        self.state.renewed_with.lock().clone()
     }
 
     /// Makes every refresh token fail to renew, including the latest one.
@@ -1311,6 +1361,10 @@ impl LoginPort for FakeProvider {
         let state = &self.providers.state;
         state.renews.fetch_add(1, Ordering::SeqCst);
         state.patience.lock().push(patience);
+        state
+            .renewed_with
+            .lock()
+            .push(refresh_token.expose().to_owned());
         let current = state.latest_refresh.lock().as_deref() == Some(refresh_token.expose());
         if !current || state.revoked.load(Ordering::SeqCst) {
             return Err(PortError::refused(Rejection::InvalidProof));
