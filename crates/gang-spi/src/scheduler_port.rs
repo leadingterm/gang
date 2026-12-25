@@ -89,14 +89,16 @@ pub trait SchedulerPort: Send + Sync {
     /// Returns a port error if the scheduler cannot determine the bound.
     fn learned_history_byte_limit(&self) -> Result<std::num::NonZeroUsize, PortError>;
 
-    /// Reuses `into` for the current live learned histories, oldest first.
+    /// Clears `into`, then fills it with every change to the learned histories since the
+    /// previous call or restore, and forgets them: each key at most once, carrying its latest
+    /// state. The caller owns the changes from then on and must keep any it could not persist.
     ///
     /// # Errors
     /// Returns a port error when the scheduler cannot provide its learned state.
-    async fn learned_history(
+    async fn learned_history_changes(
         &self,
         now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
+        into: &mut Vec<LearnedChange>,
     ) -> Result<(), PortError>;
 
     /// Replaces learned state with compatible live records in supplied recency order.
@@ -351,6 +353,15 @@ pub struct ControllerDrain {
     pub workers: Vec<DrainingWorker>,
     /// All owned attempts and pre-handoff public response streams have finished.
     pub complete: bool,
+}
+
+/// How one learned history differs from its persisted record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearnedChange {
+    /// The record now holds this history.
+    Put(LearnedHistory),
+    /// The history is gone: evicted, expired or dropped. Its record should be too.
+    Delete(RecordKey),
 }
 
 /// One versioned learned history and its original expiration.

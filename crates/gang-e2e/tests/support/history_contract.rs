@@ -12,7 +12,8 @@ use gang_scheduler::{
 use gang_server::LearnedHistoryStore;
 use gang_spi::{
     Acquisition, CandidateGeneration, CandidatePriority, ControllerId, ExpiringRecordPort,
-    LeaderLeasePort, LearnedHistory, Lease, LeaseCandidate, PortError, RecordKind, Takeover,
+    LeaderLeasePort, LearnedChange, LearnedHistory, Lease, LeaseCandidate, PortError, RecordKind,
+    Takeover,
 };
 use gang_testkit::TestResult;
 use gang_types::Percent;
@@ -68,8 +69,10 @@ impl HistoryFixture {
             .expected(target, mnemonic, now)
     }
 
-    fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        self.0.lock().snapshot(now, into);
+    fn drain_changes(&self, now: Timestamp) -> Vec<LearnedChange> {
+        let mut changes = Vec::new();
+        self.0.lock().drain_changes(now, &mut changes);
+        changes
     }
 
     fn restore(&self, now: Timestamp, records: &[LearnedHistory]) -> Result<usize, PortError> {
@@ -169,10 +172,28 @@ async fn successor<D: LeaderLeasePort>(
     lease(db, "successor", now, now + 10 * DAY).await
 }
 
-fn snapshot(source: &HistoryFixture, now: u64) -> Vec<LearnedHistory> {
-    let mut records = Vec::new();
-    source.snapshot(at(now), &mut records);
-    records
+/// The histories among `changes`.
+fn puts(changes: &[LearnedChange]) -> Vec<LearnedHistory> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            LearnedChange::Put(record) => Some(record.clone()),
+            LearnedChange::Delete(_) => None,
+        })
+        .collect()
+}
+
+/// Hands `store` what `source` learned since the last call, as the controller does, and writes it.
+async fn persist<D: ExpiringRecordPort>(
+    db: &D,
+    lease: &Lease,
+    store: &mut LearnedHistoryStore,
+    source: &HistoryFixture,
+    now: u64,
+) -> TestResult {
+    store.merge(source.drain_changes(at(now)))?;
+    store.flush(db, lease, at(now)).await?;
+    Ok(())
 }
 
 async fn restore<D: ExpiringRecordPort>(
@@ -209,14 +230,7 @@ pub async fn history_restart<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) ->
             && expected.disk_kb > 0
     );
     let mut writer = store();
-    writer
-        .flush(
-            db,
-            &lease,
-            at(START + 1000),
-            &snapshot(&first, START + 1000),
-        )
-        .await?;
+    persist(db, &lease, &mut writer, &first, START + 1000).await?;
     let lease = successor(db, &lease, START + 2000).await?;
     let second = source(2)?;
     restore(db, &lease, &mut store(), &second, START + 2000).await?;
@@ -243,14 +257,7 @@ pub async fn history_expiry<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -> 
     let key = SketchKey::for_attempt(None, None, "expiry");
     first.observe(&key, START);
     first.record("", "expiry", 900, at(START));
-    store()
-        .flush(
-            db,
-            &lease,
-            at(START + 1000),
-            &snapshot(&first, START + 1000),
-        )
-        .await?;
+    persist(db, &lease, &mut store(), &first, START + 1000).await?;
     let lease = successor(db, &lease, START + 2 * DAY).await?;
     let second = source(2)?;
     restore(db, &lease, &mut store(), &second, START + 2 * DAY).await?;
@@ -273,25 +280,19 @@ pub async fn history_eviction<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -
     let lease = lease(db, "first", START, START + 10 * DAY).await?;
     let first = source(2)?;
     first.record("", "old", 500, at(START));
-    let old = snapshot(&first, START)
+    let learned = first.drain_changes(at(START));
+    let old = puts(&learned)
         .into_iter()
         .find(|r| r.key.kind == RecordKind::DurationHistory)
         .ok_or("eviction fixture has no duration")?;
     let mut writer = store();
-    writer
-        .flush(db, &lease, at(START), std::slice::from_ref(&old))
-        .await?;
+    writer.merge(learned)?;
+    writer.flush(db, &lease, at(START)).await?;
+    assert!(db.get(&old.key, at(START)).await?.is_some());
     for mnemonic in ["one", "two", "three"] {
         first.record("", mnemonic, 700, at(START + 1000));
     }
-    writer
-        .flush(
-            db,
-            &lease,
-            at(START + 1000),
-            &snapshot(&first, START + 1000),
-        )
-        .await?;
+    persist(db, &lease, &mut writer, &first, START + 1000).await?;
     assert!(db.get(&old.key, at(START + 1000)).await?.is_none());
     let lease = successor(db, &lease, START + 2000).await?;
     let mut reader = store();
@@ -311,14 +312,12 @@ pub async fn history_eviction<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -
     {
         larger.record("", name, 1000, at(START + 3000 + index as u64));
     }
-    let large_records = snapshot(&larger, START + 4000);
-    let oldest = large_records
-        .first()
-        .ok_or("capacity fixture has no durations")?
-        .key;
-    reader
-        .flush(db, &lease, at(START + 4000), &large_records)
-        .await?;
+    let oldest = gang_spi::RecordKey {
+        kind: RecordKind::DurationHistory,
+        id: gang_scheduler::history_id(1, &["cap-old"]),
+    };
+    persist(db, &lease, &mut reader, &larger, START + 4000).await?;
+    assert!(db.get(&oldest, at(START + 4000)).await?.is_some());
     let lease = successor(db, &lease, START + 5000).await?;
     let smaller = source(2)?;
     let mut reader = store();
@@ -330,15 +329,65 @@ pub async fn history_eviction<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -
             Some(Duration::from_secs(1))
         );
     }
-    reader
-        .flush(
-            db,
-            &lease,
-            at(START + 5000),
-            &snapshot(&smaller, START + 5000),
-        )
-        .await?;
+    persist(db, &lease, &mut reader, &smaller, START + 5000).await?;
     assert!(db.get(&oldest, at(START + 5000)).await?.is_none());
+    Ok(())
+}
+
+/// A restart after any number of flushes restores exactly what was flushed: what was learned
+/// since the last flush is lost, and what was evicted since an earlier flush is gone.
+///
+/// # Errors
+/// Returns fixture or storage errors.
+/// # Panics
+/// Panics if a restored estimate differs from the one flushed.
+pub async fn history_flush_prefixes<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -> TestResult {
+    let lease = lease(db, "writer", START, START + 10 * DAY).await?;
+    let writer = tiny_source();
+    let mut writer_store = store();
+    let targets: Vec<SketchKey> = (0..5)
+        .map(|index| SketchKey::for_attempt(Some(&format!("//pkg:{index}")), None, ""))
+        .collect();
+    for (round, target) in targets.iter().enumerate() {
+        let round = round as u64;
+        let now = START + (round + 1) * 1000;
+        writer.observe(target, now);
+        writer.record("", &format!("mnemonic{round}"), 100 * (round + 1), at(now));
+        persist(db, &lease, &mut writer_store, &writer, now).await?;
+        let flushed: Vec<_> = targets
+            .iter()
+            .map(|key| writer.lookup_shape(key, now / 1000))
+            .collect();
+        let durations: Vec<_> = (0..=round)
+            .map(|index| writer.expected("", &format!("mnemonic{index}"), at(now)))
+            .collect();
+        // Learned after the flush: a restart does not see it.
+        writer.observe(&targets[0], now + 500);
+        writer.record("", &format!("unflushed{round}"), 7, at(now + 500));
+
+        let restarted = tiny_source();
+        let mut records = Vec::new();
+        store().prepare(db, at(now), &mut records).await?;
+        restarted.restore(at(now), &records)?;
+        for (key, flushed) in targets.iter().zip(&flushed) {
+            assert_eq!(
+                &restarted.lookup_shape(key, now / 1000),
+                flushed,
+                "round {round}: {key:?}"
+            );
+        }
+        for (index, flushed) in durations.iter().enumerate() {
+            assert_eq!(
+                &restarted.expected("", &format!("mnemonic{index}"), at(now)),
+                flushed,
+                "round {round}: mnemonic{index}"
+            );
+        }
+        assert_eq!(
+            restarted.expected("", &format!("unflushed{round}"), at(now)),
+            None
+        );
+    }
     Ok(())
 }
 
@@ -362,14 +411,7 @@ pub async fn history_new_leader<D: ExpiringRecordPort + LeaderLeasePort>(db: &D)
             && expected.disk_kb > 0
     );
     first.record("", "leader", 800, at(START));
-    store()
-        .flush(
-            db,
-            &first_lease,
-            at(START + 1000),
-            &snapshot(&first, START + 1000),
-        )
-        .await?;
+    persist(db, &first_lease, &mut store(), &first, START + 1000).await?;
     let next_lease = lease(db, "second", START + 5001, START + 3 * DAY).await?;
     let second = source(2)?;
     restore(db, &next_lease, &mut store(), &second, START + 6000).await?;
@@ -384,12 +426,12 @@ pub async fn history_new_leader<D: ExpiringRecordPort + LeaderLeasePort>(db: &D)
     Ok(())
 }
 
-/// Incompatible format, window and sampler generation are discarded and deleted on flush.
+/// Incompatible format, window and sampler generation are discarded and left in the store.
 ///
 /// # Errors
 /// Returns fixture or storage errors.
 /// # Panics
-/// Panics if incompatible data is restored or retained.
+/// Panics if incompatible data is restored or deleted.
 pub async fn history_incompatible<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -> TestResult {
     let lease = lease(db, "first", START, START + 10 * DAY).await?;
     let first = source(2)?;
@@ -397,7 +439,7 @@ pub async fn history_incompatible<D: ExpiringRecordPort + LeaderLeasePort>(db: &
         first.observe(&SketchKey::for_attempt(None, None, name), START);
         first.record("", name, 500, at(START));
     }
-    let mut records = snapshot(&first, START);
+    let mut records = puts(&first.drain_changes(at(START)));
     for record in &mut records {
         match record.key.kind {
             RecordKind::ResourceHistory => {
@@ -438,7 +480,8 @@ pub async fn history_incompatible<D: ExpiringRecordPort + LeaderLeasePort>(db: &
         }
     }
     let mut writer = store();
-    writer.flush(db, &lease, at(START), &records).await?;
+    writer.merge(records.iter().cloned().map(LearnedChange::Put))?;
+    writer.flush(db, &lease, at(START)).await?;
     let lease = successor(db, &lease, START + 1000).await?;
     let second = source(2)?;
     let mut reader = store();
@@ -454,16 +497,12 @@ pub async fn history_incompatible<D: ExpiringRecordPort + LeaderLeasePort>(db: &
         );
         assert_eq!(second.expected("", name, at(START + 1000)), None);
     }
-    reader
-        .flush(
-            db,
-            &lease,
-            at(START + 1000),
-            &snapshot(&second, START + 1000),
-        )
-        .await?;
+    persist(db, &lease, &mut reader, &second, START + 1000).await?;
     for record in records {
-        assert!(db.get(&record.key, at(START + 1000)).await?.is_none());
+        assert!(
+            db.get(&record.key, at(START + 1000)).await?.is_some(),
+            "a controller leaves the records it cannot read in the store"
+        );
     }
     Ok(())
 }
@@ -482,11 +521,14 @@ pub async fn history_resource_eviction<D: ExpiringRecordPort + LeaderLeasePort>(
     let old = SketchKey::for_attempt(Some("old-target"), None, "");
     let new = SketchKey::for_attempt(Some("new-target"), None, "");
     first.observe(&old, START);
-    let records = snapshot(&first, START);
+    let learned = first.drain_changes(at(START));
+    let records = puts(&learned);
     assert_eq!(records.len(), 1);
     let old_head = records[0].key;
     let mut writer = store();
-    writer.flush(db, &lease, at(START), &records).await?;
+    writer.merge(learned)?;
+    writer.flush(db, &lease, at(START)).await?;
+    assert!(db.get(&old_head, at(START)).await?.is_some());
     first.observe(&new, START + 1000);
     assert!(first.lookup_shape(&old, (START + 1000) / 1000).is_none());
     let expected = first
@@ -497,14 +539,7 @@ pub async fn history_resource_eviction<D: ExpiringRecordPort + LeaderLeasePort>(
             && expected.cpu_count.is_some_and(|cpu| cpu > 0)
             && expected.disk_kb > 0
     );
-    writer
-        .flush(
-            db,
-            &lease,
-            at(START + 1000),
-            &snapshot(&first, START + 1000),
-        )
-        .await?;
+    persist(db, &lease, &mut writer, &first, START + 1000).await?;
     assert!(db.get(&old_head, at(START + 1000)).await?.is_none());
     let lease = successor(db, &lease, START + 2000).await?;
     let second = tiny_source();
@@ -542,14 +577,7 @@ pub async fn history_rollback_preserves_unread_records<D: ExpiringRecordPort + L
     running.observe(&key, started_ms + 1_000);
     running.observe(&key, started_ms + 2_000);
     let mut running_store = store();
-    running_store
-        .flush(
-            db,
-            &lease,
-            at(started_ms + 4_000),
-            &snapshot(&running, started_ms + 4_000),
-        )
-        .await?;
+    persist(db, &lease, &mut running_store, &running, started_ms + 4_000).await?;
 
     let mut loaded = Vec::new();
     running_store
@@ -581,8 +609,8 @@ async fn assert_rollback_cold_start_and_preservation<D: ExpiringRecordPort + Lea
     started_ms: u64,
 ) -> TestResult {
     // Phase 3: real rollback controller lifecycle (`prepare` -> restore skips unread v6 ->
-    // `prepared(&[])` -> `activate` -> `flush(&[other])`) starts cold and preserves the v6 head
-    // via `LearnedHistoryStore::preserved`.
+    // `imported(&[])` -> `activate` -> flush of `other`) starts cold and leaves the v6 head,
+    // which it never changed.
     let raw_before = db
         .get(&record_key, at(started_ms + 6_000))
         .await?
@@ -609,7 +637,7 @@ async fn assert_rollback_cold_start_and_preservation<D: ExpiringRecordPort + Lea
             .is_none(),
         "unknown future snapshot version must start cold rather than interpret weights"
     );
-    rb_store.prepared(&[]);
+    rb_store.imported(&[]);
 
     let rb_lease = successor(db, v6_lease, started_ms + 6_000).await?;
     rb_store
@@ -618,14 +646,14 @@ async fn assert_rollback_cold_start_and_preservation<D: ExpiringRecordPort + Lea
     let other_key = SketchKey::for_attempt(Some("//pkg:rollback_other"), Some("Rustc"), "");
     let rolled_back = source(2)?;
     rolled_back.observe(&other_key, started_ms + 8_000);
-    rb_store
-        .flush(
-            db,
-            &rb_lease,
-            at(started_ms + 8_000),
-            &snapshot(&rolled_back, started_ms + 8_000),
-        )
-        .await?;
+    persist(
+        db,
+        &rb_lease,
+        &mut rb_store,
+        &rolled_back,
+        started_ms + 8_000,
+    )
+    .await?;
     let raw_after = db
         .get(&record_key, at(started_ms + 8_000))
         .await?

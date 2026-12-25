@@ -571,19 +571,11 @@ impl SchedulerPort for Stub {
         Ok(NonZeroUsize::MAX)
     }
 
-    async fn learned_history(
+    async fn learned_history_changes(
         &self,
-        now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
+        _now: Timestamp,
+        _into: &mut Vec<gang_spi::LearnedChange>,
     ) -> Result<(), PortError> {
-        into.clear();
-        into.extend(
-            self.history
-                .lock()
-                .iter()
-                .filter(|record| record.expires_at > now)
-                .cloned(),
-        );
         Ok(())
     }
 

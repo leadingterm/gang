@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gang_clock::Timestamp;
 use gang_spi::{
-    ApplyRecords, ExpiringRecordPort, LearnedHistory, Lease, MAX_RECORD_BODY_BYTES,
+    ApplyRecords, ExpiringRecordPort, LearnedChange, LearnedHistory, Lease, MAX_RECORD_BODY_BYTES,
     MAX_RECORD_BODY_BYTES_PER_BATCH, MAX_RECORD_CHANGES, PortError, RecordChange, RecordId,
     RecordKey, RecordKind,
 };
@@ -20,7 +20,14 @@ const BATCH_BYTES: usize = MAX_RECORD_BODY_BYTES_PER_BATCH;
 const HEADER: usize = 56;
 const MAGIC: &[u8; 4] = b"GH01";
 
-type DesiredHistory<'a> = BTreeMap<RecordKey, Option<(&'a LearnedHistory, [u8; 32])>>;
+/// What the store still owes the repository for one key.
+#[derive(Debug)]
+enum Owed {
+    /// The record must hold this history, whose body hashes to the fingerprint.
+    Put(Arc<LearnedHistory>, [u8; 32]),
+    /// The record must not exist.
+    Delete,
+}
 
 #[derive(Debug, Clone)]
 struct Head {
@@ -67,7 +74,11 @@ pub enum HistoryError {
     Malformed,
 }
 
-/// Tracks only committed history fingerprints and chunk metadata between snapshots.
+/// Persists the changes of the learned history, and owns every one not yet durable.
+///
+/// A change is owed from [`Self::merge`] until a flush commits it; a failed or fenced flush
+/// keeps it, and a later change to the same key replaces it. Only changed keys are written or
+/// deleted: a record this controller never changed stays as the previous leader left it.
 #[derive(Debug)]
 pub struct LearnedHistoryStore {
     max_record_bytes: NonZeroUsize,
@@ -75,8 +86,8 @@ pub struct LearnedHistoryStore {
     cleanup: BTreeSet<RecordKey>,
     order: Arc<RecordOrder>,
     uncertain: bool,
-    prepared: BTreeMap<RecordKey, ([u8; 32], Timestamp)>,
-    preserved: BTreeSet<RecordKey>,
+    owed: BTreeMap<RecordKey, Owed>,
+    imported_profiles: BTreeMap<RecordKey, ([u8; 32], Timestamp)>,
     canonical_pending: bool,
 }
 
@@ -122,8 +133,8 @@ impl LearnedHistoryStore {
             cleanup: BTreeSet::new(),
             order,
             uncertain: false,
-            prepared: BTreeMap::new(),
-            preserved: BTreeSet::new(),
+            owed: BTreeMap::new(),
+            imported_profiles: BTreeMap::new(),
             canonical_pending: false,
         }
     }
@@ -196,11 +207,12 @@ impl LearnedHistoryStore {
         Ok(())
     }
 
-    /// Stores fingerprints of the native post-import representation, not a second body copy.
-    pub fn prepared(&mut self, records: &[LearnedHistory]) {
-        self.prepared.clear();
-        self.prepared.extend(
-            records
+    /// Remembers the source profiles as imported, so that one still equal to its import is
+    /// never written over a head the previous leader replaced since.
+    pub fn imported(&mut self, profiles: &[LearnedHistory]) {
+        self.imported_profiles.clear();
+        self.imported_profiles.extend(
+            profiles
                 .iter()
                 .map(|record| (record.key, (hash(&record.body), record.expires_at))),
         );
@@ -441,6 +453,7 @@ impl LearnedHistoryStore {
             .collect();
         self.apply(repository, lease, now, &changes).await?;
         for (key, _, head, old) in pending.drain(..) {
+            self.owed.remove(&key);
             for chunk in chunks(key, &head) {
                 self.cleanup.remove(&chunk);
             }
@@ -494,94 +507,162 @@ impl LearnedHistoryStore {
             // Decode one record at a time to validate canonical heads; retain only metadata,
             // not another full learned-history dump and never mutate the running engine.
             self.reconcile(repository, lease, now, None).await?;
-            if self.canonical_pending {
-                self.preserved.extend(self.heads.keys().copied());
-                self.preserved.extend(self.prepared.keys().copied());
-                self.canonical_pending = false;
-            }
+            self.canonical_pending = false;
         }
         Ok(())
     }
 
-    fn desired<'a>(
-        &self,
-        now: Timestamp,
-        records: &'a [LearnedHistory],
-    ) -> Result<DesiredHistory<'a>, HistoryError> {
-        let mut desired = BTreeMap::new();
-        for record in records {
-            if !matches!(
-                record.key.kind,
-                RecordKind::ResourceHistory
-                    | RecordKind::DurationHistory
-                    | RecordKind::SourceProfile
-            ) || record.body.len() > self.max_record_bytes.get()
-            {
-                return Err(HistoryError::Malformed);
-            }
-            let entry = (record.expires_at > now).then(|| (record, hash(&record.body)));
-            if desired.insert(record.key, entry).is_some() {
-                return Err(HistoryError::Malformed);
-            }
-        }
-        Ok(desired)
-    }
-
-    /// Persists a source snapshot, acknowledging each committed batch independently.
+    /// Takes ownership of `changes`, each replacing any change still owed for its key.
     ///
     /// # Errors
-    /// Returns storage or lease errors, or `Malformed` for an invalid or oversized source record.
+    /// Returns `Malformed`, after merging the rest, if a change is not a resource, duration or
+    /// source history or its body exceeds the configured bound; that change is dropped.
+    pub fn merge(
+        &mut self,
+        changes: impl IntoIterator<Item = LearnedChange>,
+    ) -> Result<(), HistoryError> {
+        let mut malformed = false;
+        for change in changes {
+            let (key, owed) = match change {
+                LearnedChange::Put(record) if self.accepts(&record) => {
+                    let fingerprint = hash(&record.body);
+                    (record.key, Owed::Put(Arc::new(record), fingerprint))
+                }
+                LearnedChange::Delete(key) if Self::accepts_kind(key.kind) => (key, Owed::Delete),
+                LearnedChange::Put(_) | LearnedChange::Delete(_) => {
+                    malformed = true;
+                    continue;
+                }
+            };
+            self.owed.insert(key, owed);
+        }
+        if malformed {
+            return Err(HistoryError::Malformed);
+        }
+        Ok(())
+    }
+
+    const fn accepts_kind(kind: RecordKind) -> bool {
+        matches!(
+            kind,
+            RecordKind::ResourceHistory | RecordKind::DurationHistory
+        )
+    }
+
+    fn accepts(&self, record: &LearnedHistory) -> bool {
+        Self::accepts_kind(record.key.kind) && record.body.len() <= self.max_record_bytes.get()
+    }
+
+    /// Owes the source `profiles` that differ from their import, and forgets none: profiles
+    /// are few and have no change feed, so each flush hands over all that are live, and a
+    /// profile nobody renews expires with its record.
+    ///
+    /// # Errors
+    /// Returns `Malformed`, after owing the rest, for a record that is not a source profile
+    /// or exceeds the configured bound.
+    pub fn merge_profiles(
+        &mut self,
+        profiles: &mut Vec<LearnedHistory>,
+    ) -> Result<(), HistoryError> {
+        let changed = profiles.drain(..).filter(|record| {
+            let unchanged = self.imported_profiles.get(&record.key)
+                == Some(&(hash(&record.body), record.expires_at));
+            !unchanged
+        });
+        let mut malformed = false;
+        for record in changed {
+            if record.key.kind != RecordKind::SourceProfile
+                || record.body.len() > self.max_record_bytes.get()
+            {
+                malformed = true;
+                continue;
+            }
+            let fingerprint = hash(&record.body);
+            self.owed
+                .insert(record.key, Owed::Put(Arc::new(record), fingerprint));
+        }
+        if malformed {
+            return Err(HistoryError::Malformed);
+        }
+        Ok(())
+    }
+
+    /// Writes every change still owed, acknowledging each committed batch independently.
+    /// A change that is not committed stays owed for the next flush.
+    ///
+    /// # Errors
+    /// Returns storage or lease errors.
     pub async fn flush<R: ExpiringRecordPort>(
         &mut self,
         repository: &R,
         lease: &Lease,
         now: Timestamp,
-        records: &[LearnedHistory],
     ) -> Result<(), HistoryError> {
         self.reconcile_before_write(repository, lease, now).await?;
-        let desired = self.desired(now, records)?;
         self.clean(repository, lease, now).await?;
-        let removed: Vec<_> = self
-            .heads
-            .keys()
-            .copied()
-            .filter(|key| {
-                !self.preserved.contains(key) && desired.get(key).is_none_or(Option::is_none)
+        self.delete_owed(repository, lease, now).await?;
+        self.clean(repository, lease, now).await?;
+        self.put_owed(repository, lease, now).await
+    }
+
+    /// Deletes the records of the keys owed a deletion, and of the keys owed a history that
+    /// has already expired.
+    async fn delete_owed<R: ExpiringRecordPort>(
+        &mut self,
+        repository: &R,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> Result<(), HistoryError> {
+        let deletions: Vec<RecordKey> = self
+            .owed
+            .iter()
+            .filter(|(_, owed)| match owed {
+                Owed::Delete => true,
+                Owed::Put(record, _) => record.expires_at <= now,
             })
+            .map(|(&key, _)| key)
             .collect();
-        for batch in removed.chunks(BATCH_LIMIT) {
+        let (stored, absent): (Vec<_>, Vec<_>) = deletions
+            .into_iter()
+            .partition(|key| self.heads.contains_key(key));
+        for key in absent {
+            self.owed.remove(&key);
+        }
+        for batch in stored.chunks(BATCH_LIMIT) {
             let changes: Vec<_> = batch
                 .iter()
                 .map(|&key| RecordChange::Delete { key })
                 .collect();
             self.apply(repository, lease, now, &changes).await?;
             for key in batch {
+                self.owed.remove(key);
                 if let Some(old) = self.heads.remove(key) {
                     self.cleanup.extend(chunks(*key, &old));
                 }
             }
         }
-        self.clean(repository, lease, now).await?;
+        Ok(())
+    }
+
+    async fn put_owed<R: ExpiringRecordPort>(
+        &mut self,
+        repository: &R,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> Result<(), HistoryError> {
+        let keys: Vec<RecordKey> = self.owed.keys().copied().collect();
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
-        for (record, fingerprint) in desired.values().flatten() {
-            let fingerprint = *fingerprint;
-            if self
-                .prepared
-                .get(&record.key)
-                .is_none_or(|&(prepared, expires)| {
-                    prepared != fingerprint || expires != record.expires_at
-                })
-            {
-                self.preserved.remove(&record.key);
-            }
-            if self.preserved.contains(&record.key) {
+        for key in keys {
+            let Some(Owed::Put(record, fingerprint)) = self.owed.get(&key) else {
                 continue;
-            }
-            let old = self.heads.get(&record.key).cloned();
+            };
+            let (record, fingerprint) = (Arc::clone(record), *fingerprint);
+            let old = self.heads.get(&key).cloned();
             if old.as_ref().is_some_and(|head| {
                 head.hash == fingerprint && head.expires_at == record.expires_at
             }) {
+                self.owed.remove(&key);
                 continue;
             }
             let generation = match &old {
@@ -614,15 +695,14 @@ impl LearnedHistoryStore {
                 pending_bytes = 0;
             }
             if chunked {
-                self.stage_chunks(repository, lease, now, record, &head)
+                self.stage_chunks(repository, lease, now, &record, &head)
                     .await?;
             }
             pending_bytes += header.len();
-            pending.push((record.key, header, head, old));
+            pending.push((key, header, head, old));
         }
         self.commit_heads(repository, lease, now, &mut pending)
-            .await?;
-        Ok(())
+            .await
     }
 }
 
@@ -640,6 +720,8 @@ mod tests {
     struct Failing {
         inner: FakeRepository,
         calls: AtomicUsize,
+        /// Records written or deleted by the batches that went through.
+        applied: AtomicUsize,
         fail_at: usize,
         after_commit: bool,
         hang: bool,
@@ -707,6 +789,7 @@ mod tests {
                 }
                 return Err(PortError::unavailable("injected batch failure"));
             }
+            self.applied.fetch_add(changes.len(), Ordering::SeqCst);
             self.inner
                 .apply(lease, sequence, version, now, changes)
                 .await
@@ -721,6 +804,20 @@ mod tests {
     }
     fn store() -> LearnedHistoryStore {
         LearnedHistoryStore::new(NonZeroUsize::new(2_000_000).unwrap())
+    }
+    fn puts(records: &[LearnedHistory]) -> Vec<LearnedChange> {
+        records.iter().cloned().map(LearnedChange::Put).collect()
+    }
+    /// Owes `changes`, then writes everything owed.
+    async fn flush<R: ExpiringRecordPort>(
+        store: &mut LearnedHistoryStore,
+        repository: &R,
+        lease: &Lease,
+        now: Timestamp,
+        changes: Vec<LearnedChange>,
+    ) -> Result<(), HistoryError> {
+        store.merge(changes).unwrap();
+        store.flush(repository, lease, now).await
     }
     fn entry(id: u8, size: usize, expiry: Timestamp) -> LearnedHistory {
         LearnedHistory {
@@ -762,10 +859,15 @@ mod tests {
         let lease = lease(&repository).await;
         let mut first = store();
         let mut record = entry(1, 410 * 1024, time(50_000));
-        first
-            .flush(&repository, &lease, time(10), &[record.clone()])
-            .await
-            .unwrap();
+        flush(
+            &mut first,
+            &repository,
+            &lease,
+            time(10),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         assert_eq!(repository.stored_records(), 3);
         let mut loaded = Vec::new();
         repository.release(&lease).await.unwrap();
@@ -777,16 +879,26 @@ mod tests {
             .unwrap();
         assert_eq!(loaded, vec![record.clone()]);
         record.body[0] = 42;
-        successor
-            .flush(&repository, &lease, time(30), &[record.clone()])
-            .await
-            .unwrap();
+        flush(
+            &mut successor,
+            &repository,
+            &lease,
+            time(30),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         assert_eq!(repository.stored_records(), 3);
         record.body.truncate(10);
-        successor
-            .flush(&repository, &lease, time(40), &[record.clone()])
-            .await
-            .unwrap();
+        flush(
+            &mut successor,
+            &repository,
+            &lease,
+            time(40),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         assert_eq!(repository.stored_records(), 1);
         successor
             .load(&repository, &lease, time(50), &mut loaded)
@@ -802,25 +914,71 @@ mod tests {
         let counting = Failing {
             inner: repository,
             calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
             fail_at: usize::MAX,
             after_commit: false,
             hang: false,
         };
         let records = [entry(1, 10, time(50_000)), entry(2, 10, time(50_000))];
-        store()
-            .flush(&counting, &lease, time(10), &records)
+        flush(&mut store(), &counting, &lease, time(10), puts(&records))
             .await
             .unwrap();
         assert_eq!(counting.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn partial_failure_acknowledges_only_committed_heads() {
+    async fn a_flush_writes_exactly_the_changed_keys() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let counting = Failing {
+            inner: repository,
+            calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
+            fail_at: usize::MAX,
+            after_commit: false,
+            hang: false,
+        };
+        let mut store = store();
+        let records: Vec<_> = (0..200).map(|id| entry(id, 10, time(50_000))).collect();
+        flush(&mut store, &counting, &lease, time(10), puts(&records))
+            .await
+            .unwrap();
+        let written = counting.applied.load(Ordering::SeqCst);
+        assert_eq!(written, 200);
+
+        let mut edited = records[3].clone();
+        edited.body[0] = 99;
+        let changes = vec![
+            LearnedChange::Put(edited),
+            LearnedChange::Delete(records[7].key),
+            LearnedChange::Put(entry(250, 10, time(50_000))),
+        ];
+        flush(&mut store, &counting, &lease, time(20), changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            counting.applied.load(Ordering::SeqCst) - written,
+            3,
+            "one write per changed key, none for the other 197"
+        );
+
+        let before = counting.applied.load(Ordering::SeqCst);
+        store.flush(&counting, &lease, time(30)).await.unwrap();
+        assert_eq!(
+            counting.applied.load(Ordering::SeqCst),
+            before,
+            "nothing is owed after a flush"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_failure_keeps_uncommitted_changes_owed() {
         let repository = FakeRepository::default();
         let lease = lease(&repository).await;
         let failing = Failing {
             inner: repository.clone(),
             calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
             fail_at: 1,
             after_commit: false,
             hang: false,
@@ -828,14 +986,11 @@ mod tests {
         let records: Vec<_> = (0..100).map(|id| entry(id, 10, time(50_000))).collect();
         let mut store = store();
         assert!(matches!(
-            store.flush(&failing, &lease, time(10), &records).await,
+            flush(&mut store, &failing, &lease, time(10), puts(&records)).await,
             Err(HistoryError::Storage(_))
         ));
         assert_eq!(store.heads.len(), BATCH_LIMIT);
-        store
-            .flush(&failing, &lease, time(20), &records)
-            .await
-            .unwrap();
+        store.flush(&failing, &lease, time(20)).await.unwrap();
         assert_eq!(failing.calls.load(Ordering::SeqCst), 4);
         let mut loaded = Vec::new();
         store
@@ -846,12 +1001,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_newer_change_replaces_one_a_failed_flush_kept() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let failing = Failing {
+            inner: repository.clone(),
+            calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
+            fail_at: 0,
+            after_commit: false,
+            hang: false,
+        };
+        let mut store = store();
+        let first = entry(1, 10, time(50_000));
+        let mut newer = first.clone();
+        newer.body[0] = 7;
+        let doomed = entry(2, 10, time(50_000));
+        assert!(matches!(
+            flush(
+                &mut store,
+                &failing,
+                &lease,
+                time(10),
+                vec![
+                    LearnedChange::Put(first),
+                    LearnedChange::Put(doomed.clone())
+                ]
+            )
+            .await,
+            Err(HistoryError::Storage(_))
+        ));
+        let changes = vec![
+            LearnedChange::Put(newer.clone()),
+            LearnedChange::Delete(doomed.key),
+        ];
+        flush(&mut store, &failing, &lease, time(20), changes)
+            .await
+            .unwrap();
+        let mut loaded = Vec::new();
+        store
+            .load(&repository, &lease, time(30), &mut loaded)
+            .await
+            .unwrap();
+        assert_eq!(loaded, vec![newer], "the later change wins for each key");
+    }
+
+    #[tokio::test]
+    async fn a_fenced_flush_keeps_its_changes_for_the_next_term_of_the_lease() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let mut store = store();
+        let record = entry(1, 10, time(50_000));
+        repository.release(&lease).await.unwrap();
+        assert!(matches!(
+            flush(
+                &mut store,
+                &repository,
+                &lease,
+                time(10),
+                puts(std::slice::from_ref(&record))
+            )
+            .await,
+            Err(HistoryError::Fenced | HistoryError::Storage(_))
+        ));
+        let lease = self::lease(&repository).await;
+        store.flush(&repository, &lease, time(20)).await.unwrap();
+        let mut loaded = Vec::new();
+        store
+            .load(&repository, &lease, time(30), &mut loaded)
+            .await
+            .unwrap();
+        assert_eq!(loaded, vec![record]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_key_that_was_never_stored_writes_nothing() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let counting = Failing {
+            inner: repository,
+            calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
+            fail_at: usize::MAX,
+            after_commit: false,
+            hang: false,
+        };
+        let mut store = store();
+        let changes = vec![LearnedChange::Delete(entry(9, 1, time(1)).key)];
+        flush(&mut store, &counting, &lease, time(10), changes)
+            .await
+            .unwrap();
+        assert_eq!(counting.applied.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_change_to_an_expired_history_deletes_its_record() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let mut store = store();
+        let record = entry(1, 10, time(100));
+        flush(
+            &mut store,
+            &repository,
+            &lease,
+            time(10),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repository.stored_records(), 1);
+        flush(&mut store, &repository, &lease, time(100), puts(&[record]))
+            .await
+            .unwrap();
+        assert_eq!(repository.stored_records(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_change_is_reported_without_losing_the_others() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let mut store = store();
+        let valid = entry(1, 10, time(50_000));
+        let mut wrong_kind = entry(2, 10, time(50_000));
+        wrong_kind.key.kind = RecordKind::LoginAttempt;
+        let oversized = entry(3, 2_000_001, time(50_000));
+        assert!(matches!(
+            store.merge(vec![
+                LearnedChange::Put(wrong_kind),
+                LearnedChange::Put(valid.clone()),
+                LearnedChange::Put(oversized),
+            ]),
+            Err(HistoryError::Malformed)
+        ));
+        store.flush(&repository, &lease, time(10)).await.unwrap();
+        let mut loaded = Vec::new();
+        store
+            .load(&repository, &lease, time(20), &mut loaded)
+            .await
+            .unwrap();
+        assert_eq!(loaded, vec![valid]);
+    }
+
+    #[tokio::test]
     async fn lost_commit_response_reloads_before_changed_snapshot() {
         let repository = FakeRepository::default();
         let lease = lease(&repository).await;
         let failing = Failing {
             inner: repository.clone(),
             calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
             fail_at: 1,
             after_commit: true,
             hang: false,
@@ -859,16 +1157,26 @@ mod tests {
         let mut store = store();
         let mut record = entry(5, 410 * 1024, time(50_000));
         assert!(matches!(
-            store
-                .flush(&failing, &lease, time(10), &[record.clone()])
-                .await,
+            flush(
+                &mut store,
+                &failing,
+                &lease,
+                time(10),
+                puts(std::slice::from_ref(&record))
+            )
+            .await,
             Err(HistoryError::Storage(_))
         ));
         record.body[0] = 99;
-        store
-            .flush(&failing, &lease, time(20), &[record.clone()])
-            .await
-            .unwrap();
+        flush(
+            &mut store,
+            &failing,
+            &lease,
+            time(20),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         let mut loaded = Vec::new();
         store
             .load(&repository, &lease, time(30), &mut loaded)
@@ -879,33 +1187,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_commit_response_is_not_rewritten_when_nothing_changed_since() {
+        let repository = FakeRepository::default();
+        let lease = lease(&repository).await;
+        let failing = Failing {
+            inner: repository.clone(),
+            calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
+            fail_at: 0,
+            after_commit: true,
+            hang: false,
+        };
+        let mut store = store();
+        let record = entry(5, 10, time(50_000));
+        assert!(matches!(
+            flush(
+                &mut store,
+                &failing,
+                &lease,
+                time(10),
+                puts(std::slice::from_ref(&record))
+            )
+            .await,
+            Err(HistoryError::Storage(_))
+        ));
+        let before = failing.applied.load(Ordering::SeqCst);
+        store.flush(&failing, &lease, time(20)).await.unwrap();
+        assert_eq!(
+            failing.applied.load(Ordering::SeqCst),
+            before,
+            "the canonical head already holds the record"
+        );
+        let mut loaded = Vec::new();
+        store
+            .load(&repository, &lease, time(30), &mut loaded)
+            .await
+            .unwrap();
+        assert_eq!(loaded, vec![record]);
+    }
+
+    #[tokio::test]
     async fn cancelled_delete_reloads_before_identical_reinsert() {
         let repository = FakeRepository::default();
         let lease = lease(&repository).await;
         let failing = Failing {
             inner: repository.clone(),
             calls: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
             fail_at: 1,
             after_commit: true,
             hang: true,
         };
         let mut store = store();
         let record = entry(6, 10, time(50_000));
+        flush(
+            &mut store,
+            &failing,
+            &lease,
+            time(10),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         store
-            .flush(&failing, &lease, time(10), std::slice::from_ref(&record))
-            .await
+            .merge(vec![LearnedChange::Delete(record.key)])
             .unwrap();
         {
-            let mut future = Box::pin(store.flush(&failing, &lease, time(20), &[]));
+            let mut future = Box::pin(store.flush(&failing, &lease, time(20)));
             assert!(matches!(
                 futures::poll!(&mut future),
                 std::task::Poll::Pending
             ));
         }
-        store
-            .flush(&failing, &lease, time(30), std::slice::from_ref(&record))
-            .await
-            .unwrap();
+        flush(
+            &mut store,
+            &failing,
+            &lease,
+            time(30),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         let mut loaded = Vec::new();
         store
             .load(&repository, &lease, time(40), &mut loaded)
@@ -920,8 +1282,7 @@ mod tests {
         let lease = lease(&repository).await;
         let mut store = store();
         let record = entry(3, 410 * 1024, time(100));
-        store
-            .flush(&repository, &lease, time(10), &[record])
+        flush(&mut store, &repository, &lease, time(10), puts(&[record]))
             .await
             .unwrap();
         let mut loaded = Vec::new();
@@ -938,10 +1299,15 @@ mod tests {
         let lease = lease(&repository).await;
         let mut store = store();
         let record = entry(4, 410 * 1024, time(50_000));
-        store
-            .flush(&repository, &lease, time(10), std::slice::from_ref(&record))
-            .await
-            .unwrap();
+        flush(
+            &mut store,
+            &repository,
+            &lease,
+            time(10),
+            puts(std::slice::from_ref(&record)),
+        )
+        .await
+        .unwrap();
         store
             .apply(
                 &repository,
@@ -963,7 +1329,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_snapshot_cannot_overwrite_or_resurrect_late_canonical_heads() {
+    async fn a_takeover_writes_only_its_own_changes_over_the_previous_leaders_records() {
         let repository = FakeRepository::default();
         let old_lease = lease(&repository).await;
         let mut old = store();
@@ -971,22 +1337,33 @@ mod tests {
             entry(1, 410 * 1024, time(50_000)),
             entry(2, 32, time(50_000)),
         ];
-        old.flush(&repository, &old_lease, time(10), &old_records)
-            .await
-            .unwrap();
+        flush(
+            &mut old,
+            &repository,
+            &old_lease,
+            time(10),
+            puts(&old_records),
+        )
+        .await
+        .unwrap();
         let mut candidate = store();
-        let mut prepared = Vec::new();
+        let mut imported = Vec::new();
         candidate
-            .prepare(&repository, time(20), &mut prepared)
+            .prepare(&repository, time(20), &mut imported)
             .await
             .unwrap();
-        // Import may migrate representation without adding any actual observations.
-        prepared[0].body[1] = 77;
-        candidate.prepared(&prepared);
+        assert_eq!(imported, old_records);
+        candidate.imported(&[]);
+        // The previous leader keeps learning until it yields.
         old_records[0].body[0] = 42;
-        old_records.pop();
+        let removed = old_records.pop().unwrap();
         old_records.push(entry(3, 410 * 1024, time(50_000)));
-        old.flush(&repository, &old_lease, time(30), &old_records)
+        let late = vec![
+            LearnedChange::Put(old_records[0].clone()),
+            LearnedChange::Delete(removed.key),
+            LearnedChange::Put(old_records[1].clone()),
+        ];
+        flush(&mut old, &repository, &old_lease, time(30), late)
             .await
             .unwrap();
         repository.release(&old_lease).await.unwrap();
@@ -995,8 +1372,9 @@ mod tests {
             .activate(&repository, &lease, time(40))
             .await
             .unwrap();
+        // Nothing changed here, so the first flush leaves every record as the old leader left it.
         candidate
-            .flush(&repository, &lease, time(50), &prepared)
+            .flush(&repository, &lease, time(50))
             .await
             .unwrap();
         let mut observer = store();
@@ -1009,41 +1387,35 @@ mod tests {
             canonical, old_records,
             "late updates and new keys win; deleted keys stay deleted"
         );
-        assert_eq!(
-            prepared[0].body[1], 77,
-            "reconciliation does not mutate the running snapshot"
-        );
-        candidate
-            .flush(&repository, &lease, time(65), &prepared)
-            .await
-            .unwrap();
-        observer
-            .prepare(&repository, time(66), &mut canonical)
-            .await
-            .unwrap();
-        assert_eq!(
-            canonical, old_records,
-            "unchanged protection survives later periodic flushes"
-        );
-        // Actual new candidate learning may replace its key, but not delete unknown old keys.
-        prepared.truncate(1);
-        prepared[0].body[0] = 91;
-        prepared[0].expires_at = time(60_000);
-        candidate
-            .flush(&repository, &lease, time(70), &prepared)
-            .await
-            .unwrap();
+        // Actual new learning replaces its key but cannot delete keys it never held.
+        let mut learned = old_records[0].clone();
+        learned.body[0] = 91;
+        learned.expires_at = time(60_000);
+        flush(
+            &mut candidate,
+            &repository,
+            &lease,
+            time(70),
+            vec![LearnedChange::Put(learned.clone())],
+        )
+        .await
+        .unwrap();
         observer
             .prepare(&repository, time(80), &mut canonical)
             .await
             .unwrap();
         assert_eq!(canonical.len(), 2);
-        assert_eq!(&canonical[0], &prepared[0]);
+        assert_eq!(&canonical[0], &learned);
         assert_eq!(&canonical[1], &old_records[1]);
-        candidate
-            .flush(&repository, &lease, time(90), &[])
-            .await
-            .unwrap();
+        flush(
+            &mut candidate,
+            &repository,
+            &lease,
+            time(90),
+            vec![LearnedChange::Delete(learned.key)],
+        )
+        .await
+        .unwrap();
         observer
             .prepare(&repository, time(100), &mut canonical)
             .await
@@ -1056,19 +1428,19 @@ mod tests {
         let repository = FakeRepository::default();
         let v6_lease = lease(&repository).await;
         let v6_record = entry(1, 64, time(50_000));
-        store()
-            .flush(
-                &repository,
-                &v6_lease,
-                time(10),
-                std::slice::from_ref(&v6_record),
-            )
-            .await
-            .unwrap();
+        flush(
+            &mut store(),
+            &repository,
+            &v6_lease,
+            time(10),
+            puts(std::slice::from_ref(&v6_record)),
+        )
+        .await
+        .unwrap();
         repository.release(&v6_lease).await.unwrap();
 
-        // Rollback controller prepares, skips the unreadable v6 record on restore (`prepared(&[])`),
-        // activates leadership, and flushes an unrelated target: `preserved` keeps the v6 head.
+        // Rollback controller prepares, skips the unreadable v6 record on restore, activates
+        // leadership, and learns an unrelated target: the v6 head stays.
         let mut rollback = store();
         let mut prepared = Vec::new();
         rollback
@@ -1076,22 +1448,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.as_slice(), std::slice::from_ref(&v6_record));
-        rollback.prepared(&[]);
+        rollback.imported(&[]);
         let rb_lease = lease(&repository).await;
         rollback
             .activate(&repository, &rb_lease, time(30))
             .await
             .unwrap();
         let other = entry(2, 64, time(50_000));
-        rollback
-            .flush(
-                &repository,
-                &rb_lease,
-                time(40),
-                std::slice::from_ref(&other),
-            )
-            .await
-            .unwrap();
+        flush(
+            &mut rollback,
+            &repository,
+            &rb_lease,
+            time(40),
+            puts(std::slice::from_ref(&other)),
+        )
+        .await
+        .unwrap();
 
         let mut after = Vec::new();
         store()
@@ -1099,5 +1471,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after, vec![v6_record, other]);
+    }
+
+    fn profile(id: u8, body: u8) -> LearnedHistory {
+        LearnedHistory {
+            key: RecordKey {
+                kind: RecordKind::SourceProfile,
+                id: RecordId::new([id; 32]),
+            },
+            body: vec![body; 16],
+            expires_at: time(50_000),
+        }
+    }
+
+    #[tokio::test]
+    async fn source_profiles_are_written_only_once_they_differ_from_their_import() {
+        let repository = FakeRepository::default();
+        let old_lease = lease(&repository).await;
+        let mut old = store();
+        old.merge_profiles(&mut vec![profile(1, 1), profile(2, 1)])
+            .unwrap();
+        old.flush(&repository, &old_lease, time(10)).await.unwrap();
+        let mut candidate = store();
+        let mut imported = Vec::new();
+        candidate
+            .prepare(&repository, time(20), &mut imported)
+            .await
+            .unwrap();
+        candidate.imported(&imported);
+        // The previous leader replaces profile 2 before handing over.
+        old.merge_profiles(&mut vec![profile(1, 1), profile(2, 9)])
+            .unwrap();
+        old.flush(&repository, &old_lease, time(30)).await.unwrap();
+        repository.release(&old_lease).await.unwrap();
+        let lease = self::lease(&repository).await;
+        candidate
+            .activate(&repository, &lease, time(40))
+            .await
+            .unwrap();
+        // Profile 1 is as imported, 2 is as imported too (the stale one), 3 is new.
+        candidate
+            .merge_profiles(&mut vec![profile(1, 1), profile(2, 1), profile(3, 5)])
+            .unwrap();
+        candidate
+            .flush(&repository, &lease, time(50))
+            .await
+            .unwrap();
+        let mut canonical = Vec::new();
+        store()
+            .prepare(&repository, time(60), &mut canonical)
+            .await
+            .unwrap();
+        assert_eq!(
+            canonical,
+            vec![profile(1, 1), profile(2, 9), profile(3, 5)],
+            "an unchanged import never overwrites the previous leader's newer profile"
+        );
     }
 }

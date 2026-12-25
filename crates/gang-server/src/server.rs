@@ -367,11 +367,10 @@ async fn activate_and_serve<D: Deployment>(
     lease: &Lease,
     renewing: &mut Lease,
     profiles: &SourceProfiles,
-    history: &mut (LearnedHistoryStore, Vec<gang_spi::LearnedHistory>),
+    history: &mut HistoryFlush,
     shutdown: impl Future<Output = ()> + Clone,
     baseline: Option<CacheBaseline>,
 ) -> Result<(), ServerError> {
-    let (store, records) = history;
     let hold = context.leadership.hold(renewing);
     tokio::pin!(hold);
     let promotion_deadline =
@@ -380,7 +379,7 @@ async fn activate_and_serve<D: Deployment>(
         biased;
         end = &mut hold => match end { LeaseEnd::Lost => Err(ServerError::LeadershipLost), LeaseEnd::YieldRequested => Ok(false) },
         () = shutdown.clone() => Ok(false),
-        result = context.core.host.clock.timeout_at(promotion_deadline, store.activate(
+        result = context.core.host.clock.timeout_at(promotion_deadline, history.store.activate(
             &context.core.host.repository, lease, context.core.host.clock.wall())) =>
             result.map_err(ServerError::HandoffTimedOut).and_then(|result| result.map(|()| true)
                 .map_err(|error| match error {
@@ -398,7 +397,7 @@ async fn activate_and_serve<D: Deployment>(
                 baseline,
                 lease.epoch,
             );
-            let periodic = flush_history_periodically(context, lease, profiles, store, records);
+            let periodic = flush_history_periodically(context, lease, profiles, history);
             let cache_checkpoint = cache_checkpoint_periodically(context);
             tokio::pin!(work, periodic, cache_checkpoint);
             tokio::select! {
@@ -453,7 +452,7 @@ async fn freeze_and_release<D: Deployment>(
     lease: &Lease,
     renewing: &mut Lease,
     profiles: &SourceProfiles,
-    history: Option<&mut (LearnedHistoryStore, Vec<gang_spi::LearnedHistory>)>,
+    history: Option<&mut HistoryFlush>,
     outgoing: &mut Option<crate::protection::Outgoing>,
     publish_checkpoint: bool,
 ) -> Result<(), ServerError> {
@@ -509,14 +508,14 @@ async fn freeze_and_release<D: Deployment>(
                 .await;
         }
         // Snapshot after dispatch freezes and before releasing authority.
-        if let Some((store, records)) = history {
+        if let Some(history) = history {
             match context
                 .core
                 .host
                 .clock
                 .timeout(
                     context.leadership.call_timeout(),
-                    flush_history(context, lease, profiles, store, records),
+                    flush_history(context, lease, profiles, history),
                 )
                 .await
             {
@@ -546,7 +545,7 @@ async fn freeze_and_release<D: Deployment>(
 async fn prepare_history<D: Deployment>(
     context: &LeadContext<'_, D>,
     profiles: &SourceProfiles,
-) -> Result<(LearnedHistoryStore, Vec<gang_spi::LearnedHistory>), ServerError> {
+) -> Result<HistoryFlush, ServerError> {
     let clock = &context.core.host.clock;
     let limit = loop {
         match context.scheduler.learned_history_byte_limit() {
@@ -557,9 +556,10 @@ async fn prepare_history<D: Deployment>(
         }
         clock.sleep(context.sidecar_retry_interval.get()).await;
     };
-    // No authority or body baseline is retained: only per-key imported fingerprints.
+    // No authority or body baseline is retained: only the imported source profiles' fingerprints.
     let mut store = LearnedHistoryStore::with_order(limit, Arc::clone(&context.record_order));
     let mut records = Vec::new();
+    let mut profile_records = Vec::new();
     loop {
         let attempt = async {
             store
@@ -572,16 +572,11 @@ async fn prepare_history<D: Deployment>(
                 .await
                 .map_err(HistoryError::Storage)?;
             profiles.restore(time, &records);
-            context
-                .scheduler
-                .learned_history(time.wall, &mut records)
-                .await
-                .map_err(HistoryError::Storage)?;
+            profile_records.clear();
             profiles
-                .snapshot(time, &mut records)
+                .snapshot(time, &mut profile_records)
                 .map_err(HistoryError::Storage)?;
-            store.prepared(&records);
-            records.clear();
+            store.imported(&profile_records);
             Ok::<(), HistoryError>(())
         }
         .await;
@@ -607,41 +602,57 @@ async fn prepare_history<D: Deployment>(
             clock.sleep(context.leadership.renew_interval()).await;
         }
     }
-    Ok((store, records))
+    Ok(HistoryFlush {
+        store,
+        changes: Vec::new(),
+        profiles: profile_records,
+    })
+}
+
+/// The store of learned history with the buffers each flush reuses.
+struct HistoryFlush {
+    store: LearnedHistoryStore,
+    changes: Vec<gang_spi::LearnedChange>,
+    profiles: Vec<gang_spi::LearnedHistory>,
 }
 
 fn history_byte_limit(scheduler: std::num::NonZeroUsize) -> std::num::NonZeroUsize {
     scheduler.max(SourceProfiles::record_byte_limit())
 }
 
+/// Hands the store what changed since the last flush and writes everything it owes.
 async fn flush_history<D: Deployment>(
     context: &LeadContext<'_, D>,
     lease: &Lease,
     profiles: &SourceProfiles,
-    store: &mut LearnedHistoryStore,
-    records: &mut Vec<gang_spi::LearnedHistory>,
+    history: &mut HistoryFlush,
 ) -> Result<(), HistoryError> {
     let clock = &context.core.host.clock;
     let now = clock.wall();
+    history.profiles.clear();
+    profiles
+        .snapshot(PassTime::read(clock), &mut history.profiles)
+        .map_err(HistoryError::Storage)?;
+    // The scheduler forgets what it hands over: nothing may fail between here and the merge.
     context
         .scheduler
-        .learned_history(now, records)
+        .learned_history_changes(now, &mut history.changes)
         .await
         .map_err(HistoryError::Storage)?;
-    profiles
-        .snapshot(PassTime::read(clock), records)
-        .map_err(HistoryError::Storage)?;
-    store
-        .flush(&context.core.host.repository, lease, now, records)
-        .await
+    let merged = history.store.merge(history.changes.drain(..));
+    let merged_profiles = history.store.merge_profiles(&mut history.profiles);
+    history
+        .store
+        .flush(&context.core.host.repository, lease, now)
+        .await?;
+    merged.and(merged_profiles)
 }
 
 async fn flush_history_periodically<D: Deployment>(
     context: &LeadContext<'_, D>,
     lease: &Lease,
     profiles: &SourceProfiles,
-    store: &mut LearnedHistoryStore,
-    records: &mut Vec<gang_spi::LearnedHistory>,
+    history: &mut HistoryFlush,
 ) -> Infallible {
     let clock = &context.core.host.clock;
     let interval = context.actions.history_flush_interval.get();
@@ -655,7 +666,7 @@ async fn flush_history_periodically<D: Deployment>(
         }
         // Anchor before I/O; an overrun catches up once, then re-anchors at that start.
         due = started + interval;
-        match flush_history(context, lease, profiles, store, records).await {
+        match flush_history(context, lease, profiles, history).await {
             Ok(()) => {}
             Err(HistoryError::Fenced) => {
                 tracing::warn!("learned history flush was fenced; retrying after renewal");
@@ -2389,8 +2400,7 @@ mod tests {
     #[tokio::test]
     async fn history_preparation_keeps_standby_unready_and_does_not_request_handoff()
     -> gang_testkit::TestResult {
-        use gang_clock::Clock;
-        use gang_spi::{ControllerId, ControllerReady, RecordKind, SchedulerPort};
+        use gang_spi::{ControllerId, ControllerReady, RecordKind};
 
         let (first, _, old) = crate::test_support::plain_parts();
         let (mut second, _, replacement) = crate::test_support::plain_parts();
@@ -2430,12 +2440,7 @@ mod tests {
         assert!(!new_state.ready());
         assert!(!new_state.is_leading());
         assert!(old_state.is_leading());
-        let mut restored = Vec::new();
-        replacement
-            .scheduler
-            .learned_history(old.clock.wall(), &mut restored)
-            .await?;
-        assert_eq!(restored, expected);
+        assert_eq!(replacement.scheduler.learned(), expected);
         old.clock.advance(renew);
         assert!(futures::poll!(first.as_mut()).is_pending());
         assert!(!old_state.is_leading());
@@ -2453,7 +2458,7 @@ mod tests {
         mut run: Pin<&mut impl Future<Output = Result<(), super::ServerError>>>,
     ) -> gang_testkit::TestResult<Vec<gang_spi::LearnedHistory>> {
         use gang_clock::Clock;
-        use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind, SchedulerPort};
+        use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
         use std::time::Duration;
         let mut records = Vec::with_capacity(gang_spi::MAX_RECORD_CHANGES + 1);
         for id in 0..=gang_spi::MAX_RECORD_CHANGES {
@@ -2467,10 +2472,7 @@ mod tests {
                 expires_at: handles.clock.wall() + Duration::from_hours(1),
             });
         }
-        handles
-            .scheduler
-            .restore_learned_history(handles.clock.wall(), &records)
-            .await?;
+        handles.scheduler.learn_all(&records);
         handles.clock.advance(Duration::from_secs(1));
         assert!(futures::poll!(run.as_mut()).is_pending());
         assert!(handles.repository.stored_records() > gang_spi::MAX_RECORD_CHANGES);
@@ -2482,7 +2484,6 @@ mod tests {
         use gang_clock::Clock;
         use gang_spi::{
             ControllerReady, ExpiringRecordPort, LearnedHistory, RecordId, RecordKey, RecordKind,
-            SchedulerPort,
         };
         use std::time::Duration;
 
@@ -2514,10 +2515,7 @@ mod tests {
             body: vec![1],
             expires_at: now + Duration::from_mins(2),
         };
-        handles
-            .scheduler
-            .restore_learned_history(now, &[history.clone()])
-            .await?;
+        handles.scheduler.learn_all(&[history.clone()]);
         handles.clock.advance(Duration::from_millis(2_999));
         assert!(futures::poll!(run.as_mut()).is_pending());
         assert!(
@@ -2548,10 +2546,7 @@ mod tests {
         );
 
         history.body = vec![2];
-        handles
-            .scheduler
-            .restore_learned_history(handles.clock.wall(), &[history.clone()])
-            .await?;
+        handles.scheduler.learn_all(&[history.clone()]);
         let _ = stop.send(());
         assert!(futures::poll!(run.as_mut()).is_pending());
         assert_eq!(drains.get(), 1);
@@ -2566,9 +2561,7 @@ mod tests {
         run: Pin<&mut impl Future<Output = Result<(), super::ServerError>>>,
     ) -> gang_testkit::TestResult {
         use gang_clock::Clock;
-        use gang_spi::{
-            Acquisition, ControllerId, ExpiringRecordPort, LeaderLeasePort, SchedulerPort, Takeover,
-        };
+        use gang_spi::{Acquisition, ControllerId, ExpiringRecordPort, LeaderLeasePort, Takeover};
         use std::time::Duration;
         let key = history.key;
         let now = handles.clock.wall();
@@ -2598,10 +2591,7 @@ mod tests {
             .await?;
         assert_eq!(loaded, vec![history.clone()]);
         history.body = vec![3];
-        handles
-            .scheduler
-            .restore_learned_history(now, &[history])
-            .await?;
+        handles.scheduler.learn_all(&[history]);
         let _ = release_drain.send(());
         handles.clock.advance(Duration::from_secs(1));
         run.await?;
@@ -2702,7 +2692,8 @@ mod tests {
         };
         let mut store =
             super::LearnedHistoryStore::new(super::history_byte_limit(std::num::NonZeroUsize::MIN));
-        store.flush(&handles.repository, &lease, now, &seed).await?;
+        store.merge_profiles(&mut seed.clone())?;
+        store.flush(&handles.repository, &lease, now).await?;
         handles.repository.release(&lease).await?;
 
         let expected = SourceProfiles::new(&settings.scaling, settings.actions.history_window);
@@ -2763,7 +2754,7 @@ mod tests {
         use gang_clock::Clock;
         use gang_spi::{
             ControllerHostIdentity, ControllerId, ControllerReady, LeaderLeasePort, LearnedHistory,
-            RecordId, RecordKey, RecordKind, SchedulerPort,
+            RecordId, RecordKey, RecordKind,
         };
 
         let (parts, _dials, handles) = crate::test_support::plain_parts();
@@ -2798,10 +2789,7 @@ mod tests {
             body: vec![1],
             expires_at: handles.clock.wall() + std::time::Duration::from_mins(2),
         };
-        handles
-            .scheduler
-            .restore_learned_history(handles.clock.wall(), std::slice::from_ref(&history))
-            .await?;
+        handles.scheduler.learn_all(std::slice::from_ref(&history));
         let (snapshot_entered, release_snapshot) = handles.repository.hold_next_record_apply();
         let successor = handles
             .repository
@@ -2852,7 +2840,6 @@ mod tests {
         use gang_clock::Clock;
         use gang_spi::{
             ControllerId, ControllerReady, LearnedHistory, RecordId, RecordKey, RecordKind,
-            SchedulerPort,
         };
 
         let (first, dials, old) = plain_parts();
@@ -2882,9 +2869,7 @@ mod tests {
             body: vec![1],
             expires_at: now + std::time::Duration::from_mins(2),
         };
-        old.scheduler
-            .restore_learned_history(now, std::slice::from_ref(&history))
-            .await?;
+        old.scheduler.learn_all(std::slice::from_ref(&history));
         stop_first
             .send(())
             .map_err(|()| "old process stopped early")?;
@@ -2942,18 +2927,13 @@ mod tests {
         first: std::pin::Pin<&mut impl Future<Output = Result<(), super::ServerError>>>,
     ) -> gang_testkit::TestResult {
         use gang_clock::Clock;
-        use gang_spi::{ExpiringRecordPort, SchedulerPort};
+        use gang_spi::ExpiringRecordPort;
         let persisted = old
             .repository
             .get(&history.key, old.clock.wall())
             .await?
             .ok_or("yield snapshot missing")?;
-        let mut restored = Vec::new();
-        replacement
-            .scheduler
-            .learned_history(old.clock.wall(), &mut restored)
-            .await?;
-        assert_eq!(restored, vec![history.clone()]);
+        assert_eq!(replacement.scheduler.learned(), vec![history.clone()]);
         assert_stopped_term_keeps_snapshot(old, history, persisted.version, release_drain, first)
             .await
     }
@@ -2966,12 +2946,10 @@ mod tests {
         mut first: std::pin::Pin<&mut impl Future<Output = Result<(), super::ServerError>>>,
     ) -> gang_testkit::TestResult {
         use gang_clock::Clock;
-        use gang_spi::{ExpiringRecordPort, SchedulerPort};
+        use gang_spi::ExpiringRecordPort;
         history.body = vec![2];
         let key = history.key;
-        old.scheduler
-            .restore_learned_history(old.clock.wall(), &[history])
-            .await?;
+        old.scheduler.learn_all(&[history]);
         assert!(futures::poll!(first.as_mut()).is_pending());
         release_drain
             .send(())
@@ -3007,8 +2985,7 @@ mod tests {
     ) -> gang_testkit::TestResult {
         use gang_clock::Clock;
         use gang_spi::{
-            Acquisition, ExpiringRecordPort, LeaderLeasePort, LearnedHistory, SchedulerPort,
-            Takeover,
+            Acquisition, ExpiringRecordPort, LeaderLeasePort, LearnedHistory, Takeover,
         };
         let key = history.key;
         let now = handles.clock.wall();
@@ -3032,16 +3009,10 @@ mod tests {
             .load(&handles.repository, &lease, now, &mut loaded)
             .await?;
         assert_eq!(loaded, vec![history.clone()]);
-        handles
-            .scheduler
-            .restore_learned_history(
-                now,
-                &[LearnedHistory {
-                    body: vec![2],
-                    ..history
-                }],
-            )
-            .await?;
+        handles.scheduler.learn_all(&[LearnedHistory {
+            body: vec![2],
+            ..history
+        }]);
         release_drain
             .send(())
             .map_err(|()| "old controller stopped before drain release")?;
@@ -3065,7 +3036,6 @@ mod tests {
         use gang_clock::Clock;
         use gang_spi::{
             ControllerReady, ExpiringRecordPort, LearnedHistory, RecordId, RecordKey, RecordKind,
-            SchedulerPort,
         };
         use std::time::Duration;
 
@@ -3092,10 +3062,7 @@ mod tests {
             body: vec![1],
             expires_at: now + Duration::from_mins(2),
         };
-        handles
-            .scheduler
-            .restore_learned_history(now, &[history.clone()])
-            .await?;
+        handles.scheduler.learn_all(&[history.clone()]);
         let (committed, release) = handles.repository.hold_next_record_apply();
         handles.clock.advance(Duration::from_secs(3));
         assert!(futures::poll!(run.as_mut()).is_pending());
@@ -3106,10 +3073,7 @@ mod tests {
             .await?
             .expect("first head");
         history.body = vec![2];
-        handles
-            .scheduler
-            .restore_learned_history(handles.clock.wall(), &[history])
-            .await?;
+        handles.scheduler.learn_all(&[history]);
         handles.clock.advance(Duration::from_secs(2));
         let _ = release.send(());
         assert!(futures::poll!(run.as_mut()).is_pending());
@@ -3144,7 +3108,7 @@ mod tests {
         use gang_spi::{
             Acquisition, ApplyRecords, ControllerId, ControllerReady, ExpiringRecordPort,
             LeaderLeasePort, LearnedHistory, RecordBatchSeq, RecordId, RecordKey, RecordKind,
-            RecordVersion, SchedulerPort,
+            RecordVersion,
         };
         use std::time::Duration;
 
@@ -3173,10 +3137,7 @@ mod tests {
             body: vec![7],
             expires_at: now + Duration::from_mins(2),
         };
-        handles
-            .scheduler
-            .restore_learned_history(now, &[history])
-            .await?;
+        handles.scheduler.learn_all(&[history]);
         handles.clock.advance(Duration::from_secs(3));
         assert!(futures::poll!(run.as_mut()).is_pending());
         let now = handles.clock.wall();
@@ -3219,7 +3180,7 @@ mod tests {
         use gang_clock::Clock;
         use gang_spi::{
             Acquisition, ControllerId, ControllerReady, ExpiringRecordPort, LeaderLeasePort,
-            LearnedHistory, RecordId, RecordKey, RecordKind, SchedulerPort,
+            LearnedHistory, RecordId, RecordKey, RecordKind,
         };
         use std::time::Duration;
 
@@ -3260,10 +3221,7 @@ mod tests {
             body: vec![3],
             expires_at: now + ttl + Duration::from_mins(2),
         };
-        handles
-            .scheduler
-            .restore_learned_history(now, &[history])
-            .await?;
+        handles.scheduler.learn_all(&[history]);
         let passes = snapshots.get();
         handles.repository.fail_lease(true);
         handles.clock.advance(ttl + Duration::from_secs(1));
@@ -3315,7 +3273,7 @@ mod tests {
         use gang_clock::Clock;
         use gang_spi::{
             Acquisition, ControllerId, ControllerReady, ExpiringRecordPort, LeaderLeasePort,
-            LearnedHistory, RecordId, RecordKey, RecordKind, SchedulerPort,
+            LearnedHistory, RecordId, RecordKey, RecordKind,
         };
         use std::num::NonZeroUsize;
         use std::time::Duration;
@@ -3349,10 +3307,7 @@ mod tests {
             body: vec![1],
             expires_at: now + Duration::from_mins(2),
         };
-        handles
-            .scheduler
-            .restore_learned_history(now, &[history.clone()])
-            .await?;
+        handles.scheduler.learn_all(&[history.clone()]);
         let (entered, release) = handles.repository.hold_next_record_apply();
         handles.clock.advance(Duration::from_secs(3));
         assert!(futures::poll!(run.as_mut()).is_pending());
@@ -3368,10 +3323,7 @@ mod tests {
         );
 
         history.body = vec![2];
-        handles
-            .scheduler
-            .restore_learned_history(handles.clock.wall(), &[history.clone()])
-            .await?;
+        handles.scheduler.learn_all(&[history.clone()]);
         let _ = stop.send(());
         assert!(matches!(
             futures::poll!(run.as_mut()),

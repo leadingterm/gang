@@ -8,10 +8,10 @@ use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
     ActionDurations, Budget, DEFAULT_HALF_LIFE_HOURS, Ending, Histories, KillResource, LiveUsage,
-    MemoryDemand, Observation, OperationPeaks, Policy, ResourceSketch, Shaped, SketchKey,
+    MemoryDemand, Observation, OperationPeaks, Policy, ResourceSketch, Shaped, SketchKey, Snapshot,
     history_id,
 };
-use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
+use gang_spi::{LearnedChange, LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Percent;
 
 const TARGET_RESOURCE_ID: [u8; 32] = [
@@ -262,22 +262,27 @@ fn golden_v6_records_decode_reencode_byte_for_byte_and_match_live_replay() {
             class: None,
         }
     );
-    let mut roundtrip = Vec::new();
-    restored_v6.snapshot(now, &mut roundtrip);
-    assert_eq!(roundtrip.len(), golden_v6.len());
-    for expected in &golden_v6 {
-        let actual = roundtrip
-            .iter()
-            .find(|r| r.key == expected.key)
-            .expect("v6 key present after round-trip");
-        assert_eq!(actual.expires_at, expected.expires_at);
-        assert_eq!(actual.body, expected.body);
+    for expected in golden_v6
+        .iter()
+        .filter(|record| record.key.kind == RecordKind::ResourceHistory)
+    {
+        let snapshot = Snapshot::decode(&expected.body[9..], 1).expect("v6 decodes");
+        let mut reencoded = expected.body[..9].to_vec();
+        reencoded.extend_from_slice(&snapshot.encode());
+        assert_eq!(reencoded, expected.body, "{:?}", expected.key);
     }
 
     // 2) Fresh live replay produces the exact golden v6 bytes.
-    let fresh = replay_golden_observations(&target_key, cmd_key);
-    let mut fresh_records = Vec::new();
-    fresh.snapshot(now, &mut fresh_records);
+    let mut fresh = replay_golden_observations(&target_key, cmd_key);
+    let mut changes = Vec::new();
+    fresh.drain_changes(now, &mut changes);
+    let fresh_records: Vec<LearnedHistory> = changes
+        .into_iter()
+        .filter_map(|change| match change {
+            LearnedChange::Put(record) => Some(record),
+            LearnedChange::Delete(_) => None,
+        })
+        .collect();
     for expected in &golden_v6 {
         let actual = fresh_records
             .iter()

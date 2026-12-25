@@ -33,10 +33,10 @@ use gang_scheduler::{
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
-    ExecutionTimes, Fence, InputHydration, KillReason, LearnedHistory, LeaseEpoch, ListingLimits,
-    Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError, QueueEnd, Queued,
-    RecordVersion, Rejection, ReplacementReason, SchedulerSnapshot, WorkerEvacuation,
-    WorkerRetirementApproval,
+    ExecutionTimes, Fence, InputHydration, KillReason, LearnedChange, LearnedHistory, LeaseEpoch,
+    ListingLimits, Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError,
+    QueueEnd, Queued, RecordVersion, Rejection, ReplacementReason, SchedulerSnapshot,
+    WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
     ActionResources, AttemptId, BuildId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
@@ -505,14 +505,12 @@ pub enum ControlMsg {
         /// Reply channel returning the filled drain snapshot or [`HandOffError`].
         reply: oneshot::Sender<Result<ControllerDrain, HandOffError>>,
     },
-    /// Snapshot live learned resource and duration histories into `into`.
-    LearnedHistory {
+    /// Drain the changes to the learned resource and duration histories.
+    LearnedChanges {
         /// Wall-clock reading for expiration filtering.
         now: Timestamp,
-        /// Caller-owned reusable buffer.
-        into: Vec<LearnedHistory>,
-        /// Reply channel returning the filled buffer.
-        reply: oneshot::Sender<Vec<LearnedHistory>>,
+        /// Reply channel returning the changes, each key once.
+        reply: oneshot::Sender<Vec<LearnedChange>>,
     },
     /// Restore compatible live learned resource and duration histories.
     RestoreLearnedHistory {
@@ -1215,13 +1213,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
             } => {
                 self.handle_refresh_drain(now, public_complete, into, reply);
             }
-            ControlMsg::LearnedHistory {
-                now: wall,
-                mut into,
-                reply,
-            } => {
-                self.scheduler.learned_history(wall, &mut into);
-                let _ = reply.send(into);
+            ControlMsg::LearnedChanges { now: wall, reply } => {
+                let mut changes = Vec::new();
+                self.scheduler.learned_history_changes(wall, &mut changes);
+                let _ = reply.send(changes);
             }
             ControlMsg::RestoreLearnedHistory {
                 now: wall,
@@ -4418,8 +4413,15 @@ mod tests {
         for _ in 0..policy.actions.headroom.min_backfill_samples.get() {
             durations.record("//test:fill", "Fill", 2_000, now);
         }
-        let mut history = Vec::new();
-        learned.snapshot(now, &mut history);
+        let mut changes = Vec::new();
+        learned.drain_changes(now, &mut changes);
+        let history: Vec<_> = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect();
         actor
             .scheduler
             .restore_learned_history(now, &history)

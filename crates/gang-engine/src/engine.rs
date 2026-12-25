@@ -23,9 +23,9 @@ use gang_scheduler::{Learned, PolicyError, RatesError, Scheduler, SchedulerPolic
 use gang_spi::{
     ActionStore, ActionsView, ApiRequestBody, ApiService, BoxedError, ContentStore,
     ControllerConnections, ControllerDrain, ControllerEndpoints, ControllerReady, ControllerSpec,
-    ControllerStores, EngineStore, FleetSupply, LearnedHistory, ListingLimits, ObservationSink,
-    PortError, ReplacementReason, RequestGate, SchedulerPort, SchedulerSnapshot, SchedulerWorker,
-    WorkerSpec, WorkerStores, WorkerTls,
+    ControllerStores, EngineStore, FleetSupply, LearnedChange, LearnedHistory, ListingLimits,
+    ObservationSink, PortError, ReplacementReason, RequestGate, SchedulerPort, SchedulerSnapshot,
+    SchedulerWorker, WorkerSpec, WorkerStores, WorkerTls,
 };
 use gang_tls::{Alpn, ClientIdentity, ConnectorSettings, Dialer, ServerTrust, TlsConnector};
 use gang_types::{
@@ -401,17 +401,18 @@ impl Engine {
         self.learned.learned_history_byte_limit()
     }
 
-    /// Snapshots live or post-exit retained learned histories into `into`, reusing its buffer.
+    /// Replaces `into` with the learned-history changes since the previous call or restore,
+    /// from live or post-exit retained state.
     ///
     /// # Errors
     ///
     /// Returns [`PortError::Unavailable`] if no learned state is live or retained.
-    pub async fn learned_history(
+    pub async fn learned_history_changes(
         &self,
         now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
+        into: &mut Vec<LearnedChange>,
     ) -> Result<(), PortError> {
-        self.learned.learned_history(now, into).await
+        self.learned.learned_history_changes(now, into).await
     }
 
     /// Restores compatible learned histories into live or retained learned state.
@@ -736,12 +737,12 @@ impl SchedulerPort for Engine {
         Self::learned_history_byte_limit(self)
     }
 
-    async fn learned_history(
+    async fn learned_history_changes(
         &self,
         now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
+        into: &mut Vec<LearnedChange>,
     ) -> Result<(), PortError> {
-        Self::learned_history(self, now, into).await
+        Self::learned_history_changes(self, now, into).await
     }
 
     async fn restore_learned_history(
@@ -1783,10 +1784,10 @@ mod tests {
             engine.learned_history_byte_limit(),
             Err(PortError::Unavailable(_))
         ));
-        let mut records = Vec::new();
+        let mut changes = Vec::new();
         assert!(matches!(
             engine
-                .learned_history(Timestamp::from_unix_millis(1_000), &mut records)
+                .learned_history_changes(Timestamp::from_unix_millis(1_000), &mut changes)
                 .await,
             Err(PortError::Unavailable(_))
         ));
@@ -2366,8 +2367,17 @@ mod tests {
             byte_limit_during_serve
         );
         let now = SystemClock::new().wall();
-        let mut history = Vec::new();
-        controller_engine.learned_history(now, &mut history).await?;
+        let mut changes = Vec::new();
+        controller_engine
+            .learned_history_changes(now, &mut changes)
+            .await?;
+        let history: Vec<LearnedHistory> = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect();
         assert!(
             !history.is_empty(),
             "retained learned history must survive controller exit"

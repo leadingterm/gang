@@ -7,11 +7,11 @@
 use std::num::NonZeroUsize;
 
 use gang_clock::Timestamp;
-use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
+use gang_spi::{LearnedChange, LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Digest;
 
 use crate::durations::ActionDurations;
-use crate::sketch::{ResourceGenerations, ResourceSketch, SketchError, SketchKey, Snapshot};
+use crate::sketch::{Entry, ResourceGenerations, ResourceSketch, SketchError, SketchKey, Snapshot};
 
 const VERSION: u8 = 1;
 const HISTORY_KEY_DOMAIN: &[u8] = b"gang-learned-history-key-v1\0";
@@ -33,6 +33,38 @@ pub fn history_id(tag: u8, parts: &[&str]) -> RecordId {
         buf.extend_from_slice(part.as_bytes());
     }
     RecordId::new(*Digest::from_bytes(&buf).hash())
+}
+
+/// The persisted record of a live, learned (not seeded) resource entry, or `None` when it is
+/// seeded or already expired at `now_ms`.
+pub(crate) fn resource_record(
+    window_s: u64,
+    now_ms: u64,
+    key: &SketchKey,
+    entry: &Entry,
+) -> Option<LearnedHistory> {
+    let expires = entry
+        .last_seen_s
+        .saturating_add(window_s)
+        .saturating_mul(1000);
+    if entry.seeded || expires <= now_ms {
+        return None;
+    }
+    let mut body = Vec::with_capacity(9 + 256);
+    body.push(VERSION);
+    body.extend_from_slice(&window_s.to_be_bytes());
+    Snapshot::encode_single_into(
+        &mut body,
+        ResourceGenerations::CURRENT,
+        entry.last_seen_s,
+        key,
+        entry,
+    );
+    Some(LearnedHistory {
+        key: resource_key(key),
+        body,
+        expires_at: Timestamp::from_unix_millis(expires),
+    })
 }
 
 /// Computes the canonical [`RecordKey`] for a [`SketchKey`].
@@ -105,38 +137,23 @@ impl Histories {
         NonZeroUsize::new(resource.max(duration)).unwrap_or(NonZeroUsize::MIN)
     }
 
-    /// Snapshots all live, non-seeded resource and duration records into `into`, clearing it
-    /// first.
-    pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        into.clear();
+    /// Appends the change of every record that went stale since the last call, and forgets
+    /// them: a key recorded into becomes its current record, one evicted or expired becomes
+    /// a deletion. Persisting these in order keeps storage equal to [`Self::snapshot`].
+    pub fn drain_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
         let window = self.resource.window().as_secs();
         let now_ms = now.as_unix_millis();
-        self.resource
-            .for_each_live_entry(now_ms / 1000, |key, entry| {
-                let expires = entry
-                    .last_seen_s
-                    .saturating_add(window)
-                    .saturating_mul(1000);
-                if entry.seeded || expires <= now_ms {
-                    return;
-                }
-                let mut body = Vec::with_capacity(9 + 256);
-                body.push(VERSION);
-                body.extend_from_slice(&window.to_be_bytes());
-                Snapshot::encode_single_into(
-                    &mut body,
-                    ResourceGenerations::CURRENT,
-                    entry.last_seen_s,
-                    key,
-                    entry,
-                );
-                into.push(LearnedHistory {
-                    key: resource_key(key),
-                    body,
-                    expires_at: Timestamp::from_unix_millis(expires),
-                });
-            });
-        self.durations.snapshot(now, into);
+        self.resource.drain_changes(now_ms / 1000, |key, entry| {
+            into.push(
+                entry
+                    .and_then(|entry| resource_record(window, now_ms, key, entry))
+                    .map_or_else(
+                        || LearnedChange::Delete(resource_key(key)),
+                        LearnedChange::Put,
+                    ),
+            );
+        });
+        self.durations.drain_changes(now, into);
     }
 
     /// Restores compatible live resource and duration records, clearing prior entries.
@@ -224,7 +241,7 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::*;
-    use crate::sketch::{Budget, Observation, OperationPeaks, Policy};
+    use crate::sketch::{Budget, LiveUsage, Observation, OperationPeaks, Policy};
 
     fn histories(window_s: u64, capacity: usize) -> Histories {
         let resource = ResourceSketch::with_shards(
@@ -274,11 +291,11 @@ mod tests {
             &mut OperationPeaks::default(),
         );
         source.durations_mut().record("", "compile", 123, time(10));
-        let mut records = Vec::new();
-        source.snapshot(time(11), &mut records);
-        let mut next = Vec::new();
-        source.snapshot(time(12), &mut next);
-        assert_eq!(records, next);
+        let records = snapshot_of(&mut source, time(11));
+        assert!(
+            drained(&mut source, time(12)).is_empty(),
+            "a record is handed over once"
+        );
 
         let mut restored = histories(86_400, 4);
         restored.restore(time(12), &records).expect("restore");
@@ -307,6 +324,249 @@ mod tests {
         );
     }
 
+    fn observe_target(histories: &mut Histories, target: &str, now_s: u64) {
+        histories.resource_mut().observe(
+            SketchKey::for_attempt(Some(target), None, ""),
+            &Observation {
+                now_s,
+                peak_memory_kb: 100,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        histories
+            .durations_mut()
+            .record(target, "compile", 123, time(now_s));
+    }
+
+    fn drained(histories: &mut Histories, now: Timestamp) -> Vec<LearnedChange> {
+        let mut changes = Vec::new();
+        histories.drain_changes(now, &mut changes);
+        changes
+    }
+
+    /// The records `histories` holds, as the first drain hands them over.
+    fn snapshot_of(histories: &mut Histories, now: Timestamp) -> Vec<LearnedHistory> {
+        puts(&drained(histories, now))
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn puts(changes: &[LearnedChange]) -> Vec<&LearnedHistory> {
+        changes
+            .iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect()
+    }
+
+    fn deletes(changes: &[LearnedChange]) -> Vec<RecordKey> {
+        changes
+            .iter()
+            .filter_map(|change| match change {
+                LearnedChange::Delete(key) => Some(*key),
+                LearnedChange::Put(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drained_changes_are_exactly_what_was_recorded_since_the_last_drain() {
+        let mut source = histories(86_400, 200);
+        for index in 0..50 {
+            observe_target(&mut source, &format!("//pkg:{index}"), 10);
+        }
+        let first = drained(&mut source, time(11));
+        // 50 resource entries, 50 target durations and the shared mnemonic duration.
+        assert_eq!(puts(&first).len(), 101);
+        assert!(deletes(&first).is_empty());
+        assert!(
+            drained(&mut source, time(11)).is_empty(),
+            "handed over once"
+        );
+
+        for index in [3, 17, 41] {
+            observe_target(&mut source, &format!("//pkg:{index}"), 20);
+        }
+        let changes = drained(&mut source, time(21));
+        // Three resource entries, three target durations and the shared mnemonic duration.
+        assert_eq!(changes.len(), 7, "{changes:?}");
+        // A twin that saw the same observations and drained once holds the same records.
+        let mut twin = histories(86_400, 200);
+        for index in 0..50 {
+            observe_target(&mut twin, &format!("//pkg:{index}"), 10);
+        }
+        for index in [3, 17, 41] {
+            observe_target(&mut twin, &format!("//pkg:{index}"), 20);
+        }
+        let whole = snapshot_of(&mut twin, time(21));
+        for record in puts(&changes) {
+            assert!(
+                whole.contains(record),
+                "a change is the record the same history holds for its key"
+            );
+        }
+        assert!(drained(&mut source, time(21)).is_empty());
+    }
+
+    #[test]
+    fn what_was_evicted_is_deleted() {
+        let mut source = histories(86_400, 1);
+        let old = SketchKey::for_attempt(Some("//pkg:old"), None, "");
+        observe_target(&mut source, "//pkg:old", 10);
+        let first = drained(&mut source, time(11));
+        assert!(
+            puts(&first)
+                .iter()
+                .any(|record| record.key == resource_key(&old))
+        );
+        observe_target(&mut source, "//pkg:new", 20);
+        let changes = drained(&mut source, time(21));
+        assert!(
+            deletes(&changes).contains(&resource_key(&old)),
+            "the evicted resource history is deleted: {changes:?}"
+        );
+        for key in deletes(&changes) {
+            assert!(
+                !puts(&changes).iter().any(|record| record.key == key),
+                "a key is changed once"
+            );
+        }
+    }
+
+    #[test]
+    fn restoring_is_not_a_change_but_what_it_cannot_hold_is_deleted() {
+        let mut source = histories(86_400, 8);
+        for index in 0..4 {
+            observe_target(&mut source, &format!("//pkg:{index}"), 10 + index);
+        }
+        let records = snapshot_of(&mut source, time(20));
+        let durations = records
+            .iter()
+            .filter(|record| record.key.kind == RecordKind::DurationHistory)
+            .count();
+        assert_eq!(durations, 5);
+
+        let mut roomy = histories(86_400, 8);
+        roomy.restore(time(20), &records).expect("restore");
+        assert!(drained(&mut roomy, time(20)).is_empty());
+
+        let mut tight = histories(86_400, 3);
+        tight.restore(time(20), &records).expect("restore");
+        let changes = drained(&mut tight, time(20));
+        assert!(puts(&changes).is_empty(), "a restore writes nothing");
+        let removed = deletes(&changes);
+        let removed_durations = removed
+            .iter()
+            .filter(|key| key.kind == RecordKind::DurationHistory)
+            .count();
+        assert_eq!(
+            (removed.len(), removed_durations),
+            (3, 2),
+            "the resource history and the two durations that do not fit: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn a_stale_observation_changes_nothing() {
+        let mut source = histories(86_400, 8);
+        observe_target(&mut source, "//pkg:a", 200_000);
+        drained(&mut source, time(200_001));
+        // Older than the half-windows retained: not recorded.
+        source.resource_mut().observe(
+            SketchKey::for_attempt(Some("//pkg:a"), None, ""),
+            &Observation {
+                now_s: 10_000,
+                peak_memory_kb: 5,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        assert!(drained(&mut source, time(200_002)).is_empty());
+    }
+
+    #[test]
+    fn time_alone_changes_no_record_that_a_restore_does_not_reproduce() {
+        let key = SketchKey::for_attempt(Some("//pkg:a"), None, "");
+        let shaped = |histories: &mut Histories, now_s: u64| {
+            let entry = histories.resource_mut().lookup(&key, now_s)?;
+            Some(histories.resource().shape(&entry, LiveUsage::default()))
+        };
+        let mut source = histories(86_400, 8);
+        observe_target(&mut source, "//pkg:a", 10);
+        let stored = drained(&mut source, time(11));
+        let stored: Vec<LearnedHistory> = puts(&stored).into_iter().cloned().collect();
+        // Past the first half-window, reading rotates the in-memory entries.
+        let later = 10 + 43_300;
+        let live = shaped(&mut source, later);
+        let live_duration = source
+            .durations_mut()
+            .expected("//pkg:a", "compile", time(later));
+        assert!(live.is_some() && live_duration.is_some());
+        assert!(
+            drained(&mut source, time(later)).is_empty(),
+            "reading changes no record"
+        );
+
+        let mut restored = histories(86_400, 8);
+        restored.restore(time(later), &stored).expect("restore");
+        assert_eq!(shaped(&mut restored, later), live);
+        assert_eq!(
+            restored
+                .durations_mut()
+                .expected("//pkg:a", "compile", time(later)),
+            live_duration
+        );
+    }
+
+    #[test]
+    fn a_duration_that_expires_in_memory_is_noted_by_nobody_and_its_record_expires_alone() {
+        let mut source = histories(86_400, 8);
+        source
+            .durations_mut()
+            .record("//pkg:a", "compile", 123, time(10));
+        let stored = snapshot_of(&mut source, time(11));
+        assert_eq!(stored.len(), 2, "a target and a mnemonic duration");
+
+        let later = time(10 + 86_400 + 1);
+        assert_eq!(
+            source.durations_mut().expected("//pkg:a", "compile", later),
+            None,
+            "readers see nothing once the window has passed; the entry waits for its eviction"
+        );
+        assert!(
+            drained(&mut source, later).is_empty(),
+            "expiry in memory is not a change"
+        );
+        assert!(
+            stored.iter().all(|record| record.expires_at <= later),
+            "the record's own expiry has passed, so the store drops it"
+        );
+        let mut restored = histories(86_400, 8);
+        restored.restore(later, &stored).expect("restore");
+        assert_eq!(
+            restored
+                .durations_mut()
+                .expected("//pkg:a", "compile", later),
+            None
+        );
+    }
+
+    #[test]
+    fn an_expired_entry_that_is_dropped_is_deleted() {
+        let mut source = histories(86_400, 8);
+        observe_target(&mut source, "//pkg:a", 10);
+        drained(&mut source, time(11));
+        let key = SketchKey::for_attempt(Some("//pkg:a"), None, "");
+        let expired = 10 + 86_401;
+        assert!(source.resource_mut().lookup(&key, expired).is_none());
+        let changes = drained(&mut source, time(expired));
+        assert_eq!(deletes(&changes), vec![resource_key(&key)], "{changes:?}");
+    }
+
     #[test]
     fn restoring_named_history_never_persists_derived_cpu_entries() {
         let mut source = histories(86_400, 8);
@@ -321,8 +581,7 @@ mod tests {
                 &mut OperationPeaks::default(),
             );
         }
-        let mut records = Vec::new();
-        source.snapshot(time(11), &mut records);
+        let records = snapshot_of(&mut source, time(11));
         assert_eq!(records.len(), 5);
         let mut restored = histories(86_400, 8);
         for now in [12, 13] {
@@ -343,8 +602,10 @@ mod tests {
             assert_eq!(targetless.cpu_millicores, 250);
             assert_eq!(targetless.memory, gang_types::Bytes::gib(4));
             assert_eq!(targetless.disk, gang_types::Bytes::gib(4));
-            restored.snapshot(time(now), &mut records);
-            assert_eq!(records.len(), 5);
+            assert!(
+                drained(&mut restored, time(now)).is_empty(),
+                "derived entries are never persisted"
+            );
         }
     }
 
@@ -372,8 +633,7 @@ mod tests {
             },
             &mut OperationPeaks::default(),
         );
-        let mut records = Vec::new();
-        source.snapshot(time(11), &mut records);
+        let records = snapshot_of(&mut source, time(11));
         assert_eq!(records.len(), 2);
 
         let mut different_window = histories(172_800, 4);
