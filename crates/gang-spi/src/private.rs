@@ -6,7 +6,7 @@
 #[doc(hidden)]
 pub mod __private {
     pub use ::bytes;
-    pub use gang_clock::Timestamp;
+    pub use gang_clock::{Patience, Timestamp};
     pub use gang_types;
     pub use gang_types::{
         AuthenticationSettings, CertSerial, Digest, Fleet, Identity, InstanceId, LoginSession,

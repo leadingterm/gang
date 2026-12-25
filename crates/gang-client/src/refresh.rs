@@ -11,11 +11,15 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
-use gang_clock::Timestamp;
+use std::sync::{Arc, OnceLock};
+
+use gang_clock::{Clock, Timestamp};
+use gang_tls::{Progress, Stage};
 use gang_types::{Fix, error_chain};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ClientError;
+use crate::home::ClientHome;
 use crate::options::ClientOptions;
 use crate::session::LoginGeneration;
 use crate::stored::StoredToken;
@@ -83,19 +87,208 @@ impl Freshness {
 pub enum Refresh {
     /// The stored token is fresh; nothing was done.
     Current,
+    /// Another renewal is under way and the stored token is still usable; nothing was done.
+    Running,
     /// A new token was minted and stored.
     Minted,
 }
 
-/// A failed refresh, kept in the client directory until a token is minted again.
+/// A failed renewal, as `gang doctor` reports it: kept in the client directory until the next
+/// renewal begins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshFailure {
-    /// The login the failed refresh belonged to; a record of another login is ignored.
+    /// The login the failed renewal belonged to; a record of another login is ignored.
     pub(crate) generation: LoginGeneration,
-    /// When the refresh failed.
+    /// When the renewal failed. It is shown, never compared: no decision depends on a reading
+    /// of a wall clock that may have been set.
     pub at: Timestamp,
     /// The failure, as the process that met it reports it.
     pub failure: RecordedFailure,
+}
+
+/// Names one exchange: each begins by writing a record with a new one, so that whoever waited
+/// for the lock can tell the exchange it waited for from an earlier one, by the record's
+/// identity and not by the reading of a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExchangeId([u8; 16]);
+
+impl ExchangeId {
+    pub(crate) fn generate() -> Result<Self, ClientError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(ClientError::LoginEntropy)?;
+        Ok(Self(bytes))
+    }
+}
+
+/// The record of the renewal of the stored login's bearer token, kept in the client directory by
+/// whoever holds the renewal lock. An exchange begins by overwriting it, as the first thing it
+/// does with the lock, so it describes the latest exchange and no earlier one; it is absent after
+/// one that succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum RenewalRecord {
+    /// An exchange holds the lock and has not yet read the stored login.
+    Starting {
+        /// The exchange.
+        id: ExchangeId,
+        /// When it took the lock.
+        since: Timestamp,
+    },
+    /// An exchange is under way, or its holder died: only the renewal lock tells which.
+    Renewing {
+        /// The exchange.
+        id: ExchangeId,
+        /// The login the exchange belongs to.
+        generation: LoginGeneration,
+        /// When the exchange began what it is doing now.
+        since: Timestamp,
+        /// What it is doing, as the end of "the renewal has been ...".
+        doing: String,
+        /// How the latest attempt that failed and was made again failed, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_failure: Option<String>,
+    },
+    /// The exchange failed.
+    Failed {
+        /// The exchange.
+        id: ExchangeId,
+        /// The failure and the login it belongs to.
+        failure: RefreshFailure,
+    },
+}
+
+/// What the renewal a caller gave up on is stuck on: the cause of a
+/// [`ClientError::TokenRefreshTimedOut`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenewalStall {
+    /// What the renewal has been doing, as the end of "the renewal has been ...".
+    pub doing: String,
+    /// For how long.
+    pub for_how_long: std::time::Duration,
+    /// How the latest attempt that failed and was made again failed: whether the server refuses,
+    /// the name does not resolve or the network is gone is the first thing a person needs.
+    pub last_failure: Option<String>,
+}
+
+impl fmt::Display for RenewalStall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the renewal has been {} for {}",
+            self.doing,
+            gang_types::duration::display(self.for_how_long)
+        )?;
+        match &self.last_failure {
+            Some(failure) => write!(formatter, "; the last attempt failed: {failure}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Error for RenewalStall {}
+
+/// The writer of the [`RenewalRecord`] of one exchange. It is told each stage the exchange's
+/// connections reach and writes it down.
+pub(crate) struct RenewalNotes {
+    home: ClientHome,
+    clock: Arc<dyn Clock>,
+    id: ExchangeId,
+    /// The login the exchange belongs to, once it has read it.
+    generation: OnceLock<LoginGeneration>,
+}
+
+impl RenewalNotes {
+    /// Begins the record of a new exchange, overwriting the one of the exchange before it. A
+    /// directory that cannot be written is the one the exchange cannot use either, and its own
+    /// error is the better report.
+    pub(crate) fn begin(home: ClientHome, clock: Arc<dyn Clock>) -> Result<Self, ClientError> {
+        let notes = Self {
+            home,
+            clock,
+            id: ExchangeId::generate()?,
+            generation: OnceLock::new(),
+        };
+        let _ = notes.home.write_renewal(&RenewalRecord::Starting {
+            id: notes.id,
+            since: notes.clock.wall(),
+        });
+        Ok(notes)
+    }
+
+    /// Says which login the exchange belongs to, and what it does first.
+    pub(crate) fn login(&self, generation: LoginGeneration, doing: impl Into<String>) {
+        let _ = self.generation.set(generation);
+        self.doing(doing);
+    }
+
+    /// Records that the exchange has begun `doing`, keeping how its latest repeated attempt
+    /// failed, if one did: the record is the one state there is.
+    pub(crate) fn doing(&self, doing: impl Into<String>) {
+        let last_failure = self.renewing().and_then(|(_, _, failure)| failure);
+        self.put(self.clock.wall(), doing.into(), last_failure);
+    }
+
+    /// Records how the latest attempt that is made again failed, beside what the exchange is
+    /// doing. Only the latest is kept, and none until an attempt has failed.
+    fn attempt_failed(&self, error: &(dyn Error + 'static)) {
+        if let Some((since, doing, _)) = self.renewing() {
+            self.put(since, doing, Some(error_chain(error).to_string()));
+        }
+    }
+
+    /// What the record of this exchange says now.
+    fn renewing(&self) -> Option<(Timestamp, String, Option<String>)> {
+        match self.home.read_renewal().ok().flatten()? {
+            RenewalRecord::Renewing {
+                id,
+                since,
+                doing,
+                last_failure,
+                ..
+            } if id == self.id => Some((since, doing, last_failure)),
+            _ => None,
+        }
+    }
+
+    fn put(&self, since: Timestamp, doing: String, last_failure: Option<String>) {
+        let Some(generation) = self.generation.get() else {
+            return;
+        };
+        let _ = self.home.write_renewal(&RenewalRecord::Renewing {
+            id: self.id,
+            generation: *generation,
+            since,
+            doing,
+            last_failure,
+        });
+    }
+
+    /// Records how the exchange ended: nothing after a success, or when it never read a login to
+    /// fail for; the failure after a failure. Best effort, for the reason of
+    /// [`RenewalNotes::begin`].
+    pub(crate) fn ended(&self, outcome: Result<(), &ClientError>) {
+        let _ = match (outcome, self.generation.get()) {
+            (Err(error), Some(generation)) => self.home.write_renewal(&RenewalRecord::Failed {
+                id: self.id,
+                failure: RefreshFailure {
+                    generation: *generation,
+                    at: self.clock.wall(),
+                    failure: RecordedFailure::capture(error),
+                },
+            }),
+            _ => self.home.clear_renewal(),
+        };
+    }
+}
+
+impl Progress for RenewalNotes {
+    fn reached(&self, stage: Stage) {
+        self.doing(stage.to_string());
+    }
+
+    fn failed(&self, error: &(dyn Error + 'static)) {
+        self.attempt_failed(error);
+    }
 }
 
 /// A [`ClientError`] captured where it happened: its message, the remedy it names, and its
@@ -208,15 +401,15 @@ mod tests {
     }
 
     #[test]
-    fn default_margins_split_a_ten_minute_token_at_two_minutes_and_thirty_seconds() {
+    fn default_margins_split_a_ten_minute_token_at_half_of_its_life_and_thirty_seconds() {
         let token = stored(issued(), Duration::from_mins(10));
         let options = ClientOptions::default();
         let expires = token.expires_at;
         let ms = Duration::from_millis(1);
 
         let cases = [
-            (Duration::from_mins(2) + ms, Zone::Fresh),
-            (Duration::from_mins(2), Zone::Stale),
+            (Duration::from_mins(5) + ms, Zone::Fresh),
+            (Duration::from_mins(5), Zone::Stale),
             (Duration::from_secs(30) + ms, Zone::Stale),
             (Duration::from_secs(30), Zone::Expiring),
             (Duration::ZERO, Zone::Expiring),
@@ -240,7 +433,7 @@ mod tests {
         let stale = Freshness::of(&token, expires - Duration::from_mins(1), &options);
         let expiring = Freshness::of(&token, expires - Duration::from_secs(5), &options);
 
-        assert_eq!(fresh.reuse_until, expires - Duration::from_mins(2));
+        assert_eq!(fresh.reuse_until, expires - Duration::from_mins(5));
         assert_eq!(stale.reuse_until, expires - Duration::from_secs(30));
         assert_eq!(expiring.reuse_until, expires);
     }
@@ -295,45 +488,50 @@ mod tests {
     }
 
     /// With the default options, a token that lives as long as the shortest the server issues
-    /// (20 seconds) or one minute still has a stale zone that a helper can answer from.
+    /// (20 seconds) or one minute is renewed at half of its life and still has a stale zone that
+    /// a helper can answer from.
     #[test]
     fn short_lived_tokens_keep_a_stale_zone_under_the_default_options() {
         let options = ClientOptions::default();
         let ms = Duration::from_millis(1);
 
-        // (lifetime, remaining, zone): the refresh margin is 20% of the lifetime, the expiry
+        // (lifetime, remaining, zone): the refresh margin is half of the lifetime, the expiry
         // margin half of that.
         let cases = [
             (
                 Duration::from_secs(20),
-                Duration::from_secs(4) + ms,
+                Duration::from_secs(10) + ms,
                 Zone::Fresh,
             ),
-            (Duration::from_secs(20), Duration::from_secs(4), Zone::Stale),
             (
                 Duration::from_secs(20),
-                Duration::from_secs(2) + ms,
+                Duration::from_secs(10),
                 Zone::Stale,
             ),
             (
                 Duration::from_secs(20),
-                Duration::from_secs(2),
+                Duration::from_secs(5) + ms,
+                Zone::Stale,
+            ),
+            (
+                Duration::from_secs(20),
+                Duration::from_secs(5),
                 Zone::Expiring,
             ),
             (
                 Duration::from_mins(1),
-                Duration::from_secs(12) + ms,
+                Duration::from_secs(30) + ms,
                 Zone::Fresh,
             ),
-            (Duration::from_mins(1), Duration::from_secs(12), Zone::Stale),
+            (Duration::from_mins(1), Duration::from_secs(30), Zone::Stale),
             (
                 Duration::from_mins(1),
-                Duration::from_secs(6) + ms,
+                Duration::from_secs(15) + ms,
                 Zone::Stale,
             ),
             (
                 Duration::from_mins(1),
-                Duration::from_secs(6),
+                Duration::from_secs(15),
                 Zone::Expiring,
             ),
         ];
@@ -345,6 +543,31 @@ mod tests {
                 "a {lifetime:?} token with {remaining:?} left"
             );
         }
+    }
+
+    /// A long token is renewed when five minutes of it are left, not at half of its life: more
+    /// patience than that buys nothing, and a renewal every half hour is wasted.
+    #[test]
+    fn a_long_token_is_renewed_five_minutes_before_its_end() {
+        let token = stored(issued(), Duration::from_hours(1));
+        let ms = Duration::from_millis(1);
+
+        assert_eq!(
+            zone(
+                &token,
+                token.expires_at - Duration::from_mins(5) - ms,
+                &ClientOptions::default()
+            ),
+            Zone::Fresh
+        );
+        assert_eq!(
+            zone(
+                &token,
+                token.expires_at - Duration::from_mins(5),
+                &ClientOptions::default()
+            ),
+            Zone::Stale
+        );
     }
 
     #[test]

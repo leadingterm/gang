@@ -5,12 +5,13 @@ use std::convert::Infallible;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Waker};
+use std::time::Duration;
 
 use bytes::Bytes;
-use gang_clock::{Clock, SystemClock, TestClock};
+use gang_clock::{Clock, Patience, SystemClock, TestClock};
 use gang_tls::{
-    Alpn, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpSettings, HttpTransport,
-    RequestBody, ServerTrust, is_certificate_refused,
+    Alpn, Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest,
+    HttpSettings, HttpTransport, Progress, RequestBody, ServerTrust, Stage, is_certificate_refused,
 };
 use gang_types::{AccessToken, NonZeroBytes, NonZeroDuration, Url};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, LOCATION};
@@ -543,4 +544,424 @@ async fn request_timeout_fires_when_the_server_never_answers() {
         .expect_err("a silent server exceeds the timeout");
     assert!(matches!(error, HttpError::TimedOut), "got {error:?}");
     drop(release);
+}
+
+/// Records the stages a client's connections reach.
+#[derive(Default)]
+struct Stages(
+    parking_lot::Mutex<Vec<Stage>>,
+    parking_lot::Mutex<Vec<String>>,
+);
+
+impl Stages {
+    /// How each attempt that was made again failed, in order.
+    fn failures(&self) -> Vec<String> {
+        self.1.lock().clone()
+    }
+}
+
+impl Progress for Stages {
+    fn reached(&self, stage: Stage) {
+        self.0.lock().push(stage);
+    }
+
+    fn failed(&self, error: &(dyn std::error::Error + 'static)) {
+        self.1
+            .lock()
+            .push(gang_types::error_chain(error).to_string());
+    }
+}
+
+fn observed(stages: &Arc<Stages>) -> Dialing {
+    Dialing {
+        progress: Some(stages.clone()),
+        ..Dialing::default()
+    }
+}
+
+#[tokio::test]
+async fn a_plain_connection_reports_the_stages_it_goes_through() {
+    let port = serve_plain(Speaks::Http2).await;
+    let stages = Arc::new(Stages::default());
+    let client = HttpClient::try_new_dialing(
+        &plain_settings(HttpProtocol::Http2, MAX_BODY),
+        observed(&stages),
+    )
+    .expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+
+    client.send(get(&target)).await.expect("the server answers");
+
+    assert_eq!(
+        *stages.0.lock(),
+        [Stage::Connecting, Stage::Awaiting],
+        "an address needs no lookup"
+    );
+}
+
+#[tokio::test]
+async fn a_connection_to_a_name_reports_the_lookup_and_a_tls_one_the_handshake() {
+    let fixture = TransportFixture::new();
+    let port = serve_tls(&fixture).await;
+    let stages = Arc::new(Stages::default());
+    let pin = fixture.ca_pin();
+    let client = HttpClient::try_new_dialing(
+        &tls_settings(ServerTrust::Pin(&pin), fixture.clock()),
+        observed(&stages),
+    )
+    .expect("tls client builds");
+    // The certificate names 127.0.0.1 only: the handshake fails, after the stages up to it.
+    let target = url(&format!("https://localhost:{port}/"));
+
+    let _ = client.send(get(&target)).await;
+
+    let seen = stages.0.lock().clone();
+    assert_eq!(
+        seen.get(..3),
+        Some(&[Stage::Resolving, Stage::Connecting, Stage::Handshaking][..]),
+        "{seen:?}"
+    );
+}
+
+/// A TLS server that accepts the first `silent` connections and never answers them, then serves.
+async fn serve_after_silence(
+    fixture: &TransportFixture,
+    silent: usize,
+) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener binds");
+    let port = listener
+        .local_addr()
+        .expect("listener has an address")
+        .port();
+    let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = arrivals.clone();
+    let acceptor = fixture.acceptor().clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < silent {
+                held.push(tcp);
+            } else {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        serve_connection(TokioIo::new(tls), Speaks::Http2).await;
+                    }
+                });
+            }
+        }
+    });
+    (port, arrivals)
+}
+
+/// Patience until `seconds` after the clock's present wall time.
+fn patience_of(clock: &TestClock, seconds: u64) -> Patience {
+    Patience::until(
+        clock.wall() + Duration::from_secs(seconds),
+        Duration::from_millis(100),
+        Duration::from_secs(5),
+    )
+}
+
+fn patient(patience: Patience, stages: Option<&Arc<Stages>>) -> Dialing {
+    Dialing {
+        patience: Some(patience),
+        progress: stages.map(|stages| stages.clone() as Arc<dyn Progress>),
+        ..Dialing::default()
+    }
+}
+
+/// Drives `request` to its end, advancing the test clock by `step` whenever it waits, at most
+/// `steps` times, and lets other tasks run in between.
+async fn drive<T>(
+    request: impl Future<Output = T>,
+    clock: &TestClock,
+    step: Duration,
+    steps: usize,
+) -> T {
+    let mut request = pin!(request);
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..steps {
+        for _ in 0..200 {
+            if let std::task::Poll::Ready(output) = request.as_mut().poll(&mut cx) {
+                return output;
+            }
+            tokio::task::yield_now().await;
+        }
+        clock.advance(step);
+    }
+    panic!("the request did not end after {steps} steps of {step:?}");
+}
+
+/// A connection that does not come up is begun again at half of the time left, and the
+/// connection has the patience while the answer has the timeout.
+#[tokio::test]
+async fn a_connection_that_does_not_come_up_is_begun_again_at_half_of_the_time_left() {
+    let fixture = TransportFixture::with_alpn(Alpn::H2);
+    let (port, arrivals) = serve_after_silence(&fixture, 1).await;
+    let clock = fixture.clock();
+    let pin = fixture.ca_pin();
+    // 100 s of patience: the first connection is given 50 s, longer than the 5 s timeout.
+    let client = HttpClient::try_new_dialing(
+        &tls_settings(ServerTrust::Pin(&pin), clock.clone()),
+        patient(patience_of(&clock, 100), None),
+    )
+    .expect("tls client builds");
+    let target = tls_url(port);
+    let mut request = pin!(client.send(get(&target)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    while arrivals.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+
+    clock.advance(Duration::from_secs(49));
+    assert!(
+        request.as_mut().poll(&mut cx).is_pending(),
+        "the connection is still being waited for, past the 5 s the answer would have had"
+    );
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 1);
+    clock.advance(Duration::from_secs(1));
+    let reply = drive(request, &clock, Duration::from_millis(1), 50)
+        .await
+        .expect("the second connection is served");
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_request_that_was_sent_and_not_answered_ends_after_the_timeout_from_the_connection() {
+    let (port, _arrivals) = serve_plain_after_silence(usize::MAX).await;
+    let clock = Arc::new(TestClock::default());
+    let settings = HttpSettings {
+        clock: clock.clone(),
+        ..plain_settings(HttpProtocol::Http2, MAX_BODY)
+    };
+    let client = HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 100), None))
+        .expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+    let started = clock.wall();
+
+    let error = drive(
+        client.send(get(&target)),
+        &clock,
+        Duration::from_secs(1),
+        20,
+    )
+    .await
+    .expect_err("nobody answers");
+
+    assert!(matches!(error, HttpError::NoAnswer), "got {error:?}");
+    assert_eq!(
+        clock.wall().saturating_duration_since(started),
+        TIMEOUT.get(),
+        "the answer was waited for exactly the timeout, counted from the connection"
+    );
+}
+
+/// The share of an answer: the first request is waited for half of the patience left, not the
+/// timeout, and is then sent again on a new connection.
+#[tokio::test]
+async fn an_answer_with_a_share_is_waited_for_half_of_the_time_left() {
+    let (port, arrivals) = serve_plain_after_silence(1).await;
+    let clock = Arc::new(TestClock::default());
+    let settings = HttpSettings {
+        clock: clock.clone(),
+        ..plain_settings(HttpProtocol::Http2, MAX_BODY)
+    };
+    let dialing = Dialing {
+        answer: Answer::Share,
+        ..patient(patience_of(&clock, 100), None)
+    };
+    let client = HttpClient::try_new_dialing(&settings, dialing).expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+    let mut request = pin!(client.send_patiently(get(&target)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    while arrivals.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+    }
+
+    // Past the 5 s timeout the answer is still waited for: its share is 50 s.
+    clock.advance(Duration::from_secs(49));
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 1);
+    clock.advance(Duration::from_secs(1));
+    let reply = drive(request, &clock, Duration::from_millis(1), 50)
+        .await
+        .expect("the second connection is served");
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(arrivals.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A dial that fails is dialed again after the wait the patience prescribes, until a server
+/// listens. The port is bound and not yet listened on, so it refuses.
+#[tokio::test]
+async fn a_dial_that_is_refused_is_dialed_again_until_the_server_listens() {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    socket
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("the port is bound");
+    let port = socket.local_addr().expect("an address").port();
+    let clock = Arc::new(TestClock::default());
+    let settings = HttpSettings {
+        clock: clock.clone(),
+        ..plain_settings(HttpProtocol::Http2, MAX_BODY)
+    };
+    let stages = Arc::new(Stages::default());
+    let client =
+        HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 60), Some(&stages)))
+            .expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+    let mut request = pin!(client.send(get(&target)));
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..200 {
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        tokio::task::yield_now().await;
+        clock.advance(Duration::from_millis(100));
+    }
+
+    let listener = socket.listen(16).expect("the server starts listening");
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(serve_connection(TokioIo::new(tcp), Speaks::Http2));
+        }
+    });
+    let reply = drive(request, &clock, Duration::from_secs(1), 120)
+        .await
+        .expect("a dial after the server listens works");
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let failures = stages.failures();
+    assert!(!failures.is_empty(), "every refused dial was reported");
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.to_lowercase().contains("refused")),
+        "each names why: {failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dial_the_server_refuses_for_its_certificate_is_not_dialed_again() {
+    let fixture = TransportFixture::with_alpn(Alpn::H2);
+    let port = serve_tls(&fixture).await;
+    let clock = fixture.clock();
+    let other = TransportFixture::new();
+    let wrong_pin = other.ca_pin();
+    let client = HttpClient::try_new_dialing(
+        &tls_settings(ServerTrust::Pin(&wrong_pin), clock.clone()),
+        patient(patience_of(&clock, 600), None),
+    )
+    .expect("tls client builds");
+    let target = tls_url(port);
+
+    let error = drive(client.send(get(&target)), &clock, Duration::ZERO, 1)
+        .await
+        .expect_err("the certificate is refused");
+
+    assert!(is_certificate_refused(&error), "got {error:?}");
+}
+
+/// A plain HTTP/2 server that takes the first `silent` connections and never answers them, then
+/// serves, and counts the connections.
+async fn serve_plain_after_silence(silent: usize) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener binds");
+    let port = listener.local_addr().expect("an address").port();
+    let arrivals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = arrivals.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < silent {
+                held.push(tcp);
+            } else {
+                tokio::spawn(serve_connection(TokioIo::new(tcp), Speaks::Http2));
+            }
+        }
+    });
+    (port, arrivals)
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_answered_is_sent_again_on_a_new_connection() {
+    let (port, arrivals) = serve_plain_after_silence(2).await;
+    let clock = Arc::new(TestClock::default());
+    let settings = HttpSettings {
+        clock: clock.clone(),
+        ..plain_settings(HttpProtocol::Http2, MAX_BODY)
+    };
+    let stages = Arc::new(Stages::default());
+    let client =
+        HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 300), Some(&stages)))
+            .expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+
+    let reply = drive(
+        client.send_patiently(get(&target)),
+        &clock,
+        TIMEOUT.get(),
+        10,
+    )
+    .await
+    .expect("the third connection answers");
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        arrivals.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "every request went out on a connection of its own"
+    );
+    assert_eq!(
+        stages.failures(),
+        [
+            "the request was sent and not answered",
+            "the request was sent and not answered"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_request_is_not_sent_again_once_the_patience_is_spent() {
+    let (port, arrivals) = serve_plain_after_silence(usize::MAX).await;
+    let clock = Arc::new(TestClock::default());
+    let settings = HttpSettings {
+        clock: clock.clone(),
+        ..plain_settings(HttpProtocol::Http2, MAX_BODY)
+    };
+    let client = HttpClient::try_new_dialing(&settings, patient(patience_of(&clock, 12), None))
+        .expect("plain client builds");
+    let target = url(&format!("http://127.0.0.1:{port}/"));
+
+    let error = drive(
+        client.send_patiently(get(&target)),
+        &clock,
+        TIMEOUT.get(),
+        10,
+    )
+    .await
+    .expect_err("nothing ever answers");
+
+    assert!(matches!(error, HttpError::NoAnswer), "got {error:?}");
+    assert_eq!(
+        arrivals.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "asked at 0 s, 5 s and 10 s; the 12 s were spent after the third"
+    );
 }

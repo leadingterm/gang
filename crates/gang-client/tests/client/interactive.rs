@@ -1,10 +1,11 @@
 //! Interactive login: the loopback redirect, the pasted URL, provider selection, and the
 //! failures that must leave nothing stored.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_client::{ClientError, ClientOptions, InteractiveLogin, LoggedIn};
-use gang_clock::Timestamp;
+use gang_clock::{Clock, Timestamp};
 use gang_types::{Bytes, NonZeroBytes, ProviderName};
 use serde_json::json;
 
@@ -385,5 +386,113 @@ async fn renewal_without_a_rotated_refresh_token_keeps_the_stored_one() {
     assert_eq!(
         harness.server.token_requests().last(),
         Some(&(provider("google"), renewed_proof))
+    );
+}
+
+/// An interactive login whose bearer token and ID token have both lapsed, as after a night.
+async fn lapsed_login() -> Harness {
+    let harness = Harness::start_tls(ConsoleMode::Browser, google()).await;
+    harness.server.accept_proof("google", &proof(1, START));
+    let _logged_in = login(&harness, ClientOptions::default(), None)
+        .await
+        .expect("the loopback login succeeds");
+    harness.providers.withhold_rotated_refresh_tokens();
+    harness.server.accept_proof(
+        "google",
+        &proof(2, START + Duration::from_hours(1) + Duration::from_secs(1)),
+    );
+    harness
+        .clock
+        .advance(Duration::from_hours(1) + Duration::from_secs(1));
+    harness
+}
+
+#[tokio::test]
+async fn a_renewal_nobody_waits_for_gives_the_identity_provider_its_own_time() {
+    let harness = lapsed_login().await;
+
+    let outcome = harness.client().refresh().await.expect("the renewal works");
+
+    assert_eq!(outcome, gang_client::Refresh::Minted);
+    let patience = harness.providers.renew_patience();
+    assert_eq!(patience.len(), 1);
+    assert_eq!(
+        patience[0].map(|patience| patience.deadline()),
+        Some(harness.clock.wall() + ClientOptions::default().api_retry_budget.get()),
+        "an expired token leaves the budget of an interactive command"
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_a_caller_waits_for_keeps_the_identity_providers_own_limits() {
+    let harness = lapsed_login().await;
+
+    harness.client().token().await.expect("the token is minted");
+
+    assert_eq!(harness.providers.renew_patience(), [None]);
+}
+
+/// An exchange spends the login it began with and no other: a person who logs in again while
+/// it waits for the server must not find the new refresh token spent by the exchange of the old
+/// login, whose proof the server then refuses.
+#[tokio::test]
+async fn an_exchange_never_spends_the_refresh_token_of_a_login_made_meanwhile() {
+    let harness = Harness::start_tls(ConsoleMode::Browser, google()).await;
+    harness.server.accept_proof("google", &proof(1, START));
+    let _first = login(&harness, ClientOptions::default(), None)
+        .await
+        .expect("the first login succeeds");
+    // The bearer token has lapsed and the ID token has not: the exchange presents the ID token.
+    harness.clock.advance(Duration::from_mins(11));
+    let (entered, release) = harness.server.hold_next_mint();
+    let client = Arc::new(harness.client());
+    let renewal = {
+        let client = client.clone();
+        tokio::spawn(async move { client.refresh().await })
+    };
+    awaiting("the exchange to reach the server", entered.notified()).await;
+    harness
+        .server
+        .accept_proof("google", &proof(2, harness.clock.wall()));
+    let _second = awaiting(
+        "the second login, which must not wait for the exchange",
+        login(&harness, ClientOptions::default(), None),
+    )
+    .await
+    .expect("the second login succeeds while the exchange waits");
+    let files = || {
+        [
+            harness.home.session_file(),
+            harness.home.token_file(),
+            harness.home.refresh_token_file(),
+            harness.home.id_token_file(),
+        ]
+        .map(|path| std::fs::read(path).expect("a file of the second login"))
+    };
+    let second_login = files();
+    harness
+        .server
+        .script_responses(&[(401, &[], br#"{"message":"proof refused"}"#)]);
+
+    release.notify_one();
+    let renewed = awaiting("the exchange to end", renewal)
+        .await
+        .expect("the renewal task ends")
+        .expect("the exchange of the replaced login ends as superseded");
+
+    assert_eq!(renewed, gang_client::Refresh::Current);
+    assert_eq!(
+        harness.providers.renewed_with(),
+        ["refresh-1"],
+        "the exchange renewed with the refresh token of the login it began with"
+    );
+    assert_eq!(
+        files(),
+        second_login,
+        "the second login's files are as the login left them"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.home.refresh_token_file()).expect("the refresh token"),
+        "refresh-2"
     );
 }

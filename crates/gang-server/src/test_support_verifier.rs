@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use gang_clock::Patience;
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
     ProofVerifierPort, Rejection,
@@ -272,6 +273,7 @@ impl LoginPort for FakeVerifier {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
+        _patience: Option<Patience>,
     ) -> Result<LoginGrant, PortError> {
         if self.login != LoginSupport::Interactive {
             return Err(PortError::Unsupported { operation: "renew" });

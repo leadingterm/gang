@@ -68,7 +68,7 @@ fn expires(reply: &str) -> Timestamp {
 }
 
 /// Logs in and moves the clock to `remaining` before the token's expiry. Tokens last ten
-/// minutes; the refresh margin is two minutes and the expiry margin thirty seconds.
+/// minutes; the refresh margin is five minutes and the expiry margin thirty seconds.
 async fn logged_in_with(remaining: Duration) -> Harness {
     let harness = logged_in_harness().await;
     harness
@@ -96,9 +96,9 @@ async fn reply_carries_the_bearer_token_and_when_to_ask_again() {
         parsed(&reply),
         serde_json::json!({
             "headers": {"authorization": ["Bearer gang-token-1"]},
-            "expires": "2024-01-01T00:08:00Z",
+            "expires": "2024-01-01T00:05:00Z",
         }),
-        "a fresh token is cached until it turns stale, two minutes before its expiry"
+        "a fresh token is cached until it turns stale, at half of its life"
     );
     assert_eq!(starts.count(), 0, "a fresh token needs no replacement");
 }
@@ -180,11 +180,20 @@ async fn stale_token_is_answered_at_once_and_starts_one_replacement() {
 #[tokio::test]
 async fn expiring_tokens_share_one_exchange_and_are_answered_with_its_token() {
     let harness = logged_in_with(EXPIRING).await;
-    let client = harness.client();
+    let (client, time) = harness.observed_client();
     let request = request_for(&harness, "/cache/blob");
     let starter = InProcessRefresh::through(&client);
 
-    let replies = join_all((0..8).map(|_| client.get(&request, &starter)).collect()).await;
+    // The callers that find the renewal lock taken try it again after each retry delay.
+    let retry = gang_client::ClientOptions::default()
+        .api_retry_initial_backoff
+        .get();
+    let replies = time
+        .passing(
+            retry,
+            join_all((0..8).map(|_| client.get(&request, &starter)).collect()),
+        )
+        .await;
 
     assert_eq!(starter.count(), 8, "every caller starts a replacement");
     for reply in replies {
@@ -229,7 +238,7 @@ async fn slow_replacement_of_an_expiring_token_stops_the_wait_and_not_the_exchan
     let error = get.await.expect_err("the replacement never ends");
 
     assert!(
-        matches!(error, ClientError::TokenRefreshTimedOut { deadline: d } if d == deadline),
+        matches!(error, ClientError::TokenRefreshTimedOut { deadline: d, .. } if d == deadline),
         "got {error:?}"
     );
     assert!(
@@ -324,8 +333,33 @@ async fn an_unreachable_server_is_reported_with_the_reach_fix() {
     let (helper, request) = with_dead_server(port).await;
     let client = helper.client();
 
-    let error = client
-        .get(&request, &InProcessRefresh::through(&client))
+    // The renewal dials again until the time its token leaves is spent, as time passes. The
+    // helper gives up long before, and says what the renewal does.
+    let waiting = Arc::new(helper.client());
+    let helper_error = with_time_passing(
+        &helper.clock,
+        client.get(&request, &SpawnedRefresh::through(&waiting)),
+    )
+    .await
+    .expect_err("the renewal has not ended when the helper gives up");
+    let ClientError::TokenRefreshTimedOut { stalled, .. } = &helper_error else {
+        panic!("got {helper_error:?}");
+    };
+    let stalled = stalled.as_ref().expect("the renewal says what it does");
+    assert_eq!(stalled.doing, "connecting to the server");
+    assert!(
+        stalled
+            .last_failure
+            .as_deref()
+            .is_some_and(|failure| failure.to_lowercase().contains("refused")),
+        "the last attempt's failure is named: {stalled}"
+    );
+    assert!(
+        stalled.to_string().contains("; the last attempt failed: "),
+        "{stalled}"
+    );
+
+    let error = with_time_passing(&helper.clock, client.refresh())
         .await
         .expect_err("nothing answers");
 
@@ -349,7 +383,7 @@ async fn expiring_token_for_another_host_starts_nothing() {
 }
 
 #[tokio::test]
-async fn concurrent_refreshes_mint_once() {
+async fn a_refresh_that_meets_a_running_one_leaves_the_exchange_to_it() {
     let harness = logged_in_with(STALE).await;
     let client = harness.client();
     let (entered, release) = harness.server.hold_next_mint();
@@ -372,7 +406,11 @@ async fn concurrent_refreshes_mint_once() {
         .into_iter()
         .map(|outcome| outcome.expect("refresh"))
         .collect();
-    assert_eq!(outcomes, [Refresh::Minted, Refresh::Current]);
+    assert_eq!(
+        outcomes,
+        [Refresh::Minted, Refresh::Running],
+        "the token is still usable, so the second refresh has nothing to wait for"
+    );
     assert_eq!(third, Refresh::Current);
     assert_eq!(harness.server.token_requests().len(), 2);
 }

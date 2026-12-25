@@ -106,7 +106,7 @@ async fn token_is_reminted_and_stored_once_the_refresh_margin_is_reached() {
 }
 
 #[tokio::test]
-async fn short_lived_token_is_refreshed_at_four_minutes() {
+async fn a_five_minute_token_is_refreshed_at_two_and_a_half_minutes() {
     let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
     harness.server.set_token_ttl(Duration::from_mins(5));
     harness.server.accept_proof("google", "workload-proof");
@@ -119,7 +119,7 @@ async fn short_lived_token_is_refreshed_at_four_minutes() {
 
     harness
         .clock
-        .advance(Duration::from_mins(3) + Duration::from_secs(59));
+        .advance(Duration::from_mins(2) + Duration::from_secs(29));
     let reused = harness.client().token().await.expect("token is reused");
     assert_eq!(reused.value.expose(), "gang-token-1");
     assert_eq!(harness.server.token_requests().len(), 1);
@@ -131,7 +131,7 @@ async fn short_lived_token_is_refreshed_at_four_minutes() {
 }
 
 #[tokio::test]
-async fn refresh_margin_is_capped_at_a_fifth_of_the_token_lifetime() {
+async fn refresh_margin_is_capped_at_half_of_the_token_lifetime() {
     let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
     harness.server.set_token_ttl(Duration::from_mins(5));
     harness.server.accept_proof("google", "workload-proof");
@@ -142,13 +142,13 @@ async fn refresh_margin_is_capped_at_a_fifth_of_the_token_lifetime() {
         .await
         .expect("workload login");
     let client = harness.client_with(ClientOptions {
-        token_refresh_margin: Duration::from_mins(2),
+        token_refresh_margin: Duration::from_mins(4),
         ..ClientOptions::default()
     });
 
     harness
         .clock
-        .advance(Duration::from_mins(3) + Duration::from_secs(59));
+        .advance(Duration::from_mins(2) + Duration::from_secs(29));
     let reused = client.token().await.expect("token is reused");
     assert_eq!(reused.value.expose(), "gang-token-1");
 

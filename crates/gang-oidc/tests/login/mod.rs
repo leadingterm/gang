@@ -410,7 +410,7 @@ async fn provider_without_a_login_table_is_unsupported() {
     ));
     assert!(matches!(
         provider
-            .renew(&RefreshToken::new("unused-refresh-token"), None)
+            .renew(&RefreshToken::new("unused-refresh-token"), None, None)
             .await,
         Err(PortError::Unsupported { operation: "login" })
     ));
@@ -437,7 +437,7 @@ async fn renew_with_the_stored_refresh_token_yields_a_verifiable_proof() {
     let first = login(&issuer, &provider, &claims).await;
     let refresh = first.refresh_token.expect("login issues a refresh token");
     let renewed = provider
-        .renew(&refresh, None)
+        .renew(&refresh, None, None)
         .await
         .expect("renewal succeeds");
 
@@ -458,7 +458,7 @@ async fn rotating_issuer_replaces_the_refresh_token_and_retires_the_old_one() {
     let first_refresh = first.refresh_token.expect("login issues a refresh token");
 
     let rotated = provider
-        .renew(&first_refresh, None)
+        .renew(&first_refresh, None, None)
         .await
         .expect("renewal succeeds");
     let second_refresh = rotated
@@ -469,11 +469,11 @@ async fn rotating_issuer_replaces_the_refresh_token_and_retires_the_old_one() {
     assert_eq!(verified(&provider, &rotated).await, expected);
 
     provider
-        .renew(&second_refresh, None)
+        .renew(&second_refresh, None, None)
         .await
         .expect("the rotated refresh token renews");
     assert_eq!(
-        rejection(provider.renew(&first_refresh, None).await),
+        rejection(provider.renew(&first_refresh, None, None).await),
         Rejection::InvalidProof
     );
 }
@@ -490,7 +490,7 @@ async fn renewal_without_an_id_token_is_invalid_proof() {
 
     issuer.set_refresh_mode(RefreshMode::NoIdToken);
     assert_eq!(
-        rejection(provider.renew(&refresh, None).await),
+        rejection(provider.renew(&refresh, None, None).await),
         Rejection::InvalidProof
     );
 }
@@ -504,7 +504,7 @@ async fn unknown_refresh_token_is_rejected() {
     assert_eq!(
         rejection(
             provider
-                .renew(&RefreshToken::new("never-issued-refresh-token"), None)
+                .renew(&RefreshToken::new("never-issued-refresh-token"), None, None)
                 .await
         ),
         Rejection::InvalidProof
@@ -626,7 +626,7 @@ async fn renew_without_a_client_uses_the_configured_client() {
         .expect("login completes");
     let refresh = first.refresh_token.expect("login issues a refresh token");
     let renewed = provider
-        .renew(&refresh, None)
+        .renew(&refresh, None, None)
         .await
         .expect("renewal succeeds");
 
@@ -655,10 +655,57 @@ async fn renew_with_the_web_client_uses_that_client() {
         .expect("login completes");
     let refresh = first.refresh_token.expect("login issues a refresh token");
     let renewed = provider
-        .renew(&refresh, Some(&web))
+        .renew(&refresh, Some(&web), None)
         .await
         .expect("renewal succeeds");
 
     assert_eq!(verified(&provider, &renewed).await, expected);
     assert_eq!(issuer.refresh_clients(), [WEB_CLIENT_ID]);
+}
+
+#[tokio::test]
+async fn renewal_fetches_the_keys_before_it_asks_for_a_token() {
+    let clock = new_clock();
+    let issuer = TestIssuer::start(&clock).await;
+    let claims = issuer.valid_claims();
+    let config = issuer.login_config();
+    let first = login(&issuer, &provider(&clock, config.clone()), &claims).await;
+    let refresh = first.refresh_token.expect("login issues a refresh token");
+    // A new process builds a new provider: it holds no keys.
+    let renewing = provider(&clock, config);
+    issuer.set_jwks_failing(true);
+    let requests_before = issuer.token_requests();
+
+    let outcome = renewing.renew(&refresh, None, None).await;
+
+    assert!(outcome.is_err(), "the key set cannot be fetched");
+    assert_eq!(
+        issuer.token_requests(),
+        requests_before,
+        "no token was asked for, so no refresh token was rotated and lost"
+    );
+}
+
+#[tokio::test]
+async fn renewal_with_patience_yields_a_verifiable_proof() {
+    let clock = new_clock();
+    let issuer = TestIssuer::start(&clock).await;
+    let claims = issuer.valid_claims();
+    let config = issuer.login_config();
+    let expected = principal_text(&config, &claims);
+    let provider = provider(&clock, config);
+    let first = login(&issuer, &provider, &claims).await;
+    let refresh = first.refresh_token.expect("login issues a refresh token");
+    let patience = gang_clock::Patience::until(
+        gang_clock::Clock::wall(&*clock) + std::time::Duration::from_mins(5),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+    );
+
+    let renewed = provider
+        .renew(&refresh, None, Some(patience))
+        .await
+        .expect("renewal succeeds");
+
+    assert_eq!(verified(&provider, &renewed).await, expected);
 }

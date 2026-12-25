@@ -16,6 +16,7 @@
 mod clock;
 mod errors;
 mod interval;
+mod patience;
 mod poll;
 mod sleep;
 mod system_clock;
@@ -28,6 +29,7 @@ mod timestamp;
 pub use clock::Clock;
 pub use errors::{Elapsed, Rfc3339Error};
 pub use interval::Interval;
+pub use patience::Patience;
 pub use poll::Poll;
 pub use sleep::Sleep;
 pub use system_clock::SystemClock;

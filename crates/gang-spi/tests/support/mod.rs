@@ -7,7 +7,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use gang_clock::{Tick, Timestamp};
+use gang_clock::{Patience, Tick, Timestamp};
 use gang_spi::{
     Acquisition, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionStore,
     ActionsView, ApiService, ApplyRecords, Authenticated, AuthenticationHost, AuthenticationPort,
@@ -1477,6 +1477,7 @@ impl LoginPort for Token {
         &self,
         _refresh_token: &RefreshToken,
         _client: Option<&LoginClient>,
+        _patience: Option<Patience>,
     ) -> Result<LoginGrant, PortError> {
         Err(PortError::Unsupported { operation: "renew" })
     }

@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gang_client::{Client, ClientHome, ClientOptions, Console, LoginProviders, RefreshStarter};
-use gang_clock::{Clock, TestClock, Timestamp};
+use gang_clock::{Clock, Patience, Sleep, TestClock, Tick, Timestamp};
 use gang_mtls::{CertificateAuthority, KeyPair, ServerCertificateRequest, SubjectName};
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
@@ -120,6 +121,30 @@ impl<K: Clock + 'static> RefreshStarter for InProcessRefresh<'_, K> {
     }
 }
 
+/// A [`RefreshStarter`] that runs the replacement as a task of its own, as `gang __refresh` runs it
+/// beside the helper, and whose wait never ends: the helper's own deadline ends it.
+pub struct SpawnedRefresh<K> {
+    client: Arc<Client<FakeProviders, FakeConsole, K>>,
+}
+
+impl<K> SpawnedRefresh<K> {
+    /// A starter that refreshes through `client`.
+    #[must_use]
+    pub fn through(client: &Arc<Client<FakeProviders, FakeConsole, K>>) -> Self {
+        Self {
+            client: client.clone(),
+        }
+    }
+}
+
+impl<K: Clock + 'static> RefreshStarter for SpawnedRefresh<K> {
+    fn start(&self) -> impl Future<Output = ()> {
+        let client = self.client.clone();
+        drop(tokio::spawn(async move { client.refresh().await }));
+        std::future::pending()
+    }
+}
+
 /// What `error` reports to a person: its message, the causes beneath it and the remedy it names.
 #[must_use]
 pub fn report_of(error: &gang_client::ClientError) -> (String, Vec<String>, Option<String>) {
@@ -140,6 +165,15 @@ pub fn credential_request(harness: &Harness) -> String {
         .join("/cache/blob")
         .expect("the path joins onto the server url");
     serde_json::json!({ "uri": uri }).to_string()
+}
+
+/// Waits for `awaited`, which the test clock cannot drive (real I/O, or a task that waits for
+/// it), for at most half a minute of real time: a test that waits for something that never
+/// comes fails, naming it, instead of hanging.
+pub async fn awaiting<F: Future>(what: &str, awaited: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(30), awaited)
+        .await
+        .unwrap_or_else(|_| panic!("still waiting for {what} after 30 s"))
 }
 
 /// A future being polled by [`join_all`], and its output once it has one.
@@ -174,6 +208,25 @@ pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
         .into_iter()
         .map(|(_, output)| output.expect("every future is done"))
         .collect()
+}
+
+/// Drives `future`, which waits for time that only the test clock gives (retry delays), by moving
+/// the clock a tenth of a second whenever the future and every task that can run have run out of
+/// work. Fails, naming the wait, when 200 s of test time are not enough.
+pub async fn with_time_passing<F: Future>(clock: &TestClock, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    for _ in 0..2_000 {
+        for _ in 0..50 {
+            if let std::task::Poll::Ready(output) =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+            {
+                return output;
+            }
+            tokio::task::yield_now().await;
+        }
+        clock.advance(Duration::from_millis(100));
+    }
+    panic!("still waiting after 200 s of test time");
 }
 
 /// The certificates the fake server serves, issued once per process at runtime.
@@ -350,6 +403,14 @@ struct ServerState {
     device_refresh: Option<String>,
     block_token_write: Option<PathBuf>,
     mint_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// How many token exchanges are processed and then never answered.
+    lost_answers: usize,
+    /// Told each time an exchange has been processed and its answer withheld.
+    answer_lost: Arc<Notify>,
+    /// Whether a credential presented again gets the grant it was given the first time.
+    share_grants: bool,
+    /// The grants given so far, by the credential they answered.
+    granted: std::collections::BTreeMap<String, (String, Duration)>,
 }
 
 type SharedServerState = Arc<Mutex<ServerState>>;
@@ -508,6 +569,22 @@ impl FakeServer {
         gate
     }
 
+    /// Processes the next token exchange fully and never answers it: the answer is lost. The
+    /// returned signal is given once the exchange has been processed and its answer withheld.
+    pub fn lose_next_answer(&self) -> Arc<Notify> {
+        let mut state = self.state.lock();
+        state.lost_answers += 1;
+        state.answer_lost.clone()
+    }
+
+    /// Answers a credential that is presented again with the grant it was given before, as the
+    /// real server does within its reuse window, instead of issuing another token.
+    pub fn share_grants(&self) {
+        let mut state = self.state.lock();
+        state.share_grants = true;
+        state.granted.clear();
+    }
+
     /// Sets the `lifetime` of tokens issued from now on; the default is ten minutes.
     pub fn set_token_ttl(&self, ttl: Duration) {
         self.state.lock().token_ttl = ttl;
@@ -567,6 +644,17 @@ impl FakeServer {
         self.state.lock().requests.clone()
     }
 
+    /// How many token exchanges the server has received, answered or not.
+    #[must_use]
+    pub fn exchanges(&self) -> usize {
+        self.state
+            .lock()
+            .requests
+            .iter()
+            .filter(|(_, path, _, _)| path.ends_with(":authenticate"))
+            .count()
+    }
+
     /// Answers every later request of every endpoint with `status` and `body`.
     pub fn force_response(&self, status: u16, body: Vec<u8>) {
         self.force_response_with_headers(status, &[], body);
@@ -616,6 +704,10 @@ fn new_state(info: Server<serde_json::Value>, clock: Arc<TestClock>) -> SharedSe
         accepted: Vec::new(),
         token_requests: Vec::new(),
         mint_gate: None,
+        lost_answers: 0,
+        answer_lost: Arc::new(Notify::new()),
+        share_grants: false,
+        granted: std::collections::BTreeMap::new(),
         token_ttl: DEFAULT_TOKEN_TTL,
         tokens_issued: 0,
         tokens: Vec::new(),
@@ -697,64 +789,78 @@ async fn dispatch(
             release.notified().await;
         }
     }
-    let mut state = shared.lock();
-    let bearer = bearer_token(&headers);
-    state.requests.push((
-        method_name.clone(),
-        uri.path().to_owned(),
-        bearer.clone(),
-        body.clone(),
-    ));
-    if let Some(answer) = state.scripted.pop_front() {
-        return forced_response(&answer);
-    }
-    let bearer_route = route.permission.is_some();
-    if *route == routes::GET_SESSION {
-        state.calls.push((uri.path().to_owned(), bearer.clone()));
-    }
-    if bearer_route {
-        state.calls.push((uri.path().to_owned(), bearer.clone()));
-    }
-    if let Some(answer) = forced_answer(&state) {
-        return answer;
-    }
-    if bearer_route && !authorized(&state, bearer.as_deref()) {
-        return unauthenticated();
-    }
-    if *route == routes::GET_SERVER {
-        let now = UNIX_EPOCH + Duration::from_millis(state.clock.wall().as_unix_millis());
-        (
-            [(header::DATE, httpdate::fmt_http_date(now))],
-            Json(state.info.clone()),
-        )
+    let (response, lost) = {
+        let mut lost = None;
+        let mut state = shared.lock();
+        let bearer = bearer_token(&headers);
+        state.requests.push((
+            method_name.clone(),
+            uri.path().to_owned(),
+            bearer.clone(),
+            body.clone(),
+        ));
+        if let Some(answer) = state.scripted.pop_front() {
+            return forced_response(&answer);
+        }
+        let bearer_route = route.permission.is_some();
+        if *route == routes::GET_SESSION {
+            state.calls.push((uri.path().to_owned(), bearer.clone()));
+        }
+        if bearer_route {
+            state.calls.push((uri.path().to_owned(), bearer.clone()));
+        }
+        if let Some(answer) = forced_answer(&state) {
+            return answer;
+        }
+        if bearer_route && !authorized(&state, bearer.as_deref()) {
+            return unauthenticated();
+        }
+        let response = if *route == routes::GET_SERVER {
+            let now = UNIX_EPOCH + Duration::from_millis(state.clock.wall().as_unix_millis());
+            (
+                [(header::DATE, httpdate::fmt_http_date(now))],
+                Json(state.info.clone()),
+            )
+                .into_response()
+        } else if *route == routes::GET_SESSION {
+            let principal = authorized(&state, bearer.as_deref())
+                .then_some("principals/google%3Auser%40example.org");
+            Json(serde_json::json!({
+                "name": "session",
+                "principal": principal,
+                "permissions": []
+            }))
             .into_response()
-    } else if *route == routes::GET_SESSION {
-        let principal = authorized(&state, bearer.as_deref())
-            .then_some("principals/google%3Auser%40example.org");
-        Json(serde_json::json!({
-            "name": "session",
-            "principal": principal,
-            "permissions": []
-        }))
-        .into_response()
-    } else if *route == routes::AUTHENTICATE_SESSION {
-        authenticate(&mut state, &body)
-    } else if *route == routes::CREATE_DEVICE_AUTHORIZATION
-        || route.id == routes::GET_DEVICE_AUTHORIZATION.id
-        || route.id == routes::REDEEM_DEVICE_AUTHORIZATION.id
-    {
-        device_route(&mut state, route, uri.path())
-    } else if *route == routes::CREATE_CERTIFICATE {
-        issue_certificate(&mut state, method_name, uri.path(), bearer, &body)
-    } else if route.id == routes::REVOKE_CERTIFICATE.id {
-        revoke_certificate(&mut state, id)
-    } else if route.id == routes::REVOKE_PRINCIPAL.id {
-        revoke_principal(&mut state, id)
-    } else if route.id == routes::RESTORE_PRINCIPAL.id {
-        restore_principal(&mut state, id)
-    } else {
-        route_not_found()
+        } else if *route == routes::AUTHENTICATE_SESSION {
+            let answer = authenticate(&mut state, &body);
+            if state.lost_answers > 0 {
+                state.lost_answers -= 1;
+                lost = Some(state.answer_lost.clone());
+            }
+            answer
+        } else if *route == routes::CREATE_DEVICE_AUTHORIZATION
+            || route.id == routes::GET_DEVICE_AUTHORIZATION.id
+            || route.id == routes::REDEEM_DEVICE_AUTHORIZATION.id
+        {
+            device_route(&mut state, route, uri.path())
+        } else if *route == routes::CREATE_CERTIFICATE {
+            issue_certificate(&mut state, method_name, uri.path(), bearer, &body)
+        } else if route.id == routes::REVOKE_CERTIFICATE.id {
+            revoke_certificate(&mut state, id)
+        } else if route.id == routes::REVOKE_PRINCIPAL.id {
+            revoke_principal(&mut state, id)
+        } else if route.id == routes::RESTORE_PRINCIPAL.id {
+            restore_principal(&mut state, id)
+        } else {
+            route_not_found()
+        };
+        (response, lost)
+    };
+    if let Some(answer_lost) = lost {
+        answer_lost.notify_one();
+        std::future::pending::<()>().await;
     }
+    response
 }
 
 /// Answers scripted device authorization requests.
@@ -840,11 +946,21 @@ fn authenticate(state: &mut ServerState, body: &str) -> Response {
         std::fs::remove_file(&path).expect("removing old bearer token");
         std::fs::create_dir(&path).expect("blocking bearer token write");
     }
-    state.tokens_issued += 1;
-    let token = format!("gang-token-{}", state.tokens_issued);
-    let lifetime = state.token_ttl;
-    let expires_at = state.clock.wall() + lifetime;
-    state.tokens.push((token.clone(), expires_at));
+    let shared = state
+        .share_grants
+        .then(|| state.granted.get(proof).cloned())
+        .flatten();
+    let (token, lifetime) = shared.unwrap_or_else(|| {
+        state.tokens_issued += 1;
+        let token = format!("gang-token-{}", state.tokens_issued);
+        let lifetime = state.token_ttl;
+        let expires_at = state.clock.wall() + lifetime;
+        state.tokens.push((token.clone(), expires_at));
+        state
+            .granted
+            .insert(proof.to_owned(), (token.clone(), lifetime));
+        (token, lifetime)
+    });
     Json(AuthenticateResponse {
         token: AccessToken::new(token),
         lifetime,
@@ -1049,6 +1165,8 @@ struct ProviderState {
     revoked: AtomicBool,
     withhold: AtomicBool,
     latest_refresh: Mutex<Option<String>>,
+    patience: Mutex<Vec<Option<Patience>>>,
+    renewed_with: Mutex<Vec<String>>,
 }
 
 /// Identity providers whose behaviour the test scripts; every provider built from one
@@ -1092,6 +1210,18 @@ impl FakeProviders {
     #[must_use]
     pub fn renew_calls(&self) -> usize {
         self.state.renews.load(Ordering::SeqCst)
+    }
+
+    /// The time each renewal was given to take as a whole, in order.
+    #[must_use]
+    pub fn renew_patience(&self) -> Vec<Option<Patience>> {
+        self.state.patience.lock().clone()
+    }
+
+    /// The refresh token each renewal presented, in order.
+    #[must_use]
+    pub fn renewed_with(&self) -> Vec<String> {
+        self.state.renewed_with.lock().clone()
     }
 
     /// Makes every refresh token fail to renew, including the latest one.
@@ -1211,9 +1341,15 @@ impl LoginPort for FakeProvider {
         &self,
         refresh_token: &RefreshToken,
         _client: Option<&LoginClient>,
+        patience: Option<Patience>,
     ) -> Result<LoginGrant, PortError> {
         let state = &self.providers.state;
         state.renews.fetch_add(1, Ordering::SeqCst);
+        state.patience.lock().push(patience);
+        state
+            .renewed_with
+            .lock()
+            .push(refresh_token.expose().to_owned());
         let current = state.latest_refresh.lock().as_deref() == Some(refresh_token.expose());
         if !current || state.revoked.load(Ordering::SeqCst) {
             return Err(PortError::refused(Rejection::InvalidProof));
@@ -1424,6 +1560,107 @@ async fn send_oversized_head(callback: &Url) -> Option<String> {
     Some(String::from_utf8_lossy(&answer[..end]).into_owned())
 }
 
+/// The harness's clock as the client under test reads it. It tells the test which waits the
+/// client has begun, so that a test moves time when the client waits for it and never earlier,
+/// and it lets the test set the wall reading, as sleep or the network time set a laptop's, while
+/// the monotonic reading goes on as it does.
+pub struct ObservedClock {
+    inner: Arc<TestClock>,
+    offset_millis: AtomicI64,
+    sleeps: Mutex<Vec<Duration>>,
+    begun: Notify,
+}
+
+impl ObservedClock {
+    #[must_use]
+    pub fn new(inner: Arc<TestClock>) -> Self {
+        Self {
+            inner,
+            offset_millis: AtomicI64::new(0),
+            sleeps: Mutex::new(Vec::new()),
+            begun: Notify::new(),
+        }
+    }
+
+    pub fn advance(&self, by: Duration) {
+        self.inner.advance(by);
+    }
+
+    pub fn set_wall(&self, by_millis: i64) {
+        self.offset_millis.store(by_millis, Ordering::SeqCst);
+    }
+
+    /// How many sleeps of `length` have been begun.
+    #[must_use]
+    pub fn sleeping(&self, length: Duration) -> usize {
+        self.sleeps
+            .lock()
+            .iter()
+            .filter(|begun| **begun == length)
+            .count()
+    }
+
+    /// Waits until `count` sleeps of `length` have been begun.
+    pub async fn until_sleeping(&self, length: Duration, count: usize) {
+        awaiting(&format!("{count} sleeps of {length:?}"), async {
+            loop {
+                let begun = self.begun.notified();
+                if self.sleeping(length) >= count {
+                    return;
+                }
+                begun.await;
+            }
+        })
+        .await;
+    }
+
+    /// Waits for `awaited`, which waits in sleeps of `length`, and lets each of them pass as it
+    /// is begun.
+    pub async fn passing<F: Future>(&self, length: Duration, awaited: F) -> F::Output {
+        awaiting(
+            &format!("a task that waits in sleeps of {length:?}"),
+            async {
+                let mut awaited = pin!(awaited);
+                let mut passed = 0;
+                loop {
+                    let begun = self.begun.notified();
+                    let sleeping = self.sleeping(length);
+                    if sleeping > passed {
+                        passed = sleeping;
+                        self.inner.advance(length);
+                        continue;
+                    }
+                    tokio::select! {
+                        output = &mut awaited => return output,
+                        () = begun => {}
+                    }
+                }
+            },
+        )
+        .await
+    }
+}
+
+impl Clock for ObservedClock {
+    fn wall(&self) -> Timestamp {
+        let offset = self.offset_millis.load(Ordering::SeqCst);
+        let now = self.inner.wall().as_unix_millis();
+        Timestamp::from_unix_millis(now.saturating_add_signed(offset))
+    }
+
+    fn monotonic(&self) -> Tick {
+        self.inner.monotonic()
+    }
+
+    fn sleep_until(&self, deadline: Tick) -> Sleep {
+        self.sleeps
+            .lock()
+            .push(deadline.saturating_duration_since(self.inner.monotonic()));
+        self.begun.notify_waiters();
+        self.inner.sleep_until(deadline)
+    }
+}
+
 /// The state every login test starts from: a temporary client home, a fake server, fake
 /// providers and a console in the requested mode, all sharing one clock.
 pub struct Harness {
@@ -1489,6 +1726,26 @@ impl Harness {
             self.console.clone(),
             self.clock.clone(),
         )
+    }
+
+    /// Creates a fresh client over the shared home, providers and console, reading the shared
+    /// clock through an [`ObservedClock`], which is returned beside it.
+    #[must_use]
+    pub fn observed_client(
+        &self,
+    ) -> (
+        Client<FakeProviders, FakeConsole, Arc<ObservedClock>>,
+        Arc<ObservedClock>,
+    ) {
+        let time = Arc::new(ObservedClock::new(self.clock.clone()));
+        let client = Client::new(
+            self.home.clone(),
+            ClientOptions::default(),
+            self.providers.clone(),
+            self.console.clone(),
+            time.clone(),
+        );
+        (client, time)
     }
 
     /// Returns the console the clients created by [`Harness::client`] use.

@@ -4,6 +4,7 @@ use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 
 use crate::claims::{Claims, check_nonce, check_time};
 use crate::errors::OidcError;
+use crate::http::Http;
 use crate::provider::Provider;
 
 /// Asymmetric algorithms only. Symmetric (`HS*`) and `none` tokens are never accepted, so a
@@ -62,22 +63,28 @@ impl Provider {
     /// `nonce`, when given, must match the token's `nonce` claim.
     pub(crate) async fn verify_id_token(
         &self,
+        http: &Http,
         token: &str,
         nonce: Option<&str>,
     ) -> Result<Principal, OidcError> {
-        let claims = self.verify_claims(token, nonce).await?;
+        let claims = self.verify_claims(http, token, nonce).await?;
         self.policy().admit(&claims)
     }
 
-    async fn verify_claims(&self, token: &str, nonce: Option<&str>) -> Result<Claims, OidcError> {
+    async fn verify_claims(
+        &self,
+        http: &Http,
+        token: &str,
+        nonce: Option<&str>,
+    ) -> Result<Claims, OidcError> {
         let header = decode_header(token).map_err(OidcError::Token)?;
         let algorithm = AllowedAlgorithm::of(header.alg).ok_or(OidcError::DisallowedAlgorithm)?;
-        let discovery = self.discovery().await?;
+        let discovery = self.discovery(http).await?;
         let validation = discovery.token_rules().get(algorithm);
         let key = self
             .keys()
             .decoding_key(
-                self.http(),
+                http,
                 &discovery.jwks_uri,
                 self.clock(),
                 header.kid.as_deref(),
@@ -100,14 +107,14 @@ impl Provider {
 
 impl ProofVerifierPort for Provider {
     async fn verify(&self, proof: &Proof) -> Result<Principal, PortError> {
-        self.verify_id_token(proof.expose(), None)
+        self.verify_id_token(self.http(), proof.expose(), None)
             .await
             .map_err(PortError::from)
     }
 
     async fn verify_ec2_instance(&self, proof: &Proof) -> Result<VerifiedEc2Worker, PortError> {
         let claims = self
-            .verify_claims(proof.expose(), None)
+            .verify_claims(self.http(), proof.expose(), None)
             .await
             .map_err(PortError::from)?;
         let principal = self.policy().admit(&claims).map_err(PortError::from)?;

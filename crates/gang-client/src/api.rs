@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use gang_clock::{Clock, Timestamp};
+use gang_clock::{Clock, Patience, Tick, Timestamp};
 use gang_tls::{
-    HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
+    Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
     HttpTransport, RequestBody, ServerTrust,
 };
 use gang_types::{AccessToken, CertSerial, DeviceSecret, Identity, Url};
@@ -44,6 +44,7 @@ pub struct ServerApi {
     retry_initial: Duration,
     retry_max: Duration,
     retry_budget: Duration,
+    patience: Option<Patience>,
 }
 
 impl ServerApi {
@@ -67,19 +68,44 @@ impl ServerApi {
         options: &ClientOptions,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ClientError> {
+        Self::for_exchange(base, trust, options, clock, Dialing::default())
+    }
+
+    /// As [`ServerApi::try_new`], for an exchange whose connections are opened as `dialing` says:
+    /// with a patience, nobody waits for it, and it is sent again on a new connection when
+    /// nothing answers, until the patience is spent.
+    ///
+    /// Sending it again is never worse than giving up. If the first request was processed, its
+    /// answer and anything it rotated are lost whether or not it is presented again; if it
+    /// never arrived, the old credential is still good and only a repeat uses it. Gang's server
+    /// answers a token presented again with the grant it gave the first time, for its reuse
+    /// window, and a repeat that arrives while the first is still running joins it: that is why
+    /// the answer is waited for only `http_timeout` here, where requests to the identity
+    /// provider, which shares nothing, wait for the share of a dial (see `gang-oidc`).
+    pub(crate) fn for_exchange(
+        base: &Url,
+        trust: ServerTrust<'_>,
+        options: &ClientOptions,
+        clock: Arc<dyn Clock>,
+        dialing: Dialing,
+    ) -> Result<Self, ClientError> {
         let scheme = HttpScheme::of(base)
             .ok_or_else(|| ClientError::UnsupportedServerUrl { url: base.clone() })?;
         let (transport, protocol) = match scheme {
             HttpScheme::Https => (HttpTransport::Tls { trust }, HttpProtocol::Negotiated),
             HttpScheme::Http => (HttpTransport::Plain, HttpProtocol::Http2),
         };
-        let http = HttpClient::try_new(&HttpSettings {
-            transport,
-            protocol,
-            timeout: options.http_timeout,
-            max_body: options.max_response_size,
-            clock: clock.clone(),
-        })
+        let patience = dialing.patience;
+        let http = HttpClient::try_new_dialing(
+            &HttpSettings {
+                transport,
+                protocol,
+                timeout: options.http_timeout,
+                max_body: options.max_response_size,
+                clock: clock.clone(),
+            },
+            dialing,
+        )
         .map_err(|error| client_error(base, error))?;
         Ok(Self {
             http,
@@ -89,6 +115,7 @@ impl ServerApi {
             retry_initial: options.api_retry_initial_backoff.get(),
             retry_max: options.api_retry_max_backoff.get(),
             retry_budget: options.api_retry_budget.get(),
+            patience,
         })
     }
 
@@ -385,7 +412,17 @@ impl ServerApi {
         Ok((value, server_time))
     }
 
-    /// Sends only explicitly safe refusals again, within one monotonic budget.
+    /// The time left for attempts and retry delays that began at `started`: the retry budget,
+    /// or, for an exchange with patience, the time its patience has left if that is longer.
+    fn remaining(&self, started: Tick) -> Duration {
+        let budget = self
+            .retry_budget
+            .saturating_sub(self.clock.monotonic().saturating_duration_since(started));
+        self.patience
+            .map_or(budget, |patience| budget.max(patience.left(&self.clock)))
+    }
+
+    /// Sends only explicitly safe refusals again, within one budget.
     async fn send(
         &self,
         bearer: Option<&AccessToken>,
@@ -401,9 +438,7 @@ impl ServerApi {
         let started = self.clock.monotonic();
         let mut backoff = self.retry_initial.min(self.retry_max);
         loop {
-            let remaining = self
-                .retry_budget
-                .saturating_sub(self.clock.monotonic().saturating_duration_since(started));
+            let remaining = self.remaining(started);
             if remaining.is_zero() {
                 return Err(client_error(&self.base, HttpError::TimedOut));
             }
@@ -411,17 +446,22 @@ impl ServerApi {
                 content_type: "application/json",
                 bytes,
             });
-            let request = self.http.send(HttpRequest {
+            let request = HttpRequest {
                 method: method.clone(),
                 url: &url,
                 bearer,
                 headers: &[],
                 body,
-            });
-            let reply = Clock::timeout(&self.clock, remaining, request)
-                .await
-                .map_err(|_| client_error(&self.base, HttpError::TimedOut))?
-                .map_err(|error| client_error(&self.base, error))?;
+            };
+            let reply = if self.patience.is_some() {
+                // Bounded by the patience, which the client holds.
+                self.http.send_patiently(request).await
+            } else {
+                Clock::timeout(&self.clock, remaining, self.http.send(request))
+                    .await
+                    .map_err(|_| client_error(&self.base, HttpError::TimedOut))?
+            }
+            .map_err(|error| client_error(&self.base, error))?;
             let envelope = if !reply.status.is_success() || grpc_unavailable(&reply.headers) {
                 serde_json::from_slice::<ErrorResponse>(&reply.body).ok()
             } else {
@@ -447,14 +487,12 @@ impl ServerApi {
                 })
                 .unwrap_or_default();
             let delay = backoff.max(requested);
-            let remaining = self
-                .retry_budget
-                .saturating_sub(self.clock.monotonic().saturating_duration_since(started));
+            let remaining = self.remaining(started);
             if remaining.is_zero() {
                 return Ok((reply, envelope));
             }
             self.clock.sleep(delay.min(remaining)).await;
-            if self.clock.monotonic().saturating_duration_since(started) >= self.retry_budget {
+            if self.remaining(started).is_zero() {
                 return Ok((reply, envelope));
             }
             backoff = backoff.saturating_mul(2).min(self.retry_max);

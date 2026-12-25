@@ -130,13 +130,13 @@ fn issuer_contract_with_real_provider() -> Result<(), Box<dyn Error>> {
         assert!(online_grant.refresh_token.is_none());
 
         issuer.set_policy("login-subject", SubjectPolicy::Rotating);
-        let renewed = provider.renew(&refresh, None).await?;
+        let renewed = provider.renew(&refresh, None, None).await?;
         let rotated = renewed
             .refresh_token
             .ok_or("missing rotated refresh token")?;
         assert_ne!(rotated.expose(), refresh.expose());
         assert!(matches!(
-            provider.renew(&refresh, None).await,
+            provider.renew(&refresh, None, None).await,
             Err(PortError::Rejected { .. })
         ));
         Ok::<(), Box<dyn Error>>(())

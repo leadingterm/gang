@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use gang_clock::Clock;
+use gang_clock::{Clock, Patience};
 use gang_tls::{
-    HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
-    HttpTransport, RequestBody, ServerTrust,
+    Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme,
+    HttpSettings, HttpTransport, RequestBody, ServerTrust,
 };
 use gang_types::Url;
 use http::{Method, StatusCode};
@@ -29,6 +29,41 @@ impl Http {
     /// issuer is reached in plaintext. The configured timeout bounds one whole request,
     /// including reading the body, and `max_response_size` caps every response body.
     pub(crate) fn new(config: &OidcConfig, clock: Arc<dyn Clock>) -> Result<Self, OidcError> {
+        Self::build(config, clock, Dialing::default())
+    }
+
+    /// As [`Http::new`], for an exchange nobody waits for: every connection takes its share of
+    /// what is left of `patience`, never less than the configured timeout, and so does every
+    /// answer.
+    ///
+    /// Nothing at the identity provider shares a grant between two presentations of a refresh
+    /// token, so a request that is sent again after only the configured timeout is the wrong
+    /// default for an answer that is slow rather than lost: a provider that refuses reuse
+    /// (strict rotation, with revocation of the family) would refuse the repeat, and the login
+    /// a longer wait would have kept is gone. The request is therefore sent again only after the
+    /// answer has had the same share as a connection, which is the difference from requests to
+    /// Gang, whose server answers a repeat with the grant it already gave.
+    pub(crate) fn patient(
+        config: &OidcConfig,
+        clock: Arc<dyn Clock>,
+        patience: Patience,
+    ) -> Result<Self, OidcError> {
+        Self::build(
+            config,
+            clock,
+            Dialing {
+                patience: Some(patience),
+                answer: Answer::Share,
+                ..Dialing::default()
+            },
+        )
+    }
+
+    fn build(
+        config: &OidcConfig,
+        clock: Arc<dyn Clock>,
+        dialing: Dialing,
+    ) -> Result<Self, OidcError> {
         let transport = if HttpScheme::of(config.issuer_url.as_url()) == Some(HttpScheme::Https) {
             HttpTransport::Tls {
                 trust: ServerTrust::Bundled,
@@ -36,13 +71,16 @@ impl Http {
         } else {
             HttpTransport::Plain
         };
-        let client = HttpClient::try_new(&HttpSettings {
-            transport,
-            protocol: HttpProtocol::Negotiated,
-            timeout: config.http.timeout,
-            max_body: config.http.max_response_size,
-            clock,
-        })?;
+        let client = HttpClient::try_new_dialing(
+            &HttpSettings {
+                transport,
+                protocol: HttpProtocol::Negotiated,
+                timeout: config.http.timeout,
+                max_body: config.http.max_response_size,
+                clock,
+            },
+            dialing,
+        )?;
         Ok(Self { client })
     }
 
@@ -80,7 +118,7 @@ impl Http {
             headers: &[],
             body,
         };
-        let reply = match self.client.send(request).await {
+        let reply = match self.client.send_patiently(request).await {
             Ok(reply) => reply,
             // The status decides the error even when its body is too large to read.
             Err(HttpError::BodyTooLarge { status, .. }) if !status.is_success() => {
