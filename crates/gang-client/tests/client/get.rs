@@ -324,8 +324,24 @@ async fn an_unreachable_server_is_reported_with_the_reach_fix() {
     let (helper, request) = with_dead_server(port).await;
     let client = helper.client();
 
-    let error = client
-        .get(&request, &InProcessRefresh::through(&client))
+    // The renewal dials again until the time its token leaves is spent, as time passes. The
+    // helper gives up long before, and says what the renewal does.
+    let waiting = Arc::new(helper.client());
+    let helper_error = with_time_passing(
+        &helper.clock,
+        client.get(&request, &SpawnedRefresh::through(&waiting)),
+    )
+    .await
+    .expect_err("the renewal has not ended when the helper gives up");
+    let ClientError::TokenRefreshTimedOut { stalled, .. } = &helper_error else {
+        panic!("got {helper_error:?}");
+    };
+    assert_eq!(
+        stalled.as_ref().map(|stalled| stalled.doing.as_str()),
+        Some("connecting to the server")
+    );
+
+    let error = with_time_passing(&helper.clock, client.refresh())
         .await
         .expect_err("nothing answers");
 
@@ -349,7 +365,7 @@ async fn expiring_token_for_another_host_starts_nothing() {
 }
 
 #[tokio::test]
-async fn concurrent_refreshes_mint_once() {
+async fn a_refresh_that_meets_a_running_one_leaves_the_exchange_to_it() {
     let harness = logged_in_with(STALE).await;
     let client = harness.client();
     let (entered, release) = harness.server.hold_next_mint();
@@ -372,7 +388,11 @@ async fn concurrent_refreshes_mint_once() {
         .into_iter()
         .map(|outcome| outcome.expect("refresh"))
         .collect();
-    assert_eq!(outcomes, [Refresh::Minted, Refresh::Current]);
+    assert_eq!(
+        outcomes,
+        [Refresh::Minted, Refresh::Running],
+        "the token is still usable, so the second refresh has nothing to wait for"
+    );
     assert_eq!(third, Refresh::Current);
     assert_eq!(harness.server.token_requests().len(), 2);
 }

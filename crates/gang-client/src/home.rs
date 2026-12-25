@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use gang_os::PathIo;
 use gang_os::fs::{self, Mode, PRIVATE_FILE, PUBLIC_FILE, PrivateDir};
 
-use crate::refresh::{RefreshFailure, RefreshProgress};
+use crate::refresh::{RefreshFailure, RenewalRecord};
 use crate::session::Session;
 use crate::{ClientError, ClientOptions};
 
@@ -39,11 +39,11 @@ const ID_TOKEN_FILE: &str = "id-token";
 /// File holding the minted Gang bearer token (see `StoredToken`).
 const TOKEN_FILE: &str = "token";
 
-/// File holding the failure of the latest background token refresh (see `RefreshFailure`).
-const REFRESH_FAILURE_FILE: &str = "refresh-failure.json";
+/// File holding the record of the latest renewal of the bearer token (see `RenewalRecord`).
+const RENEWAL_FILE: &str = "renewal.json";
 
-/// File holding what the background token refresh under way is doing (see `RefreshProgress`).
-const REFRESH_PROGRESS_FILE: &str = "refresh-progress.json";
+/// File that allows one renewal exchange at a time, and is held during its network.
+pub(crate) const RENEWAL_LOCK_FILE: &str = "renewal-lock";
 
 /// File holding the identity provider's refresh token.
 const REFRESH_TOKEN_FILE: &str = "refresh-token";
@@ -153,63 +153,15 @@ impl ClientHome {
         self.dir.join(REFRESH_TOKEN_FILE)
     }
 
-    /// The record of the latest failed background token refresh.
+    /// The record of the latest renewal of the bearer token.
     #[must_use]
-    pub fn refresh_failure_file(&self) -> PathBuf {
-        self.dir.join(REFRESH_FAILURE_FILE)
+    pub fn renewal_file(&self) -> PathBuf {
+        self.dir.join(RENEWAL_FILE)
     }
 
-    /// What the background token refresh under way is doing.
-    #[must_use]
-    pub fn refresh_progress_file(&self) -> PathBuf {
-        self.dir.join(REFRESH_PROGRESS_FILE)
-    }
-
-    /// What the refresh under way for the stored login is doing, if one is under way and says.
-    ///
-    /// # Errors
-    ///
-    /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
-    pub fn refresh_progress(&self) -> Result<Option<RefreshProgress>, ClientError> {
-        let path = self.refresh_progress_file();
-        let Some(bytes) = self.read(&path)? else {
-            return Ok(None);
-        };
-        let progress: RefreshProgress = serde_json::from_slice(&bytes)
-            .map_err(|source| ClientError::Session { path, source })?;
-        let current = Session::load(self)?.and_then(|session| session.generation);
-        Ok((current == progress.generation).then_some(progress))
-    }
-
-    pub(crate) fn write_refresh_progress(
-        &self,
-        progress: &RefreshProgress,
-    ) -> Result<(), ClientError> {
-        let path = self.refresh_progress_file();
-        let bytes = serde_json::to_vec(progress).map_err(|source| ClientError::Session {
-            path: path.clone(),
-            source,
-        })?;
-        self.write_private(&path, &bytes)
-    }
-
-    /// The failure of the latest refresh of the stored login, if no token was minted since. A
-    /// record of an earlier login is ignored.
-    ///
-    /// # Errors
-    ///
-    /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
-    pub fn refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
-        let Some(failure) = self.read_refresh_failure()? else {
-            return Ok(None);
-        };
-        let current = Session::load(self)?.and_then(|session| session.generation);
-        Ok((current == Some(failure.generation)).then_some(failure))
-    }
-
-    /// The failure record as stored, whichever login it belongs to.
-    pub(crate) fn read_refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
-        let path = self.refresh_failure_file();
+    /// The record of the latest renewal, whichever login it belongs to.
+    pub(crate) fn read_renewal(&self) -> Result<Option<RenewalRecord>, ClientError> {
+        let path = self.renewal_file();
         let Some(bytes) = self.read(&path)? else {
             return Ok(None);
         };
@@ -218,16 +170,31 @@ impl ClientHome {
             .map_err(|source| ClientError::Session { path, source })
     }
 
-    pub(crate) fn write_refresh_failure(
-        &self,
-        failure: &RefreshFailure,
-    ) -> Result<(), ClientError> {
-        let path = self.refresh_failure_file();
-        let bytes = serde_json::to_vec(failure).map_err(|source| ClientError::Session {
+    pub(crate) fn write_renewal(&self, record: &RenewalRecord) -> Result<(), ClientError> {
+        let path = self.renewal_file();
+        let bytes = serde_json::to_vec(record).map_err(|source| ClientError::Session {
             path: path.clone(),
             source,
         })?;
         self.write_private(&path, &bytes)
+    }
+
+    pub(crate) fn clear_renewal(&self) -> Result<(), ClientError> {
+        self.remove(&self.renewal_file())
+    }
+
+    /// The failure of the latest renewal of the stored login, if it failed and none began since.
+    /// A record of an earlier login is ignored.
+    ///
+    /// # Errors
+    ///
+    /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
+    pub fn refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
+        let Some(RenewalRecord::Failed(failure)) = self.read_renewal()? else {
+            return Ok(None);
+        };
+        let current = Session::load(self)?.and_then(|session| session.generation);
+        Ok((current == Some(failure.generation)).then_some(failure))
     }
 
     /// The lock file that serializes the client operations which rewrite the identity files.

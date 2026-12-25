@@ -87,31 +87,42 @@ impl Freshness {
 pub enum Refresh {
     /// The stored token is fresh; nothing was done.
     Current,
+    /// Another renewal is under way and the stored token is still usable; nothing was done.
+    Running,
     /// A new token was minted and stored.
     Minted,
 }
 
-/// A failed refresh, kept in the client directory until a token is minted again.
+/// A failed renewal, as `gang doctor` reports it: kept in the client directory until the next
+/// renewal begins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshFailure {
-    /// The login the failed refresh belonged to; a record of another login is ignored.
+    /// The login the failed renewal belonged to; a record of another login is ignored.
     pub(crate) generation: LoginGeneration,
-    /// When the refresh failed.
+    /// When the renewal failed. It is shown, never compared: no decision depends on a reading
+    /// of a wall clock that may have been set.
     pub at: Timestamp,
     /// The failure, as the process that met it reports it.
     pub failure: RecordedFailure,
 }
 
-/// What the renewal that holds the client lock is doing, kept in the client directory while it
-/// runs, so that a `gang get` that gives up on waiting for it can say what it is stuck on.
+/// The record of the renewal of the stored login's bearer token, kept in the client directory by
+/// whoever holds the renewal lock. An exchange begins by overwriting it, so it describes the
+/// latest exchange and no earlier one; it is absent after one that succeeded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefreshProgress {
-    /// The login the renewal belongs to; a record of another login is ignored.
-    pub(crate) generation: Option<LoginGeneration>,
-    /// When the renewal began what it is doing now.
-    pub since: Timestamp,
-    /// What it is doing, as the end of "the renewal has been ...".
-    pub doing: String,
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum RenewalRecord {
+    /// An exchange is under way, or its holder died: only the renewal lock tells which.
+    Renewing {
+        /// The login the exchange belongs to.
+        generation: Option<LoginGeneration>,
+        /// When the exchange began what it is doing now.
+        since: Timestamp,
+        /// What it is doing, as the end of "the renewal has been ...".
+        doing: String,
+    },
+    /// The exchange failed.
+    Failed(RefreshFailure),
 }
 
 /// What the renewal a caller gave up on is stuck on: the cause of a
@@ -137,15 +148,15 @@ impl fmt::Display for RenewalStall {
 
 impl Error for RenewalStall {}
 
-/// The writer of the [`RefreshProgress`] of one renewal. It is told each stage the renewal's
+/// The writer of the [`RenewalRecord`] of one exchange. It is told each stage the exchange's
 /// connections reach and writes it down.
-pub(crate) struct ProgressFile {
+pub(crate) struct RenewalNotes {
     home: ClientHome,
     clock: Arc<dyn Clock>,
     generation: Option<LoginGeneration>,
 }
 
-impl ProgressFile {
+impl RenewalNotes {
     pub(crate) fn new(
         home: ClientHome,
         clock: Arc<dyn Clock>,
@@ -158,18 +169,37 @@ impl ProgressFile {
         }
     }
 
-    /// Records that the renewal has begun `doing`. A directory that cannot be written is the
-    /// one the renewal cannot use either, and its own error is the better report.
+    /// Records that the exchange has begun `doing`. A directory that cannot be written is the
+    /// one the exchange cannot use either, and its own error is the better report.
     pub(crate) fn doing(&self, doing: impl Into<String>) {
-        let _ = self.home.write_refresh_progress(&RefreshProgress {
+        let _ = self.home.write_renewal(&RenewalRecord::Renewing {
             generation: self.generation,
             since: self.clock.wall(),
             doing: doing.into(),
         });
     }
+
+    /// Records how the exchange ended: nothing after a success, the failure after a failure.
+    /// Best effort, for the reason of [`RenewalNotes::doing`].
+    pub(crate) fn ended(&self, outcome: Result<(), &ClientError>) {
+        let _ = match outcome {
+            Ok(()) => self.home.clear_renewal(),
+            Err(error) => match self.generation {
+                Some(generation) => {
+                    self.home
+                        .write_renewal(&RenewalRecord::Failed(RefreshFailure {
+                            generation,
+                            at: self.clock.wall(),
+                            failure: RecordedFailure::capture(error),
+                        }))
+                }
+                None => self.home.clear_renewal(),
+            },
+        };
+    }
 }
 
-impl Progress for ProgressFile {
+impl Progress for RenewalNotes {
     fn reached(&self, stage: Stage) {
         self.doing(stage.to_string());
     }

@@ -664,7 +664,7 @@ pub(crate) fn token_refresh(failure: Result<&Option<RefreshFailure>, &String>) -
         Err(reason) => Finding::warn(
             Check::TokenRefresh,
             "cannot read the token refresh record",
-            "delete refresh-failure.json in the client directory",
+            "delete renewal.json in the client directory",
         )
         .with_cause(reason.as_str()),
     }
@@ -2386,7 +2386,7 @@ mod tests {
             Check::TokenRefresh,
             Status::Warn,
             "cannot read the token refresh record",
-            Some("delete refresh-failure.json in the client directory"),
+            Some("delete renewal.json in the client directory"),
         );
         assert_cause(&finding, "not valid JSON");
     }

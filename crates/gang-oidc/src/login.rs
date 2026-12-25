@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use gang_clock::Patience;
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
 };
-use gang_types::{ClientSecret, LoginSession, NonZeroDuration, Proof, RefreshToken, Url};
+use gang_types::{ClientSecret, LoginSession, Proof, RefreshToken, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -174,7 +175,7 @@ impl Provider {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
-        patience: Option<NonZeroDuration>,
+        patience: Option<Patience>,
     ) -> Result<LoginGrant, OidcError> {
         self.login_config()?;
         let patient = patience
@@ -184,6 +185,9 @@ impl Provider {
         let (client_id, client_secret) = self.client_credentials(client);
         let discovery = self.discovery(http).await?;
         let token_endpoint = discovery.token_endpoint()?;
+        self.keys()
+            .warm(http, &discovery.jwks_uri, self.clock())
+            .await?;
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.expose()),
@@ -229,7 +233,7 @@ impl LoginPort for Provider {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
-        patience: Option<NonZeroDuration>,
+        patience: Option<Patience>,
     ) -> Result<LoginGrant, PortError> {
         self.renew_grant(refresh_token, client, patience)
             .await

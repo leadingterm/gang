@@ -24,6 +24,21 @@ impl KeyCache {
         }
     }
 
+    /// Fetches the key set when none is held. A renewal does this before it asks for a token,
+    /// which rotates the refresh token: what comes after then needs the network only for a key
+    /// the set does not hold.
+    pub(crate) async fn warm(
+        &self,
+        http: &Http,
+        jwks_uri: &Url,
+        clock: &impl Clock,
+    ) -> Result<(), OidcError> {
+        self.keys
+            .get(clock, || fetch(http, jwks_uri))
+            .await
+            .map(|_| ())
+    }
+
     /// Returns the key for `kid`, fetching the key set when none is held or when the held set
     /// has no such key and the last refetch on a miss is old enough.
     pub(crate) async fn decoding_key(

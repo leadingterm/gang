@@ -662,3 +662,50 @@ async fn renew_with_the_web_client_uses_that_client() {
     assert_eq!(verified(&provider, &renewed).await, expected);
     assert_eq!(issuer.refresh_clients(), [WEB_CLIENT_ID]);
 }
+
+#[tokio::test]
+async fn renewal_fetches_the_keys_before_it_asks_for_a_token() {
+    let clock = new_clock();
+    let issuer = TestIssuer::start(&clock).await;
+    let claims = issuer.valid_claims();
+    let config = issuer.login_config();
+    let first = login(&issuer, &provider(&clock, config.clone()), &claims).await;
+    let refresh = first.refresh_token.expect("login issues a refresh token");
+    // A new process builds a new provider: it holds no keys.
+    let renewing = provider(&clock, config);
+    issuer.set_jwks_failing(true);
+    let requests_before = issuer.token_requests();
+
+    let outcome = renewing.renew(&refresh, None, None).await;
+
+    assert!(outcome.is_err(), "the key set cannot be fetched");
+    assert_eq!(
+        issuer.token_requests(),
+        requests_before,
+        "no token was asked for, so no refresh token was rotated and lost"
+    );
+}
+
+#[tokio::test]
+async fn renewal_with_patience_yields_a_verifiable_proof() {
+    let clock = new_clock();
+    let issuer = TestIssuer::start(&clock).await;
+    let claims = issuer.valid_claims();
+    let config = issuer.login_config();
+    let expected = principal_text(&config, &claims);
+    let provider = provider(&clock, config);
+    let first = login(&issuer, &provider, &claims).await;
+    let refresh = first.refresh_token.expect("login issues a refresh token");
+    let patience = gang_clock::Patience::until(
+        gang_clock::Clock::wall(&*clock) + std::time::Duration::from_mins(5),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(5),
+    );
+
+    let renewed = provider
+        .renew(&refresh, None, Some(patience))
+        .await
+        .expect("renewal succeeds");
+
+    assert_eq!(verified(&provider, &renewed).await, expected);
+}

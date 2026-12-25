@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
-use gang_clock::{Clock, Timestamp};
+use gang_clock::{Clock, Patience, Tick, Timestamp};
 use gang_tls::{
     Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
     HttpTransport, Progress, RequestBody, ServerTrust,
 };
-use gang_types::{AccessToken, CertSerial, DeviceSecret, Identity, NonZeroDuration, Url};
+use gang_types::{AccessToken, CertSerial, DeviceSecret, Identity, Url};
 use gang_wire::routes::{self, Method, Route};
 use gang_wire::{
     AuthenticateRequest, AuthenticateResponse, Certificate, CreateCertificateRequest,
@@ -27,13 +27,22 @@ use serde::de::DeserializeOwned;
 use crate::errors::ClientError;
 use crate::options::ClientOptions;
 
-/// An exchange that nobody waits for, so it may take as long as `window` and is told what it is
-/// waiting for.
-pub(crate) struct Detached {
-    /// How long one exchange may take, retries included.
-    pub window: Duration,
+/// How an exchange that is not an interactive command's is carried out.
+#[derive(Clone, Default)]
+pub(crate) struct Exchange {
     /// Told the stages the exchange's connections reach.
-    pub progress: Arc<dyn Progress>,
+    pub progress: Option<Arc<dyn Progress>>,
+    /// When nobody waits for the exchange: how long it may go on. Every connection and every
+    /// request takes its share of the time left, never less than the interactive limits, and a
+    /// request that was sent and not answered is sent again, on a new connection.
+    ///
+    /// Sending it again until the time is up is never worse than giving up. If the first request
+    /// was processed, its answer is lost and so is anything it rotated, whether this exchange or
+    /// the next presents the old credential once the server no longer shares the grant between
+    /// presentations; if it never arrived, the old credential is still good and only a repeat
+    /// uses it. Many repeats fall inside the server's reuse window, which is what the short wait
+    /// for each answer buys.
+    pub patience: Option<Patience>,
 }
 
 /// An HTTP client bound to one Gang server.
@@ -53,6 +62,7 @@ pub struct ServerApi {
     retry_initial: Duration,
     retry_max: Duration,
     retry_budget: Duration,
+    patience: Option<Patience>,
 }
 
 impl ServerApi {
@@ -76,28 +86,16 @@ impl ServerApi {
         options: &ClientOptions,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ClientError> {
-        Self::build(base, trust, options, clock, None)
+        Self::for_exchange(base, trust, options, clock, Exchange::default())
     }
 
-    /// As [`ServerApi::try_new`], for an exchange nobody waits for: the attempt and the budget
-    /// are at least the `window`, and a connection that has not come up within half of what is
-    /// left of it, but at least the HTTP timeout, is begun again.
-    pub(crate) fn try_new_detached(
+    /// As [`ServerApi::try_new`], for an exchange carried out as `exchange` says.
+    pub(crate) fn for_exchange(
         base: &Url,
         trust: ServerTrust<'_>,
         options: &ClientOptions,
         clock: Arc<dyn Clock>,
-        detached: Detached,
-    ) -> Result<Self, ClientError> {
-        Self::build(base, trust, options, clock, Some(detached))
-    }
-
-    fn build(
-        base: &Url,
-        trust: ServerTrust<'_>,
-        options: &ClientOptions,
-        clock: Arc<dyn Clock>,
-        detached: Option<Detached>,
+        exchange: Exchange,
     ) -> Result<Self, ClientError> {
         let scheme = HttpScheme::of(base)
             .ok_or_else(|| ClientError::UnsupportedServerUrl { url: base.clone() })?;
@@ -105,27 +103,18 @@ impl ServerApi {
             HttpScheme::Https => (HttpTransport::Tls { trust }, HttpProtocol::Negotiated),
             HttpScheme::Http => (HttpTransport::Plain, HttpProtocol::Http2),
         };
-        let mut timeout = options.http_timeout;
-        let mut retry_budget = options.api_retry_budget;
-        let mut dialing = Dialing::default();
-        if let Some(Detached { window, progress }) = detached {
-            let window = NonZeroDuration::try_new(window).unwrap_or(options.http_timeout);
-            timeout = timeout.max(window);
-            retry_budget = retry_budget.max(window);
-            dialing = Dialing {
-                redial_floor: Some(options.http_timeout),
-                progress: Some(progress),
-            };
-        }
         let http = HttpClient::try_new_dialing(
             &HttpSettings {
                 transport,
                 protocol,
-                timeout,
+                timeout: options.http_timeout,
                 max_body: options.max_response_size,
                 clock: clock.clone(),
             },
-            dialing,
+            Dialing {
+                patience: exchange.patience,
+                progress: exchange.progress,
+            },
         )
         .map_err(|error| client_error(base, error))?;
         Ok(Self {
@@ -135,7 +124,8 @@ impl ServerApi {
             clock,
             retry_initial: options.api_retry_initial_backoff.get(),
             retry_max: options.api_retry_max_backoff.get(),
-            retry_budget: retry_budget.get(),
+            retry_budget: options.api_retry_budget.get(),
+            patience: exchange.patience,
         })
     }
 
@@ -432,7 +422,17 @@ impl ServerApi {
         Ok((value, server_time))
     }
 
-    /// Sends only explicitly safe refusals again, within one monotonic budget.
+    /// The time left for attempts and retry delays that began at `started`: the retry budget,
+    /// or, for an exchange with patience, the time its patience has left if that is longer.
+    fn remaining(&self, started: Tick) -> Duration {
+        let budget = self
+            .retry_budget
+            .saturating_sub(self.clock.monotonic().saturating_duration_since(started));
+        self.patience
+            .map_or(budget, |patience| budget.max(patience.left(&self.clock)))
+    }
+
+    /// Sends only explicitly safe refusals again, within one budget.
     async fn send(
         &self,
         bearer: Option<&AccessToken>,
@@ -448,9 +448,7 @@ impl ServerApi {
         let started = self.clock.monotonic();
         let mut backoff = self.retry_initial.min(self.retry_max);
         loop {
-            let remaining = self
-                .retry_budget
-                .saturating_sub(self.clock.monotonic().saturating_duration_since(started));
+            let remaining = self.remaining(started);
             if remaining.is_zero() {
                 return Err(client_error(&self.base, HttpError::TimedOut));
             }
@@ -458,17 +456,22 @@ impl ServerApi {
                 content_type: "application/json",
                 bytes,
             });
-            let request = self.http.send(HttpRequest {
+            let request = HttpRequest {
                 method: method.clone(),
                 url: &url,
                 bearer,
                 headers: &[],
                 body,
-            });
-            let reply = Clock::timeout(&self.clock, remaining, request)
-                .await
-                .map_err(|_| client_error(&self.base, HttpError::TimedOut))?
-                .map_err(|error| client_error(&self.base, error))?;
+            };
+            let reply = if self.patience.is_some() {
+                // Bounded by the patience, which the client holds.
+                self.http.send_patiently(request).await
+            } else {
+                Clock::timeout(&self.clock, remaining, self.http.send(request))
+                    .await
+                    .map_err(|_| client_error(&self.base, HttpError::TimedOut))?
+            }
+            .map_err(|error| client_error(&self.base, error))?;
             let envelope = if !reply.status.is_success() || grpc_unavailable(&reply.headers) {
                 serde_json::from_slice::<ErrorResponse>(&reply.body).ok()
             } else {
@@ -494,14 +497,12 @@ impl ServerApi {
                 })
                 .unwrap_or_default();
             let delay = backoff.max(requested);
-            let remaining = self
-                .retry_budget
-                .saturating_sub(self.clock.monotonic().saturating_duration_since(started));
+            let remaining = self.remaining(started);
             if remaining.is_zero() {
                 return Ok((reply, envelope));
             }
             self.clock.sleep(delay.min(remaining)).await;
-            if self.clock.monotonic().saturating_duration_since(started) >= self.retry_budget {
+            if self.remaining(started).is_zero() {
                 return Ok((reply, envelope));
             }
             backoff = backoff.saturating_mul(2).min(self.retry_max);

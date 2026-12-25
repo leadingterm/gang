@@ -24,12 +24,16 @@ const LIMIT: Duration = Duration::from_mins(1);
 const STORED_TOKEN: &str = "stored-token";
 /// The refresh deadline the expiring-token test configures.
 const REFRESH_DEADLINE: &str = "2s";
+/// Limits that keep a renewal that nobody answers short: a second to wait for an answer and two
+/// seconds of patience, where a person's `gang get` would give it its token's whole stale zone.
+const QUICK: &str = "http_timeout = '1s'\napi_retry_budget = '2s'\n";
 /// Deadline for the helper itself: the refresh deadline plus slack, and far below the ten
 /// seconds the server holds the refresher's connection for, so a helper that waited for its
 /// refresher would miss it.
 const HELPER_LIMIT: Duration = Duration::from_secs(5);
 
-/// A server that accepts one connection and never answers it, and tells the test about it.
+/// A server that accepts every connection and never answers any, and tells the test about the
+/// first.
 struct SilentServer {
     url: String,
     arrivals: Receiver<std::io::Result<TcpStream>>,
@@ -41,13 +45,21 @@ impl SilentServer {
         let url = format!("http://{}/", listener.local_addr()?);
         let (connected, arrivals) = mpsc::channel();
         thread::spawn(move || {
-            let held = listener.accept().map(|(stream, _)| stream);
-            let _ = connected.send(held);
+            let mut first = true;
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                if first {
+                    first = false;
+                    let _ = connected.send(stream.try_clone());
+                }
+                held.push(stream);
+            }
         });
         Ok(Self { url, arrivals })
     }
 
-    /// Waits for the refresher's connection and closes it, so that the refresh fails and ends.
+    /// Waits for the refresher's connection and closes it, so that the refresh fails or goes on
+    /// to another connection. The refresh ends when its patience does.
     fn hang_up(self) -> TestResult {
         let stream = self
             .arrivals
@@ -120,12 +132,12 @@ fn gang_get(home: &Path, server: &str, limit: Duration) -> Result<Output, Box<dy
     wait_within(child, limit, true)
 }
 
-/// Waits, within [`LIMIT`], for the file the detached refresh leaves when it has ended. There is
-/// no event to wait on from outside the process, so the file is looked for at a short interval.
+/// Waits, within [`LIMIT`], for the record the detached refresh leaves when it has failed. There
+/// is no event to wait on from outside the process, so the file is looked at, at a short interval.
 fn wait_for_failure_record(home: &Path) -> TestResult {
-    let record = client_dir(home).join("refresh-failure.json");
+    let record = client_dir(home).join("renewal.json");
     let started = Instant::now();
-    while !record.exists() {
+    while !fs::read_to_string(&record).is_ok_and(|text| text.contains(r#""state":"failed""#)) {
         if started.elapsed() > LIMIT {
             return Err("the detached refresh left no record of its end".into());
         }
@@ -141,7 +153,13 @@ fn wait_for_failure_record(home: &Path) -> TestResult {
 fn stale_token_is_answered_while_a_detached_refresh_contacts_the_server() -> TestResult {
     let dir = tempfile::tempdir()?;
     let server = SilentServer::start()?;
-    store_login(dir.path(), &server.url, Duration::from_mins(1), "")?;
+    // The token is stale for five seconds more: the renewal has until then.
+    store_login(
+        dir.path(),
+        &server.url,
+        Duration::from_mins(1),
+        &format!("{QUICK}token_expiry_margin = '55s'\n"),
+    )?;
 
     let output = gang_get(dir.path(), &server.url, HELPER_LIMIT)?;
 
@@ -169,7 +187,11 @@ fn expiring_token_fails_within_the_deadline_while_the_refresh_goes_on() -> TestR
         dir.path(),
         &server.url,
         Duration::from_secs(10),
-        &format!("token_refresh_deadline = '{REFRESH_DEADLINE}'\n"),
+        // The answer is waited for longer than the helper waits, so that the stage it reports
+        // is the one of the first request, not a second one being dialed.
+        &format!(
+            "http_timeout = '5s'\napi_retry_budget = '2s'\ntoken_refresh_deadline = '{REFRESH_DEADLINE}'\n"
+        ),
     )?;
 
     let started = Instant::now();

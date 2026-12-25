@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use gang_clock::Patience;
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
     ProofVerifierPort, Rejection,
 };
-use gang_types::{LoginSession, NonZeroDuration, Principal, Proof, RefreshToken, Url};
+use gang_types::{LoginSession, Principal, Proof, RefreshToken, Url};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -272,7 +273,7 @@ impl LoginPort for FakeVerifier {
         &self,
         refresh_token: &RefreshToken,
         client: Option<&LoginClient>,
-        _patience: Option<NonZeroDuration>,
+        _patience: Option<Patience>,
     ) -> Result<LoginGrant, PortError> {
         if self.login != LoginSupport::Interactive {
             return Err(PortError::Unsupported { operation: "renew" });

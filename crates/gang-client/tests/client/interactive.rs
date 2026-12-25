@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gang_client::{ClientError, ClientOptions, InteractiveLogin, LoggedIn};
-use gang_clock::Timestamp;
+use gang_clock::{Clock, Timestamp};
 use gang_types::{Bytes, NonZeroBytes, ProviderName};
 use serde_json::json;
 
@@ -413,10 +413,12 @@ async fn a_renewal_nobody_waits_for_gives_the_identity_provider_its_own_time() {
     let outcome = harness.client().refresh().await.expect("the renewal works");
 
     assert_eq!(outcome, gang_client::Refresh::Minted);
+    let patience = harness.providers.renew_patience();
+    assert_eq!(patience.len(), 1);
     assert_eq!(
-        harness.providers.renew_patience(),
-        [Some(ClientOptions::default().api_retry_budget)],
-        "an absent token leaves the budget of an interactive command"
+        patience[0].map(|patience| patience.deadline()),
+        Some(harness.clock.wall() + ClientOptions::default().api_retry_budget.get()),
+        "an expired token leaves the budget of an interactive command"
     );
 }
 

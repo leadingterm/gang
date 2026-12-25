@@ -16,7 +16,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gang_client::{Client, ClientHome, ClientOptions, Console, LoginProviders, RefreshStarter};
-use gang_clock::{Clock, TestClock, Timestamp};
+use gang_clock::{Clock, Patience, TestClock, Timestamp};
 use gang_mtls::{CertificateAuthority, KeyPair, ServerCertificateRequest, SubjectName};
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
@@ -120,6 +120,30 @@ impl<K: Clock + 'static> RefreshStarter for InProcessRefresh<'_, K> {
     }
 }
 
+/// A [`RefreshStarter`] that runs the replacement as a task of its own, as `gang __refresh` runs it
+/// beside the helper, and whose wait never ends: the helper's own deadline ends it.
+pub struct SpawnedRefresh {
+    client: Arc<Client<FakeProviders, FakeConsole, Arc<TestClock>>>,
+}
+
+impl SpawnedRefresh {
+    /// A starter that refreshes through `client`.
+    #[must_use]
+    pub fn through(client: &Arc<Client<FakeProviders, FakeConsole, Arc<TestClock>>>) -> Self {
+        Self {
+            client: client.clone(),
+        }
+    }
+}
+
+impl RefreshStarter for SpawnedRefresh {
+    fn start(&self) -> impl Future<Output = ()> {
+        let client = self.client.clone();
+        drop(tokio::spawn(async move { client.refresh().await }));
+        std::future::pending()
+    }
+}
+
 /// What `error` reports to a person: its message, the causes beneath it and the remedy it names.
 #[must_use]
 pub fn report_of(error: &gang_client::ClientError) -> (String, Vec<String>, Option<String>) {
@@ -174,6 +198,25 @@ pub async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
         .into_iter()
         .map(|(_, output)| output.expect("every future is done"))
         .collect()
+}
+
+/// Drives `future`, which waits for time that only the test clock gives (retry delays), by moving
+/// the clock a tenth of a second whenever the future and every task that can run have run out of
+/// work. Fails, naming the wait, when 200 s of test time are not enough.
+pub async fn with_time_passing<F: Future>(clock: &TestClock, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    for _ in 0..2_000 {
+        for _ in 0..50 {
+            if let std::task::Poll::Ready(output) =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
+            {
+                return output;
+            }
+            tokio::task::yield_now().await;
+        }
+        clock.advance(Duration::from_millis(100));
+    }
+    panic!("still waiting after 200 s of test time");
 }
 
 /// The certificates the fake server serves, issued once per process at runtime.
@@ -350,6 +393,12 @@ struct ServerState {
     device_refresh: Option<String>,
     block_token_write: Option<PathBuf>,
     mint_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// How many token exchanges are processed and then never answered.
+    lost_answers: usize,
+    /// Whether a credential presented again gets the grant it was given the first time.
+    share_grants: bool,
+    /// The grants given so far, by the credential they answered.
+    granted: std::collections::BTreeMap<String, (String, Duration)>,
 }
 
 type SharedServerState = Arc<Mutex<ServerState>>;
@@ -508,6 +557,19 @@ impl FakeServer {
         gate
     }
 
+    /// Processes the next token exchange fully and never answers it: the answer is lost.
+    pub fn lose_next_answer(&self) {
+        self.state.lock().lost_answers += 1;
+    }
+
+    /// Answers a credential that is presented again with the grant it was given before, as the
+    /// real server does within its reuse window, instead of issuing another token.
+    pub fn share_grants(&self) {
+        let mut state = self.state.lock();
+        state.share_grants = true;
+        state.granted.clear();
+    }
+
     /// Sets the `lifetime` of tokens issued from now on; the default is ten minutes.
     pub fn set_token_ttl(&self, ttl: Duration) {
         self.state.lock().token_ttl = ttl;
@@ -616,6 +678,9 @@ fn new_state(info: Server<serde_json::Value>, clock: Arc<TestClock>) -> SharedSe
         accepted: Vec::new(),
         token_requests: Vec::new(),
         mint_gate: None,
+        lost_answers: 0,
+        share_grants: false,
+        granted: std::collections::BTreeMap::new(),
         token_ttl: DEFAULT_TOKEN_TTL,
         tokens_issued: 0,
         tokens: Vec::new(),
@@ -697,64 +762,77 @@ async fn dispatch(
             release.notified().await;
         }
     }
-    let mut state = shared.lock();
-    let bearer = bearer_token(&headers);
-    state.requests.push((
-        method_name.clone(),
-        uri.path().to_owned(),
-        bearer.clone(),
-        body.clone(),
-    ));
-    if let Some(answer) = state.scripted.pop_front() {
-        return forced_response(&answer);
-    }
-    let bearer_route = route.permission.is_some();
-    if *route == routes::GET_SESSION {
-        state.calls.push((uri.path().to_owned(), bearer.clone()));
-    }
-    if bearer_route {
-        state.calls.push((uri.path().to_owned(), bearer.clone()));
-    }
-    if let Some(answer) = forced_answer(&state) {
-        return answer;
-    }
-    if bearer_route && !authorized(&state, bearer.as_deref()) {
-        return unauthenticated();
-    }
-    if *route == routes::GET_SERVER {
-        let now = UNIX_EPOCH + Duration::from_millis(state.clock.wall().as_unix_millis());
-        (
-            [(header::DATE, httpdate::fmt_http_date(now))],
-            Json(state.info.clone()),
-        )
+    let (response, lost) = {
+        let mut lost = false;
+        let mut state = shared.lock();
+        let bearer = bearer_token(&headers);
+        state.requests.push((
+            method_name.clone(),
+            uri.path().to_owned(),
+            bearer.clone(),
+            body.clone(),
+        ));
+        if let Some(answer) = state.scripted.pop_front() {
+            return forced_response(&answer);
+        }
+        let bearer_route = route.permission.is_some();
+        if *route == routes::GET_SESSION {
+            state.calls.push((uri.path().to_owned(), bearer.clone()));
+        }
+        if bearer_route {
+            state.calls.push((uri.path().to_owned(), bearer.clone()));
+        }
+        if let Some(answer) = forced_answer(&state) {
+            return answer;
+        }
+        if bearer_route && !authorized(&state, bearer.as_deref()) {
+            return unauthenticated();
+        }
+        let response = if *route == routes::GET_SERVER {
+            let now = UNIX_EPOCH + Duration::from_millis(state.clock.wall().as_unix_millis());
+            (
+                [(header::DATE, httpdate::fmt_http_date(now))],
+                Json(state.info.clone()),
+            )
+                .into_response()
+        } else if *route == routes::GET_SESSION {
+            let principal = authorized(&state, bearer.as_deref())
+                .then_some("principals/google%3Auser%40example.org");
+            Json(serde_json::json!({
+                "name": "session",
+                "principal": principal,
+                "permissions": []
+            }))
             .into_response()
-    } else if *route == routes::GET_SESSION {
-        let principal = authorized(&state, bearer.as_deref())
-            .then_some("principals/google%3Auser%40example.org");
-        Json(serde_json::json!({
-            "name": "session",
-            "principal": principal,
-            "permissions": []
-        }))
-        .into_response()
-    } else if *route == routes::AUTHENTICATE_SESSION {
-        authenticate(&mut state, &body)
-    } else if *route == routes::CREATE_DEVICE_AUTHORIZATION
-        || route.id == routes::GET_DEVICE_AUTHORIZATION.id
-        || route.id == routes::REDEEM_DEVICE_AUTHORIZATION.id
-    {
-        device_route(&mut state, route, uri.path())
-    } else if *route == routes::CREATE_CERTIFICATE {
-        issue_certificate(&mut state, method_name, uri.path(), bearer, &body)
-    } else if route.id == routes::REVOKE_CERTIFICATE.id {
-        revoke_certificate(&mut state, id)
-    } else if route.id == routes::REVOKE_PRINCIPAL.id {
-        revoke_principal(&mut state, id)
-    } else if route.id == routes::RESTORE_PRINCIPAL.id {
-        restore_principal(&mut state, id)
-    } else {
-        route_not_found()
+        } else if *route == routes::AUTHENTICATE_SESSION {
+            let answer = authenticate(&mut state, &body);
+            if state.lost_answers > 0 {
+                state.lost_answers -= 1;
+                lost = true;
+            }
+            answer
+        } else if *route == routes::CREATE_DEVICE_AUTHORIZATION
+            || route.id == routes::GET_DEVICE_AUTHORIZATION.id
+            || route.id == routes::REDEEM_DEVICE_AUTHORIZATION.id
+        {
+            device_route(&mut state, route, uri.path())
+        } else if *route == routes::CREATE_CERTIFICATE {
+            issue_certificate(&mut state, method_name, uri.path(), bearer, &body)
+        } else if route.id == routes::REVOKE_CERTIFICATE.id {
+            revoke_certificate(&mut state, id)
+        } else if route.id == routes::REVOKE_PRINCIPAL.id {
+            revoke_principal(&mut state, id)
+        } else if route.id == routes::RESTORE_PRINCIPAL.id {
+            restore_principal(&mut state, id)
+        } else {
+            route_not_found()
+        };
+        (response, lost)
+    };
+    if lost {
+        std::future::pending::<()>().await;
     }
+    response
 }
 
 /// Answers scripted device authorization requests.
@@ -840,11 +918,21 @@ fn authenticate(state: &mut ServerState, body: &str) -> Response {
         std::fs::remove_file(&path).expect("removing old bearer token");
         std::fs::create_dir(&path).expect("blocking bearer token write");
     }
-    state.tokens_issued += 1;
-    let token = format!("gang-token-{}", state.tokens_issued);
-    let lifetime = state.token_ttl;
-    let expires_at = state.clock.wall() + lifetime;
-    state.tokens.push((token.clone(), expires_at));
+    let shared = state
+        .share_grants
+        .then(|| state.granted.get(proof).cloned())
+        .flatten();
+    let (token, lifetime) = shared.unwrap_or_else(|| {
+        state.tokens_issued += 1;
+        let token = format!("gang-token-{}", state.tokens_issued);
+        let lifetime = state.token_ttl;
+        let expires_at = state.clock.wall() + lifetime;
+        state.tokens.push((token.clone(), expires_at));
+        state
+            .granted
+            .insert(proof.to_owned(), (token.clone(), lifetime));
+        (token, lifetime)
+    });
     Json(AuthenticateResponse {
         token: AccessToken::new(token),
         lifetime,
@@ -1049,7 +1137,7 @@ struct ProviderState {
     revoked: AtomicBool,
     withhold: AtomicBool,
     latest_refresh: Mutex<Option<String>>,
-    patience: Mutex<Vec<Option<NonZeroDuration>>>,
+    patience: Mutex<Vec<Option<Patience>>>,
 }
 
 /// Identity providers whose behaviour the test scripts; every provider built from one
@@ -1097,7 +1185,7 @@ impl FakeProviders {
 
     /// The time each renewal was given to take as a whole, in order.
     #[must_use]
-    pub fn renew_patience(&self) -> Vec<Option<NonZeroDuration>> {
+    pub fn renew_patience(&self) -> Vec<Option<Patience>> {
         self.state.patience.lock().clone()
     }
 
@@ -1218,7 +1306,7 @@ impl LoginPort for FakeProvider {
         &self,
         refresh_token: &RefreshToken,
         _client: Option<&LoginClient>,
-        patience: Option<NonZeroDuration>,
+        patience: Option<Patience>,
     ) -> Result<LoginGrant, PortError> {
         let state = &self.providers.state;
         state.renews.fetch_add(1, Ordering::SeqCst);

@@ -1,12 +1,16 @@
-//! The client lock: serializes the client operations that rewrite the identity files, across
-//! processes. It is an exclusive `flock` on the lock file in the client directory.
+//! The client's two locks, exclusive `flock`s on files in the client directory.
+//!
+//! The client lock serializes the operations that rewrite the identity files, across processes,
+//! and is held only while they are written. The renewal lock allows one token exchange at a
+//! time and is held during its network, however long that takes: nothing but another exchange
+//! waits for it.
 
 use std::io;
 
 use gang_os::{FileLock, PathIo};
 
 use crate::ClientError;
-use crate::home::{ClientHome, LOCK_FILE};
+use crate::home::{ClientHome, LOCK_FILE, RENEWAL_LOCK_FILE};
 use crate::session::Session;
 
 /// Holds the client lock. The lock is released when this value is dropped.
@@ -22,12 +26,37 @@ impl ClientLock {
     }
 }
 
+/// Holds the renewal lock. The lock is released when this value is dropped, and by the death
+/// of the process that holds it.
+#[derive(Debug)]
+pub(crate) struct RenewalLock {
+    _lock: FileLock,
+}
+
 impl ClientHome {
-    pub(crate) fn try_lock(&self) -> Result<Option<ClientLock>, ClientError> {
-        self.ensure_dir()?
-            .try_lock(LOCK_FILE)?
-            .map(|lock| ClientLock::recover(self, lock))
-            .transpose()
+    /// Takes the renewal lock when no exchange holds it.
+    pub(crate) fn try_lock_renewal(&self) -> Result<Option<RenewalLock>, ClientError> {
+        Ok(self
+            .ensure_dir()?
+            .try_lock(RENEWAL_LOCK_FILE)?
+            .map(|lock| RenewalLock { _lock: lock }))
+    }
+
+    /// Takes the renewal lock, waiting for the exchange that holds it; the wait is a blocking
+    /// thread's, so it does not stall the async runtime, and it is the caller's to bound.
+    pub(crate) async fn lock_renewal(&self) -> Result<RenewalLock, ClientError> {
+        let dir = self.ensure_dir()?;
+        let path = self.dir().join(RENEWAL_LOCK_FILE);
+        let lock = tokio::task::spawn_blocking(move || dir.lock(RENEWAL_LOCK_FILE))
+            .await
+            .map_err(|join| PathIo::new("lock", &path, io::Error::other(join)))??;
+        Ok(RenewalLock { _lock: lock })
+    }
+
+    /// Whether an exchange holds the renewal lock now. A record that says an exchange is under
+    /// way is true only while this is.
+    pub(crate) fn renewal_running(&self) -> Result<bool, ClientError> {
+        Ok(FileLock::is_held(&self.dir().join(RENEWAL_LOCK_FILE))?)
     }
 
     /// Takes the client lock, creating the client directory and the lock file when absent.
