@@ -34,10 +34,11 @@
 //! ```
 
 use std::error::Error;
+use std::pin::pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gang_clock::Clock;
+use gang_clock::{Clock, Patience};
 use gang_types::{AccessToken, NonZeroBytes, NonZeroDuration, Url};
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -45,8 +46,12 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use tokio::sync::Notify;
 
-use crate::{Alpn, ConnectorSettings, Dialer, Progress, ServerTrust, TlsConnector, TransportError};
+use crate::{
+    Alpn, ConnectorSettings, Dialer, Progress, ServerTrust, TlsConnector, TransportError,
+    is_certificate_refused,
+};
 type StreamingBody =
     http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 
@@ -117,19 +122,25 @@ pub struct HttpSettings<'a> {
     pub clock: Arc<dyn Clock>,
 }
 
-/// How a client for a single exchange opens its connections, beyond the plain single try.
+/// How a client for a single exchange that nobody waits for opens its connections, beyond the
+/// plain single try.
+///
+/// With a [`patience`](Dialing::patience) the client dials until it runs out (see
+/// [`Dialer::with_redial`]), and its [`timeout`](HttpSettings::timeout) is the time the answer
+/// may take once the connection is up and the request is written: the connection has the
+/// patience, the answer the timeout. A request that was sent and not answered ends with
+/// [`HttpError::NoAnswer`]; sending it again, on a new connection, is for the caller to decide.
+/// Such a client keeps no idle connection, so every request dials.
 #[derive(Default)]
 pub struct Dialing {
-    /// A connection that has not come up within half of the time left of the exchange's
-    /// [`timeout`](HttpSettings::timeout), but at least this long, is begun again (see
-    /// [`Dialer::with_redial`]). The time counts from the client's construction. `None` gives
-    /// every connection the whole timeout.
-    pub redial_floor: Option<NonZeroDuration>,
+    /// How long to go on dialing; the settings' timeout is the shortest a dial is given.
+    pub patience: Option<Patience>,
     /// Told the stages the client's connections reach.
     pub progress: Option<Arc<dyn Progress>>,
 }
 
 /// A request body and the content type that describes it.
+#[derive(Clone)]
 pub struct RequestBody {
     /// Value of the `content-type` header.
     pub content_type: &'static str,
@@ -138,6 +149,7 @@ pub struct RequestBody {
 }
 
 /// A request to send.
+#[derive(Clone)]
 pub struct HttpRequest<'a> {
     /// The request method.
     pub method: Method,
@@ -221,6 +233,10 @@ pub enum HttpError {
     /// The request timeout elapsed.
     #[error("request timed out")]
     TimedOut,
+    /// The request was sent on a connection of a client with [`Dialing::patience`], and nothing
+    /// came back within the timeout.
+    #[error("the request was sent and not answered")]
+    NoAnswer,
 }
 
 /// A client that sends requests over plain HTTP or HTTPS.
@@ -232,6 +248,10 @@ pub struct HttpClient {
     /// Largest response body accepted.
     max_body: NonZeroBytes,
     clock: Arc<dyn Clock>,
+    /// Woken when a connection is up, when the client has patience for dialing: the timeout
+    /// then counts from there.
+    connected: Option<Arc<Notify>>,
+    patience: Option<Patience>,
 }
 
 impl HttpClient {
@@ -260,10 +280,17 @@ impl HttpClient {
         let tls = match &settings.transport {
             HttpTransport::Plain => None,
             HttpTransport::Tls { trust } => {
+                // A handshake may take as long as the patience for dialing allows.
+                let handshake_timeout = dialing
+                    .patience
+                    .and_then(|patience| {
+                        NonZeroDuration::try_new(patience.left(&settings.clock)).ok()
+                    })
+                    .map_or(settings.timeout, |left| settings.timeout.max(left));
                 let connector = TlsConnector::try_new(&ConnectorSettings {
                     trust: *trust,
                     identity: None,
-                    handshake_timeout: settings.timeout,
+                    handshake_timeout,
                     alpn,
                     clock: Arc::clone(&settings.clock),
                 })?;
@@ -271,13 +298,18 @@ impl HttpClient {
             }
         };
         let mut dialer = Dialer::new(tls);
-        if let Some(floor) = dialing.redial_floor {
-            dialer = dialer.with_redial(Arc::clone(&settings.clock), settings.timeout, floor);
+        let mut builder = Client::builder(TokioExecutor::new());
+        let mut connected = None;
+        let patience = dialing.patience;
+        if let Some(patience) = patience {
+            dialer = dialer.with_redial(Arc::clone(&settings.clock), patience, settings.timeout);
+            connected = Some(Arc::clone(dialer.connected()));
+            builder.pool_max_idle_per_host(0);
         }
         if let Some(progress) = dialing.progress {
             dialer = dialer.with_progress(progress);
         }
-        let client = Client::builder(TokioExecutor::new())
+        let client = builder
             .http2_only(settings.protocol == HttpProtocol::Http2)
             .build::<_, StreamingBody>(dialer);
         Ok(Self {
@@ -286,6 +318,8 @@ impl HttpClient {
             timeout: settings.timeout,
             max_body: settings.max_body,
             clock: Arc::clone(&settings.clock),
+            connected,
+            patience,
         })
     }
 
@@ -298,9 +332,42 @@ impl HttpClient {
     /// timeout failures.
     pub async fn send(&self, request: HttpRequest<'_>) -> Result<HttpReply, HttpError> {
         let built = self.prepare(request)?;
-        match Clock::timeout(&self.clock, self.timeout.get(), self.exchange(built)).await {
-            Ok(reply) => reply,
-            Err(_) => Err(HttpError::TimedOut),
+        self.bounded(self.exchange(built)).await
+    }
+
+    /// Sends `request` as [`HttpClient::send`] does, and sends it again, on a new connection,
+    /// when the connection is lost or nothing is answered, until the patience of a client built
+    /// with [`Dialing::patience`] runs out: the last error is returned then. A client without
+    /// patience sends once.
+    ///
+    /// Sending again a request that may have reached the server is safe only for a caller whose
+    /// request the server treats the same twice, or for which sending it again is never worse
+    /// than not: a request whose answer was lost has had its effect or has not, and only sending
+    /// it again can tell the caller which.
+    ///
+    /// # Errors
+    ///
+    /// As [`HttpClient::send`], and the error of the last attempt when the patience is spent.
+    pub async fn send_patiently(&self, request: HttpRequest<'_>) -> Result<HttpReply, HttpError> {
+        let Some(patience) = self.patience else {
+            return self.send(request).await;
+        };
+        let mut failures = 0_u32;
+        loop {
+            let error = match self.send(request.clone()).await {
+                Err(error @ (HttpError::NoAnswer | HttpError::Connect(_))) => error,
+                other => return other,
+            };
+            let left = patience.left(&self.clock);
+            if left.is_zero() || is_certificate_refused(&error) {
+                return Err(error);
+            }
+            if matches!(error, HttpError::Connect(_)) {
+                self.clock
+                    .sleep(patience.retry_delay(failures).min(left))
+                    .await;
+                failures = failures.saturating_add(1);
+            }
         }
     }
 
@@ -315,10 +382,7 @@ impl HttpClient {
     /// [`HttpError`] for request, connection, or timeout failures.
     pub async fn open(&self, request: HttpRequest<'_>) -> Result<HttpStream, HttpError> {
         let built = self.prepare(request)?;
-        match Clock::timeout(&self.clock, self.timeout.get(), self.head(built)).await {
-            Ok(response) => response,
-            Err(_) => Err(HttpError::TimedOut),
-        }
+        self.bounded(self.head(built)).await
     }
     /// Opens a streamed response to an already constructed, streaming request.
     ///
@@ -345,10 +409,30 @@ impl HttpClient {
                 scheme: scheme.to_owned(),
             });
         }
-        match Clock::timeout(&self.clock, self.timeout.get(), self.head(request)).await {
-            Ok(response) => response,
-            Err(_) => Err(HttpError::TimedOut),
+        self.bounded(self.head(request)).await
+    }
+
+    /// Runs `exchange` within the timeout: counted from the call, or, for a client with patience
+    /// for dialing, from the moment its connection is up.
+    async fn bounded<T>(
+        &self,
+        exchange: impl Future<Output = Result<T, HttpError>>,
+    ) -> Result<T, HttpError> {
+        let Some(connected) = &self.connected else {
+            return Clock::timeout(&self.clock, self.timeout.get(), exchange)
+                .await
+                .unwrap_or(Err(HttpError::TimedOut));
+        };
+        let mut exchange = pin!(exchange);
+        let mut up = pin!(connected.notified());
+        up.as_mut().enable();
+        tokio::select! {
+            result = &mut exchange => return result,
+            () = &mut up => {}
         }
+        Clock::timeout(&self.clock, self.timeout.get(), exchange)
+            .await
+            .unwrap_or(Err(HttpError::NoAnswer))
     }
 
     /// Validates the transport scheme and builds the request before any I/O.

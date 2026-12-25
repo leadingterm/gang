@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use gang_clock::{Clock, Tick};
+use gang_clock::{Clock, Patience};
 use gang_types::NonZeroDuration;
 use http::Uri;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
@@ -16,13 +16,14 @@ use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_rustls::client::TlsStream;
 use tower::Service;
 
-use crate::TlsConnector;
 use crate::acceptor::ALPN_H2;
 use crate::progress::{Progress, Stage};
 use crate::revoked_alert::{AlertWatched, RevokedAlert};
+use crate::{TlsConnector, is_certificate_refused};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -101,26 +102,23 @@ pub struct Dialer {
     keepalive: Option<Duration>,
     progress: Option<Arc<dyn Progress>>,
     redial: Option<Redial>,
+    connected: Arc<Notify>,
 }
 
 /// When a connection that has not come up is begun again.
 #[derive(Clone)]
 struct Redial {
     clock: Arc<dyn Clock>,
-    /// The end of the window the connection must come up within.
-    deadline: Tick,
+    patience: Patience,
     /// The shortest time a connection is given.
     floor: Duration,
 }
 
 impl Redial {
-    /// How long the next connection is given: half of the time left, but never less than the
-    /// floor nor more than what is left. `None` when nothing is left.
-    fn allowance(&self) -> Option<Duration> {
-        let left = self
-            .deadline
-            .saturating_duration_since(self.clock.monotonic());
-        (!left.is_zero()).then(|| (left / 2).max(self.floor).min(left))
+    /// How long the next connection is given: half of the time left, but at least the floor,
+    /// which is all there is once nothing is left.
+    fn allowance(&self) -> Duration {
+        (self.patience.left(&self.clock) / 2).max(self.floor)
     }
 }
 
@@ -134,6 +132,7 @@ impl Dialer {
             keepalive: None,
             progress: None,
             redial: None,
+            connected: Arc::new(Notify::new()),
         }
     }
 
@@ -144,24 +143,30 @@ impl Dialer {
         self
     }
 
-    /// Begins a connection again, abandoning the one under way, when it has not come up within
-    /// half of the time left of `window` (counted from now on `clock`), but at least `floor`.
-    /// Nothing is sent before a connection is up, so beginning again is safe, and the name is
-    /// looked up again, which finds a host that has been replaced. The caller bounds the whole
-    /// connection by `window`.
+    /// Dials again until `patience` runs out. A connection that has not come up within half of
+    /// the time left, but at least `floor`, is abandoned and begun again at once, the name looked
+    /// up again, which finds a host that has been replaced. A dial that fails (refused, reset,
+    /// no such name) is dialed again after the wait `patience` prescribes. Nothing is sent before
+    /// a connection is up, so dialing again is always safe; once nothing is left the last dial
+    /// is the one the floor allows.
     #[must_use]
     pub fn with_redial(
         mut self,
         clock: Arc<dyn Clock>,
-        window: NonZeroDuration,
+        patience: Patience,
         floor: NonZeroDuration,
     ) -> Self {
         self.redial = Some(Redial {
-            deadline: clock.monotonic() + window.get(),
             clock,
+            patience,
             floor: floor.get(),
         });
         self
+    }
+
+    /// Wakes every waiter each time a connection is up and the request is about to be written.
+    pub(crate) fn connected(&self) -> &Arc<Notify> {
+        &self.connected
     }
 
     /// Sends TCP keepalive probes on dialed connections idle for `interval`.
@@ -200,12 +205,26 @@ impl Dialer {
         let Some(redial) = &self.redial else {
             return self.dial(&uri).await;
         };
+        let mut failures = 0_u32;
         loop {
-            let allowance = redial.allowance().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "no connection came up in time")
-            })?;
-            if let Ok(dialed) = Clock::timeout(&redial.clock, allowance, self.dial(&uri)).await {
-                return dialed;
+            let (error, timed_out) =
+                match Clock::timeout(&redial.clock, redial.allowance(), self.dial(&uri)).await {
+                    Ok(Ok(dialed)) => return Ok(dialed),
+                    Ok(Err(error)) => (error, false),
+                    Err(_) => (
+                        io::Error::new(io::ErrorKind::TimedOut, "the connection did not come up")
+                            .into(),
+                        true,
+                    ),
+                };
+            let left = redial.patience.left(&redial.clock);
+            if left.is_zero() || is_certificate_refused(error.as_ref()) {
+                return Err(error);
+            }
+            if !timed_out {
+                let wait = redial.patience.retry_delay(failures).min(left);
+                redial.clock.sleep(wait).await;
+                failures = failures.saturating_add(1);
             }
         }
     }
@@ -236,6 +255,7 @@ impl Dialer {
             None => Stream::Plain(tcp),
         };
         self.report(Stage::Awaiting);
+        self.connected.notify_waiters();
         Ok(TokioIo::new(DialedStream(stream)))
     }
 
