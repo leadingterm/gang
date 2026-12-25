@@ -4329,7 +4329,7 @@ async fn hand_off_while_a_stream_is_open(
     Ok(drain)
 }
 
-/// After cooperative drain and `run_controller` exit, `learned_history()` still flushes the
+/// After cooperative drain and `run_controller` exit, `learned_history_changes()` still hands over the
 /// retained observations while `snapshot()` returns `Unavailable` (§10.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult {
@@ -4433,9 +4433,12 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
         ));
         assert!(plugin.learned_history_byte_limit()?.get() > 0);
         let now = gang_clock::Clock::wall(&gang_clock::SystemClock::new());
-        let mut records = Vec::new();
-        plugin.learned_history(now, &mut records).await?;
-        assert!(!records.is_empty(), "post-drain learned_history() empty");
+        let mut changes = Vec::new();
+        plugin.learned_history_changes(now, &mut changes).await?;
+        assert!(
+            !changes.is_empty(),
+            "post-drain learned_history_changes() empty"
+        );
         Ok(())
     }))
     .await

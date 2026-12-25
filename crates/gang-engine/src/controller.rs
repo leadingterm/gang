@@ -5,8 +5,11 @@
 //! [`Scheduler::into_learned`] is stored back into [`LearnedSlot`] as `Retained` before any
 //! receiver drops, guaranteeing post-drain persistence flushes never lose learned state.
 
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use gang_clock::{Clock, Tick, Timestamp};
@@ -81,6 +84,8 @@ enum LearnedSlotState {
 pub struct LearnedSlot {
     state: Arc<Mutex<LearnedSlotState>>,
     byte_limit: Arc<OnceLock<NonZeroUsize>>,
+    /// The reply of a request for changes the actor has not yet answered or a caller not yet read.
+    reply: Arc<Mutex<Option<oneshot::Receiver<Vec<LearnedChange>>>>>,
 }
 
 impl Default for LearnedSlot {
@@ -96,6 +101,7 @@ impl LearnedSlot {
         Self {
             state: Arc::new(Mutex::new(LearnedSlotState::Empty)),
             byte_limit: Arc::new(OnceLock::new()),
+            reply: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -107,6 +113,7 @@ impl LearnedSlot {
         Self {
             state: Arc::new(Mutex::new(LearnedSlotState::Retained(Box::new(learned)))),
             byte_limit,
+            reply: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -148,73 +155,14 @@ impl LearnedSlot {
             .ok_or_else(|| PortError::unavailable("controller learned history is not initialized"))
     }
 
-    /// Snapshots all live learned histories into `into`, handling live-to-retained exit races
-    /// cleanly without holding any lock across `.await` (`§6.1`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if no learned state is live or retained.
-    pub async fn learned_history(
-        &self,
-        now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
-    ) -> Result<(), PortError> {
-        let live_tx = {
-            let guard = self.state.lock();
-            match &*guard {
-                LearnedSlotState::Live(tx) => tx.clone(),
-                LearnedSlotState::Retained(learned) => {
-                    learned.snapshot(now, into);
-                    return Ok(());
-                }
-                LearnedSlotState::Empty => {
-                    return Err(PortError::unavailable(
-                        "controller learned state is not initialized",
-                    ));
-                }
-            }
-        };
-
-        let buffer = std::mem::take(into);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        match live_tx
-            .send(ControlMsg::LearnedHistory {
-                now,
-                into: buffer,
-                reply: reply_tx,
-            })
-            .await
-        {
-            Ok(()) => {
-                if let Ok(filled) = reply_rx.await {
-                    *into = filled;
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                if let ControlMsg::LearnedHistory { into: returned, .. } = err.0 {
-                    *into = returned;
-                }
-            }
-        }
-
-        // Actor exited between cloning `live_tx` and receiving the reply: re-lock and read Retained.
-        let guard = self.state.lock();
-        match &*guard {
-            LearnedSlotState::Retained(learned) => {
-                learned.snapshot(now, into);
-                Ok(())
-            }
-            LearnedSlotState::Live(_) | LearnedSlotState::Empty => Err(PortError::unavailable(
-                "controller actor exited without retaining learned state",
-            )),
-        }
-    }
-
     /// Replaces `into` with the learned-history changes since the previous call or restore,
     /// handling live-to-retained exit races cleanly without holding any lock across `.await`
-    /// (`§6.1`). The changes are drained exactly once: a message the exiting actor never
-    /// processed drains nothing, and the fallback drains the retained state instead.
+    /// (`§6.1`).
+    ///
+    /// The actor forgets the changes it hands out, so the reply to a request is kept here until a
+    /// call has read it: a call dropped while it waits leaves the request under way, and the next
+    /// call reads its reply first instead of sending another. The caller owns the changes from
+    /// the moment this returns. One caller at a time.
     ///
     /// # Errors
     ///
@@ -225,6 +173,10 @@ impl LearnedSlot {
         into: &mut Vec<LearnedChange>,
     ) -> Result<(), PortError> {
         into.clear();
+        if let Some(changes) = self.await_changes().await {
+            *into = changes;
+            return Ok(());
+        }
         let live_tx = {
             let mut guard = self.state.lock();
             match &mut *guard {
@@ -240,20 +192,19 @@ impl LearnedSlot {
                 }
             }
         };
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let message = ControlMsg::LearnedChanges {
-            now,
-            reply: reply_tx,
-        };
-        if live_tx.send(message).await.is_ok()
-            && let Ok(changes) = reply_rx.await
-        {
-            *into = changes;
-            return Ok(());
+        // Reserve the queue slot first: from here to the send nothing awaits, so the changes the
+        // actor hands out always have an owner, this slot or the caller.
+        if let Ok(permit) = live_tx.reserve_owned().await {
+            let (reply, receiver) = oneshot::channel();
+            *self.reply.lock() = Some(receiver);
+            permit.send(ControlMsg::LearnedChanges { now, reply });
+            if let Some(changes) = self.await_changes().await {
+                *into = changes;
+                return Ok(());
+            }
         }
 
-        // Actor exited between cloning `live_tx` and receiving the reply: re-lock and read Retained.
+        // The actor exited before it answered: re-lock and read Retained.
         let mut guard = self.state.lock();
         match &mut *guard {
             LearnedSlotState::Retained(learned) => {
@@ -264,6 +215,26 @@ impl LearnedSlot {
                 "controller actor exited without retaining learned state",
             )),
         }
+    }
+
+    /// Waits for the request under way, if there is one, and returns what the actor answered;
+    /// `None` when there is none or the actor dropped it unanswered. The receiver stays in the
+    /// slot while this waits, so dropping this future loses nothing.
+    async fn await_changes(&self) -> Option<Vec<LearnedChange>> {
+        std::future::poll_fn(|cx| {
+            let mut reply = self.reply.lock();
+            let Some(receiver) = reply.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match Pin::new(receiver).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(answer) => {
+                    *reply = None;
+                    Poll::Ready(answer.ok())
+                }
+            }
+        })
+        .await
     }
 
     /// Restores compatible live learned histories, handling live-to-retained exit races cleanly
@@ -279,6 +250,8 @@ impl LearnedSlot {
         now: Timestamp,
         records: &[LearnedHistory],
     ) -> Result<(), PortError> {
+        // What the actor handed out for an earlier state is not a change to the restored one.
+        *self.reply.lock() = None;
         let undecodable = self.restore_counting_undecodable(now, records).await?;
         if undecodable > 0 {
             tracing::warn!(
@@ -842,19 +815,6 @@ impl ControllerHandle {
     /// Returns [`PortError::Unavailable`] if learned state has not been initialized.
     pub fn learned_history_byte_limit(&self) -> Result<NonZeroUsize, PortError> {
         self.learned.learned_history_byte_limit()
-    }
-
-    /// Snapshots all live learned histories via [`LearnedSlot`] (with post-exit fallback).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if no learned state is live or retained.
-    pub async fn learned_history(
-        &self,
-        now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
-    ) -> Result<(), PortError> {
-        self.learned.learned_history(now, into).await
     }
 
     /// Drains the learned-history changes via [`LearnedSlot`] (with post-exit fallback).
@@ -1600,185 +1560,147 @@ mod tests {
         task.await.expect("actor joined");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn learned_slot_serves_live_retained_and_exit_race_fallback() {
-        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(10_000)));
-        let policy = test_policy();
-        let catalog = single_fleet_catalog();
-        let learned =
-            Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
-        let expected_limit = learned.byte_limit();
-        let slot = LearnedSlot::new(learned);
-        assert_eq!(
-            slot.learned_history_byte_limit().expect("pre-start limit"),
-            expected_limit
-        );
+    /// A controller whose learned state lives in a slot, and a worker that completes actions.
+    struct Learning {
+        clock: Arc<TestClock>,
+        slot: LearnedSlot,
+        handle: ControllerHandle,
+        task: tokio::task::JoinHandle<()>,
+        worker: RegisteredWorker,
+    }
 
-        let mut records = Vec::new();
-        slot.learned_history(clock.wall(), &mut records)
-            .await
-            .expect("retained read");
-        assert!(records.is_empty());
+    impl Learning {
+        async fn start() -> Self {
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(10_000)));
+            let policy = test_policy();
+            let catalog = single_fleet_catalog();
+            let learned =
+                Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
+            let slot = LearnedSlot::new(learned);
+            let sched = Scheduler::new(
+                policy,
+                &catalog,
+                slot.take_retained().expect("take retained"),
+            )
+            .expect("scheduler");
+            let (handle, task) = spawn_controller(
+                sched,
+                Arc::clone(&clock),
+                ActorConfig::default(),
+                slot.clone(),
+                crate::actor::test_runtime(),
+            );
+            let worker = handle
+                .register_worker(worker_reg("i-changes", 1))
+                .await
+                .expect("register");
+            Self {
+                clock,
+                slot,
+                handle,
+                task,
+                worker,
+            }
+        }
 
-        let sched = Scheduler::new(
-            policy,
-            &catalog,
-            slot.take_retained().expect("take retained"),
-        )
-        .expect("scheduler");
-        let (handle, task) = spawn_controller(
-            sched,
-            Arc::clone(&clock),
-            ActorConfig::default(),
-            slot.clone(),
-            crate::actor::test_runtime(),
-        );
+        /// Runs one action to completion, which teaches the controller its history.
+        async fn learn(&mut self, name: &str, seed: &[u8]) {
+            let mut watch = self
+                .handle
+                .execute(ExecuteSpec::new(exec_req(name, seed, 100)))
+                .await
+                .expect("execute");
+            let Some(WorkerOutbound::Assign(assign)) = self.worker.outbound.recv().await else {
+                panic!("expected Assign");
+            };
+            let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
+            complete_attempt_ok(
+                &self.handle,
+                &self.clock,
+                self.worker.key,
+                attempt_id,
+                &mut watch,
+                2,
+                None,
+            )
+            .await;
+        }
 
-        let mut worker = handle
-            .register_worker(worker_reg("i-learn", 1))
-            .await
-            .expect("register");
-        let mut watch = handle
-            .execute(ExecuteSpec::new(exec_req(
-                "operations/learn",
-                b"learn",
-                100,
-            )))
-            .await
-            .expect("execute");
-        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
-            panic!("expected Assign");
-        };
-        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
-        let done =
-            complete_attempt_ok(&handle, &clock, worker.key, attempt_id, &mut watch, 2, None).await;
-        assert_eq!(done.update, OperationUpdate::Completed);
-
-        slot.learned_history(clock.wall(), &mut records)
-            .await
-            .expect("live read");
-        assert!(
-            !records.is_empty(),
-            "live learned history must be populated"
-        );
-        let live_records = records.clone();
-
-        // Exit-race test: queue Shutdown ahead of LearnedHistory so `LearnedSlot::learned_history`
-        // clones `Live(tx)` right before Shutdown exits the actor and drops `control_rx`.
-        let control_tx = handle.control_sender();
-        let (shut_tx, shut_rx) = oneshot::channel();
-        control_tx
-            .try_send(ControlMsg::Shutdown { reply: shut_tx })
-            .expect("queue shutdown");
-
-        let mut race_records = Vec::new();
-        let (race_res, shut_res) = tokio::join!(
-            slot.learned_history(clock.wall(), &mut race_records),
-            shut_rx
-        );
-        shut_res.expect("shutdown acknowledged");
-        race_res.expect("exit-race fallback must succeed");
-        assert_eq!(race_records, live_records);
-        task.await.expect("actor joined");
-
-        // Post-exit Retained read and restore both continue working after the actor has exited.
-        let mut post_records = Vec::new();
-        slot.learned_history(clock.wall(), &mut post_records)
-            .await
-            .expect("post-exit retained read");
-        assert_eq!(post_records, live_records);
-        slot.restore_learned_history(clock.wall(), &post_records)
-            .await
-            .expect("post-exit restore");
+        async fn changes(&self) -> Vec<LearnedChange> {
+            let mut changes = Vec::new();
+            self.slot
+                .learned_history_changes(self.clock.wall(), &mut changes)
+                .await
+                .expect("changes");
+            changes
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn learned_slot_hands_over_each_change_once_live_and_across_the_exit_race() {
-        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(10_000)));
-        let policy = test_policy();
-        let catalog = single_fleet_catalog();
-        let learned =
-            Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
-        let slot = LearnedSlot::new(learned);
-        let sched = Scheduler::new(
-            policy,
-            &catalog,
-            slot.take_retained().expect("take retained"),
-        )
-        .expect("scheduler");
-        let (handle, task) = spawn_controller(
-            sched,
-            Arc::clone(&clock),
-            ActorConfig::default(),
-            slot.clone(),
-            crate::actor::test_runtime(),
+        let mut learning = Learning::start().await;
+        learning.learn("operations/first", b"first").await;
+        let handed = learning.changes().await;
+        assert!(
+            !handed.is_empty() && handed.iter().all(|c| matches!(c, LearnedChange::Put(_))),
+            "everything learned is a change: {handed:?}"
         );
-        let mut worker = handle
-            .register_worker(worker_reg("i-changes", 1))
-            .await
-            .expect("register");
-        let mut learn = async |name: &str, seed: &[u8]| {
-            let mut watch = handle
-                .execute(ExecuteSpec::new(exec_req(name, seed, 100)))
-                .await
-                .expect("execute");
-            let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
-                panic!("expected Assign");
-            };
-            let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
-            complete_attempt_ok(&handle, &clock, worker.key, attempt_id, &mut watch, 2, None).await;
-        };
-
-        learn("operations/first", b"first").await;
-        let mut held = Vec::new();
-        slot.learned_history(clock.wall(), &mut held)
-            .await
-            .expect("live read");
-        let mut handed = Vec::new();
-        slot.learned_history_changes(clock.wall(), &mut handed)
-            .await
-            .expect("live changes");
-        let mut handed_keys: Vec<_> = handed
-            .iter()
-            .map(|change| match change {
-                LearnedChange::Put(record) => record.key,
-                LearnedChange::Delete(key) => *key,
-            })
-            .collect();
-        let mut held_keys: Vec<_> = held.iter().map(|record| record.key).collect();
-        handed_keys.sort();
-        held_keys.sort();
-        assert!(!held_keys.is_empty());
-        assert_eq!(handed_keys, held_keys, "everything learned is a change");
-        slot.learned_history_changes(clock.wall(), &mut handed)
-            .await
-            .expect("live changes again");
-        assert!(handed.is_empty(), "each change is handed over once");
+        assert!(learning.changes().await.is_empty(), "handed over once");
 
         // Shutdown queued ahead of the request: `LearnedSlot` clones `Live(tx)` right before the
         // actor exits and drops `control_rx`, so the fallback hands over the retained state's
         // changes, which are neither lost nor handed over twice.
-        learn("operations/second", b"second").await;
+        learning.learn("operations/second", b"second").await;
         let (shut_tx, shut_rx) = oneshot::channel();
-        handle
+        learning
+            .handle
             .control_sender()
             .try_send(ControlMsg::Shutdown { reply: shut_tx })
             .expect("queue shutdown");
-        let (raced, shut) = tokio::join!(
-            slot.learned_history_changes(clock.wall(), &mut handed),
-            shut_rx
-        );
+        let (raced, shut) = tokio::join!(learning.changes(), shut_rx);
         shut.expect("shutdown acknowledged");
-        raced.expect("exit-race fallback must succeed");
-        assert!(!handed.is_empty(), "the exit-race changes survive");
+        assert!(!raced.is_empty(), "the exit-race changes survive");
+        let Learning {
+            slot, clock, task, ..
+        } = learning;
         task.await.expect("actor joined");
-        slot.learned_history_changes(clock.wall(), &mut handed)
+        let mut again = Vec::new();
+        slot.learned_history_changes(clock.wall(), &mut again)
             .await
             .expect("post-exit changes");
         assert!(
-            handed.is_empty(),
+            again.is_empty(),
             "the exit-race changes were handed over once"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_caller_that_stopped_waiting_loses_no_change() {
+        let mut learning = Learning::start().await;
+        learning.learn("operations/first", b"first").await;
+        let mut abandoned_into = Vec::new();
+        {
+            // The request is sent and the caller leaves before the actor answers it, as a flush
+            // dropped at a lease change does.
+            let mut abandoned = Box::pin(
+                learning
+                    .slot
+                    .learned_history_changes(learning.clock.wall(), &mut abandoned_into),
+            );
+            assert!(futures::poll!(abandoned.as_mut()).is_pending());
+        }
+        let handed = learning.changes().await;
+        assert!(
+            !handed.is_empty(),
+            "the next call reads the answer to the abandoned one"
+        );
+        assert!(learning.changes().await.is_empty(), "and only once");
+
+        // Changes made after the abandoned request are the next call's, not lost either.
+        learning.learn("operations/second", b"second").await;
+        assert!(!learning.changes().await.is_empty());
+        learning.handle.shutdown().await.expect("shutdown");
+        learning.task.await.expect("actor joined");
     }
 
     #[tokio::test(flavor = "current_thread")]

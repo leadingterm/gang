@@ -37,7 +37,7 @@ pub fn history_id(tag: u8, parts: &[&str]) -> RecordId {
 
 /// The persisted record of a live, learned (not seeded) resource entry, or `None` when it is
 /// seeded or already expired at `now_ms`.
-fn resource_record(
+pub(crate) fn resource_record(
     window_s: u64,
     now_ms: u64,
     key: &SketchKey,
@@ -135,21 +135,6 @@ impl Histories {
             .saturating_add(9);
         let duration = MAX_REQUEST_HEADER_BYTES * 6 + DURATION_JSON_OVERHEAD;
         NonZeroUsize::new(resource.max(duration)).unwrap_or(NonZeroUsize::MIN)
-    }
-
-    /// Snapshots all live, non-seeded resource and duration records into `into`, clearing it
-    /// first.
-    pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        into.clear();
-        let window = self.resource.window().as_secs();
-        let now_ms = now.as_unix_millis();
-        self.resource
-            .for_each_live_entry(now_ms / 1000, |key, entry| {
-                if let Some(record) = resource_record(window, now_ms, key, entry) {
-                    into.push(record);
-                }
-            });
-        self.durations.snapshot(now, into);
     }
 
     /// Appends the change of every record that went stale since the last call, and forgets
@@ -306,11 +291,11 @@ mod tests {
             &mut OperationPeaks::default(),
         );
         source.durations_mut().record("", "compile", 123, time(10));
-        let mut records = Vec::new();
-        source.snapshot(time(11), &mut records);
-        let mut next = Vec::new();
-        source.snapshot(time(12), &mut next);
-        assert_eq!(records, next);
+        let records = snapshot_of(&mut source, time(11));
+        assert!(
+            drained(&mut source, time(12)).is_empty(),
+            "a record is handed over once"
+        );
 
         let mut restored = histories(86_400, 4);
         restored.restore(time(12), &records).expect("restore");
@@ -360,6 +345,14 @@ mod tests {
         changes
     }
 
+    /// The records `histories` holds, as the first drain hands them over.
+    fn snapshot_of(histories: &mut Histories, now: Timestamp) -> Vec<LearnedHistory> {
+        puts(&drained(histories, now))
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     fn puts(changes: &[LearnedChange]) -> Vec<&LearnedHistory> {
         changes
             .iter()
@@ -401,12 +394,19 @@ mod tests {
         let changes = drained(&mut source, time(21));
         // Three resource entries, three target durations and the shared mnemonic duration.
         assert_eq!(changes.len(), 7, "{changes:?}");
-        let mut whole = Vec::new();
-        source.snapshot(time(21), &mut whole);
+        // A twin that saw the same observations and drained once holds the same records.
+        let mut twin = histories(86_400, 200);
+        for index in 0..50 {
+            observe_target(&mut twin, &format!("//pkg:{index}"), 10);
+        }
+        for index in [3, 17, 41] {
+            observe_target(&mut twin, &format!("//pkg:{index}"), 20);
+        }
+        let whole = snapshot_of(&mut twin, time(21));
         for record in puts(&changes) {
             assert!(
                 whole.contains(record),
-                "a change is the record a full snapshot holds for its key"
+                "a change is the record the same history holds for its key"
             );
         }
         assert!(drained(&mut source, time(21)).is_empty());
@@ -443,8 +443,7 @@ mod tests {
         for index in 0..4 {
             observe_target(&mut source, &format!("//pkg:{index}"), 10 + index);
         }
-        let mut records = Vec::new();
-        source.snapshot(time(20), &mut records);
+        let records = snapshot_of(&mut source, time(20));
         let durations = records
             .iter()
             .filter(|record| record.key.kind == RecordKind::DurationHistory)
@@ -524,6 +523,39 @@ mod tests {
     }
 
     #[test]
+    fn a_duration_that_expires_in_memory_is_noted_by_nobody_and_its_record_expires_alone() {
+        let mut source = histories(86_400, 8);
+        source
+            .durations_mut()
+            .record("//pkg:a", "compile", 123, time(10));
+        let stored = snapshot_of(&mut source, time(11));
+        assert_eq!(stored.len(), 2, "a target and a mnemonic duration");
+
+        let later = time(10 + 86_400 + 1);
+        assert_eq!(
+            source.durations_mut().expected("//pkg:a", "compile", later),
+            None,
+            "readers see nothing once the window has passed; the entry waits for its eviction"
+        );
+        assert!(
+            drained(&mut source, later).is_empty(),
+            "expiry in memory is not a change"
+        );
+        assert!(
+            stored.iter().all(|record| record.expires_at <= later),
+            "the record's own expiry has passed, so the store drops it"
+        );
+        let mut restored = histories(86_400, 8);
+        restored.restore(later, &stored).expect("restore");
+        assert_eq!(
+            restored
+                .durations_mut()
+                .expected("//pkg:a", "compile", later),
+            None
+        );
+    }
+
+    #[test]
     fn an_expired_entry_that_is_dropped_is_deleted() {
         let mut source = histories(86_400, 8);
         observe_target(&mut source, "//pkg:a", 10);
@@ -549,8 +581,7 @@ mod tests {
                 &mut OperationPeaks::default(),
             );
         }
-        let mut records = Vec::new();
-        source.snapshot(time(11), &mut records);
+        let records = snapshot_of(&mut source, time(11));
         assert_eq!(records.len(), 5);
         let mut restored = histories(86_400, 8);
         for now in [12, 13] {
@@ -571,8 +602,10 @@ mod tests {
             assert_eq!(targetless.cpu_millicores, 250);
             assert_eq!(targetless.memory, gang_types::Bytes::gib(4));
             assert_eq!(targetless.disk, gang_types::Bytes::gib(4));
-            restored.snapshot(time(now), &mut records);
-            assert_eq!(records.len(), 5);
+            assert!(
+                drained(&mut restored, time(now)).is_empty(),
+                "derived entries are never persisted"
+            );
         }
     }
 
@@ -600,8 +633,7 @@ mod tests {
             },
             &mut OperationPeaks::default(),
         );
-        let mut records = Vec::new();
-        source.snapshot(time(11), &mut records);
+        let records = snapshot_of(&mut source, time(11));
         assert_eq!(records.len(), 2);
 
         let mut different_window = histories(172_800, 4);

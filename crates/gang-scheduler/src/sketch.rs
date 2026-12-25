@@ -1605,7 +1605,6 @@ impl ResourceSketch {
                 let reclaimed = stale.iter().map(entry_charge).sum::<u64>();
                 for key in stale {
                     map.pop(&key);
-                    inner.changed.insert(key);
                 }
                 inner.bytes[family.index()] -= reclaimed;
             }

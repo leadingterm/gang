@@ -1723,11 +1723,6 @@ impl Scheduler {
         self.learned.byte_limit()
     }
 
-    /// Snapshots all live learned resource and duration histories into `into` (`§5.6`).
-    pub fn learned_history(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        self.learned.snapshot(now, into);
-    }
-
     /// Appends and forgets the learned histories that changed since the previous call or
     /// restore: each key once, carrying its latest state (`§5.6`).
     pub fn learned_history_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
@@ -5707,6 +5702,34 @@ mod tests {
             .expect("worker");
     }
 
+    /// The persisted record of `key`'s resident history, as the controller would write it.
+    fn history_record(
+        sched: &mut Scheduler,
+        wall: Timestamp,
+        key: &crate::sketch::SketchKey,
+    ) -> LearnedHistory {
+        let sketch = sched.learned.histories_mut().resource_mut();
+        let window = sketch.window().as_secs();
+        let entry = sketch
+            .lookup(key, wall.as_unix_millis() / 1000)
+            .expect("history lookup");
+        crate::history::resource_record(window, wall.as_unix_millis(), key, &entry)
+            .expect("exported history")
+    }
+
+    /// The records `sched` has learned since it was built or restored.
+    fn learned_records(sched: &mut Scheduler, wall: Timestamp) -> Vec<LearnedHistory> {
+        let mut changes = Vec::new();
+        sched.learned_history_changes(wall, &mut changes);
+        changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect()
+    }
+
     /// Asserts that both the resident and the exported history keep `peak_gib` measured peaks.
     fn assert_history_keeps_peak(
         sched: &mut Scheduler,
@@ -5719,12 +5742,7 @@ mod tests {
         let entry = sketch.lookup(key, second).expect("history lookup");
         assert_eq!(entry.current.max_memory_kb, peak_kb);
         assert_eq!(entry.previous.max_memory_kb, peak_kb);
-        let mut records = Vec::new();
-        sched.learned_history(now(second).wall, &mut records);
-        let record = records
-            .iter()
-            .find(|record| record.key == crate::history::resource_key(key))
-            .expect("exported history");
+        let record = history_record(sched, now(second).wall, key);
         let snapshot = crate::sketch::Snapshot::decode(&record.body[9..], 1)
             .expect("unchanged v1 payload codec");
         let exported = &snapshot.entries[0].1;
@@ -6488,8 +6506,7 @@ mod tests {
             FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("large catalog");
         let mut source = make_scheduler(&large, default_policy());
         let (key, second) = seed_memory_history(&mut source, 64);
-        let mut records = Vec::new();
-        source.learned_history(now(second).wall, &mut records);
+        let records = learned_records(&mut source, now(second).wall);
         let small =
             FleetCatalog::try_new(vec![fleet_props("small", 4, None)]).expect("small catalog");
         let mut restored = make_scheduler(&small, default_policy());
@@ -6505,8 +6522,7 @@ mod tests {
     fn history_restored_at_the_estimate_fits_a_larger_advertised_worker() {
         let mut source = make_scheduler(&arm_catalog(128), default_policy());
         let (key, second) = seed_memory_history(&mut source, 100);
-        let mut records = Vec::new();
-        source.learned_history(now(second).wall, &mut records);
+        let records = learned_records(&mut source, now(second).wall);
         // The controller restarts with the 63 GiB estimate before any worker registers.
         let mut restored = make_scheduler(&arm_catalog(63), default_policy());
         restored
@@ -7767,10 +7783,10 @@ mod tests {
         finish_attempt_ok(&mut sched, w, att2, 8, 9);
         assert_eq!(sched.attempts().completed_count(), 2);
 
-        let learned = sched.into_learned();
-        let mut records = Vec::new();
-        learned.snapshot(now(11).wall, &mut records);
-        assert!(!records.is_empty());
+        let mut learned = sched.into_learned();
+        let mut changes = Vec::new();
+        learned.drain_changes(now(11).wall, &mut changes);
+        assert!(!changes.is_empty());
     }
 
     #[test]

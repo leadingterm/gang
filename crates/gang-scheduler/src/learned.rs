@@ -96,12 +96,6 @@ impl Learned {
         self.histories.byte_limit()
     }
 
-    /// Snapshots all live, non-seeded resource and duration records into `into`, clearing `into`
-    /// first (`§5.6`, `§6.1`).
-    pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        self.histories.snapshot(now, into);
-    }
-
     /// Appends and forgets the changes since the previous call or restore (see
     /// [`Histories::drain_changes`]).
     pub fn drain_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
@@ -174,8 +168,15 @@ mod tests {
             Tick::ORIGIN + Duration::from_secs(10),
         );
 
-        let mut records = Vec::new();
-        learned.snapshot(ts(11), &mut records);
+        let mut changes = Vec::new();
+        learned.drain_changes(ts(11), &mut changes);
+        let records: Vec<LearnedHistory> = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect();
         assert_eq!(records.len(), 3);
         assert!(
             records

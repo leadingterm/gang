@@ -2400,8 +2400,7 @@ mod tests {
     #[tokio::test]
     async fn history_preparation_keeps_standby_unready_and_does_not_request_handoff()
     -> gang_testkit::TestResult {
-        use gang_clock::Clock;
-        use gang_spi::{ControllerId, ControllerReady, RecordKind, SchedulerPort};
+        use gang_spi::{ControllerId, ControllerReady, RecordKind};
 
         let (first, _, old) = crate::test_support::plain_parts();
         let (mut second, _, replacement) = crate::test_support::plain_parts();
@@ -2441,12 +2440,7 @@ mod tests {
         assert!(!new_state.ready());
         assert!(!new_state.is_leading());
         assert!(old_state.is_leading());
-        let mut restored = Vec::new();
-        replacement
-            .scheduler
-            .learned_history(old.clock.wall(), &mut restored)
-            .await?;
-        assert_eq!(restored, expected);
+        assert_eq!(replacement.scheduler.learned(), expected);
         old.clock.advance(renew);
         assert!(futures::poll!(first.as_mut()).is_pending());
         assert!(!old_state.is_leading());
@@ -2933,18 +2927,13 @@ mod tests {
         first: std::pin::Pin<&mut impl Future<Output = Result<(), super::ServerError>>>,
     ) -> gang_testkit::TestResult {
         use gang_clock::Clock;
-        use gang_spi::{ExpiringRecordPort, SchedulerPort};
+        use gang_spi::ExpiringRecordPort;
         let persisted = old
             .repository
             .get(&history.key, old.clock.wall())
             .await?
             .ok_or("yield snapshot missing")?;
-        let mut restored = Vec::new();
-        replacement
-            .scheduler
-            .learned_history(old.clock.wall(), &mut restored)
-            .await?;
-        assert_eq!(restored, vec![history.clone()]);
+        assert_eq!(replacement.scheduler.learned(), vec![history.clone()]);
         assert_stopped_term_keeps_snapshot(old, history, persisted.version, release_drain, first)
             .await
     }

@@ -1026,23 +1026,6 @@ impl SchedulerPort for FakeScheduler {
         Ok(NonZeroUsize::MAX)
     }
 
-    async fn learned_history(
-        &self,
-        now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
-    ) -> Result<(), PortError> {
-        into.clear();
-        into.extend(
-            self.state
-                .lock()
-                .history
-                .iter()
-                .filter(|record| record.expires_at > now)
-                .cloned(),
-        );
-        Ok(())
-    }
-
     async fn learned_history_changes(
         &self,
         _now: Timestamp,

@@ -69,10 +69,6 @@ impl HistoryFixture {
             .expected(target, mnemonic, now)
     }
 
-    fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        self.0.lock().snapshot(now, into);
-    }
-
     fn drain_changes(&self, now: Timestamp) -> Vec<LearnedChange> {
         let mut changes = Vec::new();
         self.0.lock().drain_changes(now, &mut changes);
@@ -176,10 +172,15 @@ async fn successor<D: LeaderLeasePort>(
     lease(db, "successor", now, now + 10 * DAY).await
 }
 
-fn snapshot(source: &HistoryFixture, now: u64) -> Vec<LearnedHistory> {
-    let mut records = Vec::new();
-    source.snapshot(at(now), &mut records);
-    records
+/// The histories among `changes`.
+fn puts(changes: &[LearnedChange]) -> Vec<LearnedHistory> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            LearnedChange::Put(record) => Some(record.clone()),
+            LearnedChange::Delete(_) => None,
+        })
+        .collect()
 }
 
 /// Hands `store` what `source` learned since the last call, as the controller does, and writes it.
@@ -279,12 +280,14 @@ pub async fn history_eviction<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -
     let lease = lease(db, "first", START, START + 10 * DAY).await?;
     let first = source(2)?;
     first.record("", "old", 500, at(START));
-    let old = snapshot(&first, START)
+    let learned = first.drain_changes(at(START));
+    let old = puts(&learned)
         .into_iter()
         .find(|r| r.key.kind == RecordKind::DurationHistory)
         .ok_or("eviction fixture has no duration")?;
     let mut writer = store();
-    persist(db, &lease, &mut writer, &first, START).await?;
+    writer.merge(learned)?;
+    writer.flush(db, &lease, at(START)).await?;
     assert!(db.get(&old.key, at(START)).await?.is_some());
     for mnemonic in ["one", "two", "three"] {
         first.record("", mnemonic, 700, at(START + 1000));
@@ -309,10 +312,10 @@ pub async fn history_eviction<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) -
     {
         larger.record("", name, 1000, at(START + 3000 + index as u64));
     }
-    let oldest = snapshot(&larger, START + 4000)
-        .first()
-        .ok_or("capacity fixture has no durations")?
-        .key;
+    let oldest = gang_spi::RecordKey {
+        kind: RecordKind::DurationHistory,
+        id: gang_scheduler::history_id(1, &["cap-old"]),
+    };
     persist(db, &lease, &mut reader, &larger, START + 4000).await?;
     assert!(db.get(&oldest, at(START + 4000)).await?.is_some());
     let lease = successor(db, &lease, START + 5000).await?;
@@ -436,7 +439,7 @@ pub async fn history_incompatible<D: ExpiringRecordPort + LeaderLeasePort>(db: &
         first.observe(&SketchKey::for_attempt(None, None, name), START);
         first.record("", name, 500, at(START));
     }
-    let mut records = snapshot(&first, START);
+    let mut records = puts(&first.drain_changes(at(START)));
     for record in &mut records {
         match record.key.kind {
             RecordKind::ResourceHistory => {
@@ -518,11 +521,13 @@ pub async fn history_resource_eviction<D: ExpiringRecordPort + LeaderLeasePort>(
     let old = SketchKey::for_attempt(Some("old-target"), None, "");
     let new = SketchKey::for_attempt(Some("new-target"), None, "");
     first.observe(&old, START);
-    let records = snapshot(&first, START);
+    let learned = first.drain_changes(at(START));
+    let records = puts(&learned);
     assert_eq!(records.len(), 1);
     let old_head = records[0].key;
     let mut writer = store();
-    persist(db, &lease, &mut writer, &first, START).await?;
+    writer.merge(learned)?;
+    writer.flush(db, &lease, at(START)).await?;
     assert!(db.get(&old_head, at(START)).await?.is_some());
     first.observe(&new, START + 1000);
     assert!(first.lookup_shape(&old, (START + 1000) / 1000).is_none());

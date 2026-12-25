@@ -505,15 +505,6 @@ pub enum ControlMsg {
         /// Reply channel returning the filled drain snapshot or [`HandOffError`].
         reply: oneshot::Sender<Result<ControllerDrain, HandOffError>>,
     },
-    /// Snapshot live learned resource and duration histories into `into`.
-    LearnedHistory {
-        /// Wall-clock reading for expiration filtering.
-        now: Timestamp,
-        /// Caller-owned reusable buffer.
-        into: Vec<LearnedHistory>,
-        /// Reply channel returning the filled buffer.
-        reply: oneshot::Sender<Vec<LearnedHistory>>,
-    },
     /// Drain the changes to the learned resource and duration histories.
     LearnedChanges {
         /// Wall-clock reading for expiration filtering.
@@ -1221,14 +1212,6 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 reply,
             } => {
                 self.handle_refresh_drain(now, public_complete, into, reply);
-            }
-            ControlMsg::LearnedHistory {
-                now: wall,
-                mut into,
-                reply,
-            } => {
-                self.scheduler.learned_history(wall, &mut into);
-                let _ = reply.send(into);
             }
             ControlMsg::LearnedChanges { now: wall, reply } => {
                 let mut changes = Vec::new();
@@ -4430,8 +4413,15 @@ mod tests {
         for _ in 0..policy.actions.headroom.min_backfill_samples.get() {
             durations.record("//test:fill", "Fill", 2_000, now);
         }
-        let mut history = Vec::new();
-        learned.snapshot(now, &mut history);
+        let mut changes = Vec::new();
+        learned.drain_changes(now, &mut changes);
+        let history: Vec<_> = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect();
         actor
             .scheduler
             .restore_learned_history(now, &history)

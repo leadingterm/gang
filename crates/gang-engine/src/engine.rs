@@ -400,19 +400,6 @@ impl Engine {
         self.learned.learned_history_byte_limit()
     }
 
-    /// Snapshots live or post-exit retained learned histories into `into`, reusing its buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if no learned state is live or retained.
-    pub async fn learned_history(
-        &self,
-        now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
-    ) -> Result<(), PortError> {
-        self.learned.learned_history(now, into).await
-    }
-
     /// Replaces `into` with the learned-history changes since the previous call or restore,
     /// from live or post-exit retained state.
     ///
@@ -747,14 +734,6 @@ impl SchedulerPort for Engine {
 
     fn learned_history_byte_limit(&self) -> Result<NonZeroUsize, PortError> {
         Self::learned_history_byte_limit(self)
-    }
-
-    async fn learned_history(
-        &self,
-        now: Timestamp,
-        into: &mut Vec<LearnedHistory>,
-    ) -> Result<(), PortError> {
-        Self::learned_history(self, now, into).await
     }
 
     async fn learned_history_changes(
@@ -1782,10 +1761,10 @@ mod tests {
             engine.learned_history_byte_limit(),
             Err(PortError::Unavailable(_))
         ));
-        let mut records = Vec::new();
+        let mut changes = Vec::new();
         assert!(matches!(
             engine
-                .learned_history(Timestamp::from_unix_millis(1_000), &mut records)
+                .learned_history_changes(Timestamp::from_unix_millis(1_000), &mut changes)
                 .await,
             Err(PortError::Unavailable(_))
         ));
@@ -2365,8 +2344,17 @@ mod tests {
             byte_limit_during_serve
         );
         let now = SystemClock::new().wall();
-        let mut history = Vec::new();
-        controller_engine.learned_history(now, &mut history).await?;
+        let mut changes = Vec::new();
+        controller_engine
+            .learned_history_changes(now, &mut changes)
+            .await?;
+        let history: Vec<LearnedHistory> = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect();
         assert!(
             !history.is_empty(),
             "retained learned history must survive controller exit"

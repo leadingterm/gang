@@ -413,43 +413,16 @@ impl ActionDurations {
         })
     }
 
-    /// Appends live duration records into `into`, oldest (`LRU`) first.
-    pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
-        let window_ms = self.half_window_ms * 2;
-        for (key, entry) in self.entries.iter_rev() {
-            let expires = entry.last_seen_ms.saturating_add(window_ms);
-            let mut settled = entry.clone();
-            settled.settle(now.as_unix_millis() / self.half_window_ms);
-            if expires <= now.as_unix_millis() || settled.expected().is_none() {
-                continue;
-            }
-            let body = encode_stored_duration(DURATION_GENERATION, window_ms, key, entry);
-            into.push(LearnedHistory {
-                key: key.record_key(),
-                body,
-                expires_at: Timestamp::from_unix_millis(expires),
-            });
-        }
-    }
-
     /// Appends the change of every key whose persisted record is stale, and forgets them: the
-    /// live record of a resident key, or the deletion of one that was evicted or expired.
+    /// live record of a resident key, or the deletion of one that was evicted. An entry that
+    /// merely expires in memory is not a change; its record expires by itself.
     pub fn drain_changes(&mut self, now: Timestamp, into: &mut Vec<LearnedChange>) {
-        let window_ms = self.half_window_ms * 2;
         for key in self.changed.drain() {
-            let live = self.entries.peek(&key).and_then(|entry| {
-                let expires = entry.last_seen_ms.saturating_add(window_ms);
-                let mut settled = entry.clone();
-                settled.settle(now.as_unix_millis() / self.half_window_ms);
-                (expires > now.as_unix_millis() && settled.expected().is_some()).then(|| {
-                    LearnedHistory {
-                        key: key.record_key(),
-                        body: encode_stored_duration(DURATION_GENERATION, window_ms, &key, entry),
-                        expires_at: Timestamp::from_unix_millis(expires),
-                    }
-                })
-            });
-            into.push(live.map_or_else(
+            let record = self
+                .entries
+                .peek(&key)
+                .and_then(|entry| duration_record(self.half_window_ms, now, &key, entry));
+            into.push(record.map_or_else(
                 || LearnedChange::Delete(key.record_key()),
                 LearnedChange::Put,
             ));
@@ -491,6 +464,28 @@ impl ActionDurations {
             }
         }
     }
+}
+
+/// The persisted record of a duration entry, or `None` when it has expired at `now` or holds
+/// no completed sample once settled to `now`.
+fn duration_record(
+    half_window_ms: u64,
+    now: Timestamp,
+    key: &Key,
+    entry: &Entry,
+) -> Option<LearnedHistory> {
+    let window_ms = half_window_ms * 2;
+    let expires = entry.last_seen_ms.saturating_add(window_ms);
+    let mut settled = entry.clone();
+    settled.settle(now.as_unix_millis() / half_window_ms);
+    if expires <= now.as_unix_millis() || settled.expected().is_none() {
+        return None;
+    }
+    Some(LearnedHistory {
+        key: key.record_key(),
+        body: encode_stored_duration(DURATION_GENERATION, window_ms, key, entry),
+        expires_at: Timestamp::from_unix_millis(expires),
+    })
 }
 
 struct StoredDuration {
@@ -953,6 +948,22 @@ impl JsonParser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The records `source` holds, as the first drain hands them over, oldest first and a target
+    /// before its mnemonic when they are as old.
+    fn dump(source: &mut ActionDurations, now: Timestamp) -> Vec<LearnedHistory> {
+        let mut changes = Vec::new();
+        source.drain_changes(now, &mut changes);
+        let mut records: Vec<_> = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                LearnedChange::Put(record) => Some(record),
+                LearnedChange::Delete(_) => None,
+            })
+            .collect();
+        records.sort_by_key(|record| (record.expires_at, std::cmp::Reverse(record.body.len())));
+        records
+    }
     use std::collections::hash_map::DefaultHasher;
 
     const HALF_DAY: u64 = 43_200_000;
@@ -1061,8 +1072,7 @@ mod tests {
     fn legacy_mean_and_optional_percentile_round_trip() {
         let mut source = history(4);
         source.record("a", "m", 42, at(1));
-        let mut records = Vec::new();
-        source.snapshot(at(2), &mut records);
+        let mut records = dump(&mut source, at(2));
         let mut restored = history(4);
         restored.restore(at(2), &records);
         assert_eq!(
@@ -1107,8 +1117,7 @@ mod tests {
     fn optional_histogram_rejects_excess_counts() {
         let mut source = history(2);
         source.record("", "m", 0, at(1));
-        let mut records = Vec::new();
-        source.snapshot(at(2), &mut records);
+        let records = dump(&mut source, at(2));
         let body = std::str::from_utf8(&records[0].body).expect("utf8");
         let excess = body.replacen("\"histogram\":[1,", "\"histogram\":[2,", 1);
         let missing = body.replacen("\"histogram\":[1,", "\"unknown\":[1,", 1);
@@ -1127,11 +1136,8 @@ mod tests {
         let mut source = history(2);
         source.record("", "old", 10, at(1));
         source.record("", "new", 20, at(2));
-        let mut records = Vec::new();
-        source.snapshot(at(3), &mut records);
-        let mut later = Vec::new();
-        source.snapshot(at(4), &mut later);
-        assert_eq!(records, later);
+        let records = dump(&mut source, at(3));
+        assert!(dump(&mut source, at(4)).is_empty(), "handed over once");
 
         let mut restored = history(1);
         let mut reverse_order = records.clone();
@@ -1163,8 +1169,7 @@ mod tests {
     fn duration_records_restore_only_at_the_duration_generation() {
         let mut h = history(4);
         h.record("//pkg:a", "Rust", 42, at(1_000));
-        let mut records = Vec::new();
-        h.snapshot(at(2_000), &mut records);
+        let records = dump(&mut h, at(2_000));
         assert!(!records.is_empty());
         let restored_with = |generation: u32| {
             let mut regenerated = records.clone();
@@ -1191,8 +1196,7 @@ mod tests {
         let target = "//pkg:a\"b\\c\n\t\x01é";
         let mnemonic = "Rust/c\r";
         h.record(target, mnemonic, 42, at(1_000));
-        let mut records = Vec::new();
-        h.snapshot(at(2_000), &mut records);
+        let mut records = dump(&mut h, at(2_000));
         assert_eq!(records.len(), 2);
         for record in &mut records {
             let mut stored = decode_stored_duration(&record.body).expect("valid snapshot");

@@ -13,7 +13,7 @@ use gang_scheduler::{
     AttemptUsage, CancelCause, Census, CompletionStatus, Learned, LiveUsage, OperationUpdate,
     SketchKey, Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
 };
-use gang_spi::{LearnedHistory, ReplacementReason, SchedulerSnapshot};
+use gang_spi::{LearnedChange, LearnedHistory, ReplacementReason, SchedulerSnapshot};
 use gang_types::{Bytes, FleetActionPolicy, InstanceId, Isa, Mnemonic, NonZeroBytes, TargetLabel};
 use support::{Sim, multi_fleet_catalog, sim_policy, simple_request};
 
@@ -372,10 +372,17 @@ fn term_boundary_learned_preservation_across_scheduler_terms() {
     record_term1_sample(&mut sim1, w1, target.clone(), mnemonic.clone());
 
     let snapshot_wall = sim1.now().wall;
-    let learned1 = sim1.scheduler.into_learned();
+    let mut learned1 = sim1.scheduler.into_learned();
     let byte_limit = learned1.byte_limit().get();
-    let mut records: Vec<LearnedHistory> = Vec::new();
-    learned1.snapshot(snapshot_wall, &mut records);
+    let mut changes = Vec::new();
+    learned1.drain_changes(snapshot_wall, &mut changes);
+    let records: Vec<LearnedHistory> = changes
+        .into_iter()
+        .filter_map(|change| match change {
+            LearnedChange::Put(record) => Some(record),
+            LearnedChange::Delete(_) => None,
+        })
+        .collect();
     assert!(!records.is_empty());
     assert!(records.iter().all(|r| r.body.len() <= byte_limit));
 
