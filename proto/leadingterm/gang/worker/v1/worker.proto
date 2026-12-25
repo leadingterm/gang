@@ -152,11 +152,19 @@ message InputFetchStats {
   uint64 relayed_blobs = 7;
   // Logical size of the relayed reads.
   uint64 relayed_bytes = 8;
-  // Levels of the input directory tree the attempt had to fetch blobs for. A level is read after
-  // the one above it, so each costs at least one round trip.
+  // Levels of the input directory tree that had to wait for at least one non-disk fetch. A level
+  // is read after the one above it, so each costs at least one round trip.
   uint64 tree_levels = 9;
   // Time the attempt waited for those levels, in microseconds.
   uint64 tree_wait_micros = 10;
+  // Input directories served from the worker's in-memory directory cache.
+  uint64 dir_cache_hits = 11;
+  // Input directories served from local disk CAS (or coalesced local reuse).
+  uint64 dir_disk_hits = 12;
+  // Input directories served from the controller's small-blob cache through the relay.
+  uint64 dir_relayed = 13;
+  // Input directories served directly from the slow store (including overtaken reads).
+  uint64 dir_s3 = 14;
 }
 
 // Periodic worker liveness message carrying cache statistics and memory capacity.

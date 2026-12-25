@@ -49,6 +49,7 @@ pub use scratch::{
 pub use small_blobs::{SmallBlobCache, SmallBlobEvent};
 pub use stats::CasStats;
 pub use tiered::{
-    FetchOutcome, OwnedInput, RELAYED_READS_PER_ATTEMPT, ReadStats, SharedPortError, Tiered,
+    FetchOutcome, OwnedInput, RELAYED_READS_PER_ATTEMPT, ReadSource, ReadStats, SharedPortError,
+    Tiered,
 };
 pub use trees::{DownloadWindow, EvictedTree, TreeCache, TreeCacheConfig, TreeLease};
