@@ -15,7 +15,8 @@ use gang_engine::{Engine, EngineConfig};
 use gang_os::cgroup::MemoryLimitError;
 use gang_server::{
     DeviceSettings, HandshakeSettings, Listeners, LoginSettings, Parts, Provider, Providers,
-    PublicEndpoint, RequestLimits, Server, ServerSettings, TlsSettings, TransportSettings,
+    PublicEndpoint, RequestLimits, RuntimeRole, Server, ServerSettings, TlsSettings,
+    TransportSettings, watch_runtime_delay,
 };
 use gang_spi::{ControllerId, ControllerReady, LoginClient, PluginContext};
 use gang_types::announcement::{Announcement, ListenerRole};
@@ -80,6 +81,11 @@ pub(crate) fn run(config: &Path, out: &Output) -> Result<ExitCode> {
         let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let timeout = loaded.config.server.stop_timeout.get();
         let (control, data) = build_runtimes(cpus, loaded.config.server.control_plane_threads)?;
+        control.spawn(watch_runtime_delay(
+            SystemClock::new(),
+            RuntimeRole::Control,
+        ));
+        data.spawn(watch_runtime_delay(SystemClock::new(), RuntimeRole::Data));
         let result = control.block_on(serve(loaded, out, data.handle().clone()));
         data.shutdown_timeout(timeout);
         control.shutdown_timeout(timeout);

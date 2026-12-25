@@ -1339,6 +1339,7 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.control.worker.identity_mismatches` | Counter | Count | `reason` | Invalid certificate instance proof during registration (`register`) or identity disagreement with authoritative fleet inventory (`provider`). |
 | `gang.leadership.renewal_misses` | Counter | Count | `reason` | Renewal intervals exhausted without renewing the lease, after bounded retries. |
 | `gang.leadership.renewal_miss_streak` | Gauge | Count | — | Consecutive missed renewal intervals; resets on renewal or when a new term starts. |
+| `gang.runtime.delay` | Histogram | Seconds | `kind` | How late the `control` or `data` runtime woke a timer due every 10 ms; after a late wake-up the next is due 10 ms from then. Lateness counts from the due time, so a reading is at most 10 ms short of the stall that caused it, never over it, and a stall shorter than 10 ms can go unseen. Its maximum over a collection is therefore the longest time one task held a thread of that runtime without awaiting, to within 10 ms. A runtime of several threads shows a stall only while no other thread takes the timer; the default sizing gives each runtime one thread on 2 and 3 vCPUs. Bounds: 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5 and 5 s. |
 
 Dimensions are an allowlist of bounded label keys declared once in the exporter: `action`,
 `class`, `fleet`, `helper`, `kind`, `outcome`, `reason`, `resource`, `result`, `role`, and
@@ -1361,8 +1362,8 @@ percentiles of the individual observations; for `gang.scheduler.queue.wait` the 
 resolves to the bounds listed in its row.
 
 In **CloudWatch → Metrics → Gang/&lt;deployment&gt;**, choose the metric's exact dimension set.
-Use **Sum** for counters, **Maximum** for peak and headroom gauges, and **p95** or **p99**
-for latency histograms. Select the deployment's [log groups](#84-nixos-images) in Logs
+Use **Sum** for counters, **Maximum** for peak and headroom gauges and for
+`gang.runtime.delay`, and **p95** or **p99** for latency histograms. Select the deployment's [log groups](#84-nixos-images) in Logs
 Insights to query the source records. For example:
 
 ```text
