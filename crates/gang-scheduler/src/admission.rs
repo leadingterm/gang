@@ -203,15 +203,10 @@ pub fn admit_action(
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> Result<AdmissionOutcome, AdmissionError> {
-    let AdmissionContext {
-        actions,
-        capacity,
-        workers,
-    } = *context;
-    let catalog = capacity.current();
-    let (validated, environment) = validated_request(&request, catalog, Servable::new(workers))
-        .map_err(AdmissionError::Refused)?;
-
+    let catalog = context.capacity.current();
+    let (validated, environment) =
+        validated_request(&request, catalog, Servable::new(context.workers))
+            .map_err(AdmissionError::Refused)?;
     let gate_audit = qos::gate_audit(request.source, request.priority);
     let history = HistoryKeys::for_request(
         request.target.as_ref().map(TargetLabel::as_str),
@@ -223,17 +218,22 @@ pub fn admit_action(
         &history,
         history.key().map_or_else(LiveUsage::default, live),
         now.wall.as_unix_millis() / 1000,
-        &actions.cold_start,
+        &context.actions.cold_start,
         LearnedBounds::for_candidates(catalog, &validated),
     );
-
     let matching = catalog.accepting(|key| validated.selectors.get(key).map(String::as_str));
-    let admitted = admitted_fleets(catalog, matching, validated.floors, &environment, workers);
+    let admitted = admitted_fleets(
+        catalog,
+        matching,
+        validated.floors,
+        &environment,
+        context.workers,
+    );
     let candidates = fleets_holding(
         catalog,
         admitted,
         learned.memory_demand,
-        capacity.memory_observed(),
+        context.capacity.memory_observed(),
     );
 
     let fit = fit_reservation(
@@ -242,8 +242,9 @@ pub fn admit_action(
         &validated.selectors,
         validated.floors,
         learned.resources,
-        actions.memory.min_reservation,
-        actions.disk.min_reservation,
+        learned.cpu_demand,
+        context.actions.memory.min_reservation,
+        context.actions.disk.min_reservation,
     )
     .map_err(AdmissionError::Refused)?;
 
@@ -273,6 +274,7 @@ pub fn admit_action(
             priority: request.priority,
             has_explicit_cpu_floor: validated.floors.cpu_millicores.is_some(),
             reservation: fit.reservation,
+            expected_cpu_millicores: fit.expected_cpu_millicores,
             learned_reservation: fit.learned_reservation,
             initial_watchers: request.initial_watchers,
         },
@@ -280,6 +282,14 @@ pub fn admit_action(
         queue,
     );
 
+    admission_outcome(outcome, gate_audit, profile)
+}
+
+fn admission_outcome(
+    outcome: AdmitOutcome,
+    gate_audit: Option<GateAudit>,
+    profile: ActionProfile,
+) -> Result<AdmissionOutcome, AdmissionError> {
     match outcome {
         AdmitOutcome::Inserted {
             key,

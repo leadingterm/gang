@@ -83,6 +83,18 @@ pub enum DeclineReason {
     CpuPressure,
 }
 
+impl DeclineReason {
+    /// The reason as a log label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DiskShortage => "disk_shortage",
+            Self::Draining => "draining",
+            Self::CpuPressure => "cpu_pressure",
+        }
+    }
+}
+
 /// Directive to send `Kill` to a worker for a specific attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KillDirective {
@@ -874,6 +886,14 @@ impl Attempts {
     #[must_use]
     pub fn lookup_id(&self, id: &AttemptId) -> Option<AttemptKey> {
         self.by_id.get(id).copied()
+    }
+
+    /// The assignment sequence `attempt` was dispatched with on `worker`, which names it in the
+    /// worker's CPU accounting; `None` for an unknown attempt or one of another worker.
+    #[must_use]
+    pub(crate) fn assign_seq_on(&self, id: &AttemptId, worker: WorkerKey) -> Option<u64> {
+        let attempt = self.get(self.lookup_id(id)?)?;
+        (attempt.worker == worker).then_some(attempt.cpu_reservation.assign_seq)
     }
 
     /// Returns the active (`Offered` or `Running`) attempt for `op`, if any.
@@ -2219,6 +2239,7 @@ mod tests {
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation,
+                expected_cpu_millicores: reservation.cpu_millicores,
                 learned_reservation: None,
                 initial_watchers: 1,
             },
@@ -3918,6 +3939,7 @@ mod tests {
                         priority: 200,
                         has_explicit_cpu_floor: false,
                         reservation: res,
+                        expected_cpu_millicores: res.cpu_millicores,
                         learned_reservation: None,
                         initial_watchers: 1,
                     },

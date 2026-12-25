@@ -256,6 +256,7 @@ fn golden_v6_records_decode_reencode_byte_for_byte_and_match_live_replay() {
             .shape(&target_entry, LiveUsage::default()),
         Shaped {
             cpu_count: Some(653),
+            cpu_demand: Some(544),
             memory_kb: 48_002,
             memory_demand: MemoryDemand { kb: 40_001 },
             disk_kb: 2_458,

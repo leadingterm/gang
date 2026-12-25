@@ -113,14 +113,14 @@ pub use worker_runner::{
     start_orphan_reaper,
 };
 pub use worker_sampling::{
-    AttemptCgroupSample, AttemptRegistration, AttemptUsage, CpuPoolSample, GraveyardPending,
-    KillTrigger, KillWaiter, MemoryPoolSample, SampleProbe, SamplingConfig, SamplingRegistry,
-    SystemProbe, TrackedAttemptGuard, WorkerSampler, kill_channel, parse_cgroup_u64,
-    parse_cpu_stat_usage, parse_memory_events_oom_kills, read_cgroup_sample,
-    read_cgroup_side_channel, read_memory_pool_sample,
+    AttemptCgroupSample, AttemptRegistration, AttemptUsage, CpuHostSample, CpuPoolSample,
+    GraveyardPending, KillTrigger, KillWaiter, MemoryPoolSample, SampleProbe, SamplingConfig,
+    SamplingRegistry, SystemProbe, TrackedAttemptGuard, WorkerSampler, kill_channel,
+    parse_cgroup_u64, parse_cpu_stat_usage, parse_memory_events_oom_kills, parse_proc_stat_cpu,
+    read_cgroup_sample, read_cgroup_side_channel, read_memory_pool_sample,
 };
 pub use worker_service::{
-    DEFAULT_REGISTRATION_TIMEOUT, DEFAULT_WORKER_KEEPALIVE_INTERVAL, WorkerGrpcService,
+    DEFAULT_REGISTRATION_TIMEOUT, DEFAULT_WORKER_KEEPALIVE_INTERVAL, LoadReport, WorkerGrpcService,
     WorkerServiceConfig, cache_stats_from_proto, worker_load,
 };
 pub use worker_session::{

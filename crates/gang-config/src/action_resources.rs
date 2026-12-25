@@ -91,7 +91,8 @@ impl std::error::Error for EscalationError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct CpuTuning {
-    /// Percentage of physical CPU withheld as headroom. Default: 15.
+    /// Percentage of physical CPU kept free of expected use: the margin for the bursts a mean
+    /// does not show. Default: 15.
     #[worker_reads(worker)]
     pub headroom_percent: u8,
     /// Utilization percentage that latches saturation. Default: 85.
@@ -106,9 +107,6 @@ pub struct CpuTuning {
     /// PSI percentage at which saturation can clear. Default: 5.
     #[worker_reads(worker)]
     pub clear_psi_percent: Percent,
-    /// Time constant for decreasing observed CPU. Default: 25 seconds.
-    #[worker_reads(worker)]
-    pub decay_window: NonZeroDuration,
     /// CPU sampling interval. Default: 1 second.
     #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
@@ -139,7 +137,6 @@ impl Default for CpuTuning {
             clear_utilization_percent: Percent::from_percent(75),
             saturate_psi_percent: Percent::from_percent(10),
             clear_psi_percent: Percent::from_percent(5),
-            decay_window: NonZeroDuration::from_secs(25),
             sample_interval: NonZeroDuration::from_secs(1),
             inflight_report_delta_percent: Percent::from_percent(25),
             max_reclaimed_cpu_ratio: NonZeroU32::MIN.saturating_add(3),
@@ -320,7 +317,6 @@ mod tests {
             [
                 "cpu.clear_psi_percent",
                 "cpu.clear_utilization_percent",
-                "cpu.decay_window",
                 "cpu.headroom_percent",
                 "cpu.inflight_report_delta_percent",
                 "cpu.sample_interval",

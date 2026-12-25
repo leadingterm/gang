@@ -332,7 +332,7 @@ impl ::prost::Name for KeepAlive {
     }
 }
 /// Worker-wide CPU load derived from consecutive samples.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WorkerLoad {
     /// Smoothed CPU use in millicores.
     #[prost(uint64, tag = "1")]
@@ -349,7 +349,8 @@ pub struct WorkerLoad {
     /// Monotonic sequence of this CPU sample.
     #[prost(uint64, tag = "5")]
     pub sample_seq: u64,
-    /// Highest assignment admitted before the sampling interval began.
+    /// Highest assignment admitted before the sampling interval began. Controllers before v0.4.18
+    /// read it; later ones ignore it.
     #[prost(uint64, tag = "6")]
     pub observed_assign_seq: u64,
     /// Smoothed CPU use by active attempts whose CPU reservations are not protected.
@@ -361,6 +362,10 @@ pub struct WorkerLoad {
     /// Admission facts after discounting background CPU use, if supported.
     #[prost(message, optional, tag = "9")]
     pub interactive_cpu: ::core::option::Option<TierCpuLoad>,
+    /// What the worker's attempts and the host outside them used, from the same samples as the rest of
+    /// this report. Absent from workers that predate it.
+    #[prost(message, optional, tag = "10")]
+    pub attempt_cpu: ::core::option::Option<AttemptCpuReport>,
 }
 impl ::prost::Name for WorkerLoad {
     const NAME: &'static str = "WorkerLoad";
@@ -370,6 +375,51 @@ impl ::prost::Name for WorkerLoad {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "type.googleapis.com/leadingterm.gang.worker.v1.WorkerLoad".into()
+    }
+}
+/// CPU use by attempt, and by nothing.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AttemptCpuReport {
+    /// Every running attempt that has been sampled for five intervals. An attempt not listed has
+    /// fewer samples and counts what the controller expects of it.
+    #[prost(message, repeated, tag = "1")]
+    pub attempts: ::prost::alloc::vec::Vec<AttemptCpu>,
+    /// Host CPU in millicores that belongs to no attempt: the host's use over the last five
+    /// intervals less the action pool's and less the core set aside for the daemon, never below zero.
+    #[prost(uint64, tag = "2")]
+    pub unattributed_cpu_millicores: u64,
+}
+impl ::prost::Name for AttemptCpuReport {
+    const NAME: &'static str = "AttemptCpuReport";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.AttemptCpuReport".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.AttemptCpuReport".into()
+    }
+}
+/// What one running attempt used over its last five CPU samples.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AttemptCpu {
+    /// Attempt identifier.
+    #[prost(string, tag = "1")]
+    pub attempt: ::prost::alloc::string::String,
+    /// Mean use in millicores over the last five samples.
+    #[prost(uint64, tag = "2")]
+    pub millicores: u64,
+    /// Whether co-residents are denying the attempt its reserved share, which makes the mean too low.
+    #[prost(bool, tag = "3")]
+    pub starved: bool,
+}
+impl ::prost::Name for AttemptCpu {
+    const NAME: &'static str = "AttemptCpu";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.AttemptCpu".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.AttemptCpu".into()
     }
 }
 /// CPU admission facts for one priority tier.

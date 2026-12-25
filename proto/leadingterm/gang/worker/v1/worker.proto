@@ -187,7 +187,8 @@ message WorkerLoad {
   uint64 reclaimable_cpu_millicores = 4;
   // Monotonic sequence of this CPU sample.
   uint64 sample_seq = 5;
-  // Highest assignment admitted before the sampling interval began.
+  // Highest assignment admitted before the sampling interval began. Controllers before v0.4.18
+  // read it; later ones ignore it.
   uint64 observed_assign_seq = 6;
   // Smoothed CPU use by active attempts whose CPU reservations are not protected.
   uint64 non_guaranteed_observed_cpu_millicores = 7;
@@ -195,6 +196,29 @@ message WorkerLoad {
   TierCpuLoad gate_cpu = 8;
   // Admission facts after discounting background CPU use, if supported.
   TierCpuLoad interactive_cpu = 9;
+  // What the worker's attempts and the host outside them used, from the same samples as the rest of
+  // this report. Absent from workers that predate it.
+  AttemptCpuReport attempt_cpu = 10;
+}
+
+// CPU use by attempt, and by nothing.
+message AttemptCpuReport {
+  // Every running attempt that has been sampled for five intervals. An attempt not listed has
+  // fewer samples and counts what the controller expects of it.
+  repeated AttemptCpu attempts = 1;
+  // Host CPU in millicores that belongs to no attempt: the host's use over the last five
+  // intervals less the action pool's and less the core set aside for the daemon, never below zero.
+  uint64 unattributed_cpu_millicores = 2;
+}
+
+// What one running attempt used over its last five CPU samples.
+message AttemptCpu {
+  // Attempt identifier.
+  string attempt = 1;
+  // Mean use in millicores over the last five samples.
+  uint64 millicores = 2;
+  // Whether co-residents are denying the attempt its reserved share, which makes the mean too low.
+  bool starved = 3;
 }
 
 // CPU admission facts for one priority tier.

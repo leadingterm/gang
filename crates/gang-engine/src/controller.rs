@@ -3348,6 +3348,10 @@ mod tests {
         let requeued = logged("rq", "requeued");
         assert_eq!(requeued.len(), 2, "{requeued:?}");
         assert!(requeued.iter().all(|line| line["cause"] == "worker_loss"));
+        assert!(
+            requeued.iter().all(|line| !line.contains_key("reason")),
+            "only a decline has a reason: {requeued:?}"
+        );
         let operations: std::collections::BTreeSet<_> = requeued
             .iter()
             .map(|line| line["operation"].clone())
@@ -3356,6 +3360,48 @@ mod tests {
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_decline_logs_why_the_worker_refused() {
+        for (reason, label) in [
+            (gang_scheduler::DeclineReason::CpuPressure, "cpu_pressure"),
+            (gang_scheduler::DeclineReason::DiskShortage, "disk_shortage"),
+            (gang_scheduler::DeclineReason::Draining, "draining"),
+        ] {
+            let (handle, task, _clock) = controller_with_clock();
+            let subject = format!("dc-{label}");
+            let mut worker = handle
+                .register_worker(worker_reg(&format!("i-{subject}"), 9))
+                .await
+                .expect("register");
+            let _watch = handle
+                .execute(execute_from_client(
+                    &subject,
+                    &format!("operations/{subject}"),
+                    subject.as_bytes(),
+                    250,
+                ))
+                .await
+                .expect("execute");
+            let assign = next_assign(&mut worker).await;
+            handle
+                .worker_event(
+                    worker.key,
+                    WorkerEvent::Decline {
+                        attempt_id: assign.attempt.parse().expect("id"),
+                        reason,
+                    },
+                )
+                .await
+                .expect("decline");
+            sync(&handle).await;
+            let requeued = only_line(&subject, "requeued");
+            assert_eq!(requeued["cause"], "decline", "{requeued:?}");
+            assert_eq!(requeued["reason"], label, "{requeued:?}");
+            handle.shutdown().await.expect("shutdown");
+            task.await.expect("actor joined");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

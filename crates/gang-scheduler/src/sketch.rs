@@ -1038,6 +1038,10 @@ pub struct LiveUsage {
 pub struct Shaped {
     /// CPU reservation in millicores, or `None` when no natural exit has measured CPU.
     pub cpu_count: Option<u64>,
+    /// What the key's attempts use, which `cpu_count` is shaped from: the measured percentile
+    /// before reservation headroom and size classes, floored at the minimum reservation. `None`
+    /// exactly when `cpu_count` is.
+    pub cpu_demand: Option<u64>,
     /// Memory reservation in `KiB`.
     pub memory_kb: u64,
     /// Measured memory demand before reservation headroom.
@@ -2170,8 +2174,12 @@ fn shape(policy: &Policy, entry: &Entry, live: LiveUsage) -> Shaped {
             disk_kb = found.disk_kb;
         }
     }
+    let cpu_demand = completed_cpu
+        .or((live_cpu > 0).then_some(live_cpu))
+        .map(|demand| demand.max(policy.min_cpu_millicores.get()));
     Shaped {
         cpu_count: (policy.reserve_cpu && cpu > 0).then_some(cpu),
+        cpu_demand: cpu_demand.filter(|_| policy.reserve_cpu && cpu > 0),
         memory_kb: if policy.reserve_memory { memory_kb } else { 0 },
         memory_demand: if policy.reserve_memory {
             measured_demand

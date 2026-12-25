@@ -393,6 +393,7 @@ fn exercise_disk_shortage_decline(
             cache: None,
             memory_capacity: None,
             load: None,
+            attempt_cpu: None,
             inflight: Vec::new(),
         },
         "clear_disk_hold",

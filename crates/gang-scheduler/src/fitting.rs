@@ -79,6 +79,9 @@ pub struct FittedPlan {
     pub cpu_before_memory_fit: u64,
     /// Pre-fit learned reservation exposed when `desired` CPU or memory exceeded `reservation`.
     pub learned_reservation: Option<ActionResources>,
+    /// The CPU the attempt is expected to use, in millicores: the learned demand, never above the
+    /// reservation, and the reservation itself when nothing has measured the action.
+    pub expected_cpu_millicores: u64,
 }
 
 /// A learned or cold-start reservation with the measured memory demand it was shaped from.
@@ -86,6 +89,8 @@ pub struct FittedPlan {
 pub(crate) struct LearnedReservation {
     /// Reservation before fitting: measured demand plus headroom, or cold-start defaults.
     pub(crate) resources: ActionResources,
+    /// The CPU the key's attempts use, before headroom; `None` while nothing has measured it.
+    pub(crate) cpu_demand: Option<u64>,
     /// Measured memory demand before headroom; zero when unmeasured.
     pub(crate) memory_demand: MemoryDemand,
 }
@@ -422,6 +427,7 @@ pub(crate) fn lookup_history_keys(
     bounds: LearnedBounds,
 ) -> LearnedReservation {
     let mut cpu = None;
+    let mut cpu_demand = None;
     let mut memory_kb = 0;
     let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
@@ -437,6 +443,7 @@ pub(crate) fn lookup_history_keys(
         let shaped = sketch.shape(&entry, live);
         if cpu.is_none() {
             cpu = shaped.cpu_count;
+            cpu_demand = shaped.cpu_demand;
         }
         if memory_kb == 0 {
             memory_kb = shaped
@@ -457,9 +464,11 @@ pub(crate) fn lookup_history_keys(
         cpu = sketch
             .sibling_cpu(target, mnemonic, now_s)
             .map(|cpu| cpu.min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX)));
+        cpu_demand = cpu;
     }
     LearnedReservation {
         resources: with_cold_defaults((cpu, memory_kb, disk_kb), cold_start, bounds.floors),
+        cpu_demand,
         memory_demand,
     }
 }
@@ -512,12 +521,14 @@ pub(crate) fn with_cold_defaults(
 /// # Errors
 ///
 /// Returns [`Refusal`] if no fleet in `admitted` satisfies `floors` under `catalog`.
+#[allow(clippy::too_many_arguments)]
 pub fn fit_reservation(
     catalog: &FleetCatalog,
     admitted: FleetSet,
     selectors: &BTreeMap<String, String>,
     floors: ClientFloors,
     learned: ActionResources,
+    learned_cpu_demand: Option<u64>,
     min_memory: MinReservation,
     min_disk: DiskMinReservation,
 ) -> Result<FittedPlan, Refusal> {
@@ -575,12 +586,16 @@ pub fn fit_reservation(
         || desired.memory > reservation.memory)
         .then_some(desired);
 
+    let expected_cpu_millicores = learned_cpu_demand.map_or(reservation.cpu_millicores, |demand| {
+        demand.min(reservation.cpu_millicores)
+    });
     Ok(FittedPlan {
         fleet: fit.fleet,
         reservation,
         desired,
         cpu_before_memory_fit,
         learned_reservation,
+        expected_cpu_millicores,
     })
 }
 
@@ -1436,6 +1451,7 @@ mod tests {
             &BTreeMap::new(),
             ClientFloors::default(),
             known,
+            None,
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1534,6 +1550,7 @@ mod tests {
                 memory: Bytes::gib(40),
                 disk: Bytes::gib(1),
             },
+            None,
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1568,6 +1585,7 @@ mod tests {
                 memory: Bytes::gib(10),
                 disk: Bytes::mib(512), // raised to 1 GiB minimum
             },
+            None,
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1593,6 +1611,7 @@ mod tests {
                 disk_kb: None,
             },
             ActionResources::default(),
+            None,
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )

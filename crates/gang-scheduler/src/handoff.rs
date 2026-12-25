@@ -321,6 +321,7 @@ mod tests {
                 },
                 crate::PriorityTier::Background,
                 false,
+                1_000,
             )
             .expect("assign");
     }

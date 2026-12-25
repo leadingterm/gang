@@ -2670,6 +2670,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
             "requeued",
             "operation queued again",
             cause = cause.as_str(),
+            reason = cause.decline_reason(),
             cpu_millicores = op.reservation.cpu_millicores,
             memory_bytes = op.reservation.memory.get(),
             disk_bytes = op.reservation.disk.get()
@@ -4092,6 +4093,7 @@ mod tests {
                 memory_capacity: None,
                 load,
                 inflight: Vec::new(),
+                attempt_cpu: None,
             },
             completion: None,
         });
@@ -4111,7 +4113,7 @@ mod tests {
             cpu_saturated: false,
             reclaimable_cpu_millicores: 0,
             sample_seq: 1,
-            observed_assign_seq: 0,
+            unattributed_cpu_millicores: 0,
             higher_tier_cpu: higher_tiers
                 .map(|[gate, interactive]| HigherTierCpuLoad::new(tier(gate), tier(interactive))),
         }
@@ -4718,6 +4720,7 @@ mod tests {
                         memory_capacity: None,
                         load: None,
                         inflight: Vec::new(),
+                        attempt_cpu: None,
                     },
                     completion: None,
                 })

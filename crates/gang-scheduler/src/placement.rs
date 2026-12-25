@@ -96,8 +96,9 @@ fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
     if worker.is_cpu_blocked(tier) {
         return Err(Block::CpuSaturation);
     }
-    if op.reservation.cpu_millicores > worker.effective_cpu_free(tier) {
-        return Err(if op.reservation.cpu_millicores <= free.cpu_millicores {
+    let fit_cpu = cpu_to_fit(worker, op);
+    if fit_cpu > worker.effective_cpu_free(tier) {
+        return Err(if fit_cpu <= free.cpu_millicores {
             Block::CpuSaturation
         } else {
             Block::NoFittingWorker
@@ -117,12 +118,9 @@ fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
 pub fn compare_workers(left: &Worker, right: &Worker) -> Ordering {
     let load = |worker: &Worker| {
         let reserved = worker.ledger.reserved().cpu_millicores;
-        worker.live_load.map_or(reserved, |load| {
-            reserved.max(
-                load.observed_cpu_millicores
-                    .saturating_add(worker.dispatched_since_load_cpu),
-            )
-        })
+        worker
+            .used_cpu_millicores(qos::PriorityTier::Background)
+            .map_or(reserved, |used| reserved.max(used))
     };
     crate::ledger::cmp_reserved_cpu_fraction(
         load(left),
@@ -291,6 +289,16 @@ fn allows_held_dispatch(
     fleet: usize,
 ) -> bool {
     queue.allows_dispatch_on_fleet(fleet, entry.priority.0) || !already_held(queue, entry, op)
+}
+
+/// The CPU an operation must find free to start: all of its reservation when the client floored it
+/// or before the worker has reported any load, and what it is expected to use otherwise.
+fn cpu_to_fit(worker: &Worker, op: &Operation) -> u64 {
+    if protects_cpu(op) || worker.live_load.is_none() {
+        op.reservation.cpu_millicores
+    } else {
+        op.expected_cpu_millicores
+    }
 }
 
 fn protects_cpu(op: &Operation) -> bool {
@@ -1068,6 +1076,7 @@ fn commit_operation(
 ) -> Option<PlacedAssignment> {
     let op = operations.get(op_key)?;
     let reservation = op.reservation;
+    let expected_cpu = op.expected_cpu_millicores;
     let priority = op.priority;
     let queued_at = op.queued_at;
     let cpu_weight = op.cpu_weight;
@@ -1085,7 +1094,7 @@ fn commit_operation(
     });
 
     if workers
-        .commit_assignment(worker_key, reservation, tier, guaranteed)
+        .commit_assignment(worker_key, reservation, tier, guaranteed, expected_cpu)
         .is_err()
     {
         return None;
@@ -1612,6 +1621,7 @@ mod tests {
                 memory: Bytes::gib(mem_gib),
                 disk: Bytes::gib(1),
             },
+            expected_cpu_millicores: cpu_millicores,
             learned_reservation: None,
             initial_watchers: 1,
         }
@@ -1669,6 +1679,7 @@ mod tests {
     ) -> OperationKey {
         let new = NewOperation {
             reservation,
+            expected_cpu_millicores: reservation.cpu_millicores,
             ..new_operation(name, candidates, priority, 0, 0)
         };
         admit_new(ops, queue, new)
@@ -3192,7 +3203,13 @@ mod tests {
         };
         for worker in [held, backfill] {
             workers
-                .commit_assignment(worker, occupied, qos::PriorityTier::Background, false)
+                .commit_assignment(
+                    worker,
+                    occupied,
+                    qos::PriorityTier::Background,
+                    false,
+                    occupied.cpu_millicores,
+                )
                 .expect("busy");
         }
         let mut operations = Operations::new();
@@ -3282,7 +3299,13 @@ mod tests {
             };
             for worker in [held, backfill] {
                 workers
-                    .commit_assignment(worker, occupied, qos::PriorityTier::Background, false)
+                    .commit_assignment(
+                        worker,
+                        occupied,
+                        qos::PriorityTier::Background,
+                        false,
+                        occupied.cpu_millicores,
+                    )
                     .expect("busy");
             }
             let mut operations = Operations::new();
@@ -3506,7 +3529,13 @@ mod tests {
         let third = register_worker(&mut fleet.workers, "preferred", "third", 3, 8_000, 8);
         fleet
             .workers
-            .commit_assignment(third, fleet.occupied, qos::PriorityTier::Background, false)
+            .commit_assignment(
+                third,
+                fleet.occupied,
+                qos::PriorityTier::Background,
+                false,
+                fleet.occupied.cpu_millicores,
+            )
             .expect("busy");
         fleet.enqueue("operations/impossible-interactive", 155, 16);
         let interactive = fleet.enqueue("operations/feasible-interactive", 100, 8);
@@ -3626,7 +3655,13 @@ mod tests {
                 disk: Bytes::gib(1),
             };
             workers
-                .commit_assignment(worker, occupied, qos::PriorityTier::Background, false)
+                .commit_assignment(
+                    worker,
+                    occupied,
+                    qos::PriorityTier::Background,
+                    false,
+                    occupied.cpu_millicores,
+                )
                 .expect("busy");
             let mut operations = Operations::new();
             let mut queue = OperationQueue::new(catalog.len()).expect("queue");
@@ -4744,17 +4779,19 @@ mod tests {
             .expect("initial reservation");
         assert!(!initial.guaranteed);
         let quiet = workers.get_mut(worker).expect("worker");
-        let observed_assign_seq = quiet.last_assigned_seq;
-        quiet.accept_load(crate::workers::WorkerLoadSnapshot {
-            non_guaranteed_observed_cpu_millicores: 2_000,
-            observed_cpu_millicores: 2_000,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 4_800,
-            sample_seq: 1,
-            observed_assign_seq,
-            higher_tier_cpu: None,
-        });
+        quiet.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                non_guaranteed_observed_cpu_millicores: 2_000,
+                observed_cpu_millicores: 2_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 4_800,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(initial.assign_seq, 2_000, false)]),
+        );
         assert_eq!(quiet.ledger.free().cpu_millicores, 1_000);
         assert_eq!(
             quiet.effective_cpu_free(qos::PriorityTier::Background),
@@ -4827,10 +4864,13 @@ mod tests {
             cpu_saturated: false,
             reclaimable_cpu_millicores: 4_800,
             sample_seq: 1,
-            observed_assign_seq: placed.assign_seq,
+            unattributed_cpu_millicores: 0,
             higher_tier_cpu: None,
         };
-        workers.get_mut(worker).expect("worker").accept_load(sample);
+        workers
+            .get_mut(worker)
+            .expect("worker")
+            .accept_load(sample, Some(&[(placed.assign_seq, 2_000, false)]));
         assert!(is_eligible(
             workers.get(worker).expect("worker"),
             ops.get(next).expect("op")
@@ -4869,22 +4909,27 @@ mod tests {
         let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let mut idle = Vec::new();
         for (index, cpu, remaining) in [(0, 7_000, 6_800), (1, 6_000, 3_000), (2, 3_000, 0)] {
             let name = format!("operations/gate-{index}");
             let key = admit_op(&mut ops, &mut queue, &name, &[0], 200, cpu, 1);
             let placed = place_operation(key, &mut ops, &mut queue, &mut workers).expect("placed");
             assert!(!placed.guaranteed);
+            idle.push((placed.assign_seq, 0, false));
             let entry = workers.get_mut(worker).expect("worker");
-            entry.accept_load(crate::workers::WorkerLoadSnapshot {
-                observed_cpu_millicores: 0,
-                non_guaranteed_observed_cpu_millicores: 0,
-                cpu_psi_percent: 0,
-                cpu_saturated: false,
-                reclaimable_cpu_millicores: 6_800,
-                sample_seq: index + 1,
-                observed_assign_seq: placed.assign_seq,
-                higher_tier_cpu: None,
-            });
+            entry.accept_load(
+                crate::workers::WorkerLoadSnapshot {
+                    observed_cpu_millicores: 0,
+                    non_guaranteed_observed_cpu_millicores: 0,
+                    cpu_psi_percent: 0,
+                    cpu_saturated: false,
+                    reclaimable_cpu_millicores: 6_800,
+                    sample_seq: index + 1,
+                    unattributed_cpu_millicores: 0,
+                    higher_tier_cpu: None,
+                },
+                Some(&idle),
+            );
             assert_eq!(
                 entry.effective_cpu_free(qos::PriorityTier::Background),
                 remaining
@@ -4922,6 +4967,7 @@ mod tests {
                 placed.reservation,
                 qos::PriorityTier::Background,
                 false,
+                placed.reservation.cpu_millicores,
             )
             .expect("normal");
         assert!(
@@ -4973,49 +5019,267 @@ mod tests {
         assert_eq!(entry.guaranteed_cpu_millicores(), 0);
     }
 
-    #[test]
-    fn delayed_and_duplicate_load_samples_do_not_forget_dispatches() {
-        let cat = two_fleet_catalog();
-        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
-        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
-        let reservation = ActionResources {
-            cpu_millicores: 2_000,
-            memory: Bytes::gib(1),
-            disk: Bytes::gib(1),
-        };
-        let sample = crate::workers::WorkerLoadSnapshot {
+    fn quiet_sample(sample_seq: u64, unattributed: u64) -> crate::workers::WorkerLoadSnapshot {
+        crate::workers::WorkerLoadSnapshot {
             non_guaranteed_observed_cpu_millicores: 0,
             observed_cpu_millicores: 0,
             cpu_psi_percent: 0,
             cpu_saturated: false,
             reclaimable_cpu_millicores: 6_800,
-            sample_seq: 1,
-            observed_assign_seq: 0,
+            sample_seq,
+            unattributed_cpu_millicores: unattributed,
             higher_tier_cpu: None,
+        }
+    }
+
+    fn assign(
+        workers: &mut WorkerRegistry,
+        key: WorkerKey,
+        cpu_millicores: u64,
+        expected: u64,
+        tier: qos::PriorityTier,
+        guaranteed: bool,
+    ) -> u64 {
+        let reservation = ActionResources {
+            cpu_millicores,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
         };
-        workers.get_mut(key).expect("worker").accept_load(sample);
         workers
-            .commit_assignment(key, reservation, qos::PriorityTier::Background, false)
+            .commit_assignment(key, reservation, tier, guaranteed, expected)
             .expect("assignment");
+        workers.get(key).expect("worker").last_assigned_seq
+    }
+
+    #[test]
+    fn an_attempt_counts_what_it_is_expected_to_use_until_it_is_measured() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let background = qos::PriorityTier::Background;
+        let seq = assign(&mut workers, key, 4_000, 2_000, background, false);
         let worker = workers.get_mut(key).expect("worker");
-        let assign_seq = worker.last_assigned_seq;
-        worker.accept_load(crate::workers::WorkerLoadSnapshot {
-            sample_seq: 2,
-            ..sample
-        });
-        assert_eq!(worker.dispatched_since_load_cpu, 2_000);
-        worker.accept_load(crate::workers::WorkerLoadSnapshot {
-            sample_seq: 2,
-            observed_assign_seq: assign_seq,
-            ..sample
-        });
-        assert_eq!(worker.dispatched_since_load_cpu, 2_000);
-        worker.accept_load(crate::workers::WorkerLoadSnapshot {
-            sample_seq: 3,
-            observed_assign_seq: assign_seq,
-            ..sample
-        });
-        assert_eq!(worker.dispatched_since_load_cpu, 0);
+        assert!(worker.accept_load(quiet_sample(1, 500), Some(&[])));
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(2_500),
+            "expected use plus the unattributed"
+        );
+
+        worker.accept_load(quiet_sample(2, 500), Some(&[(seq, 1_200, false)]));
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(1_700),
+            "the measured mean replaces it"
+        );
+
+        worker.accept_load(quiet_sample(3, 500), Some(&[(seq, 1_200, true)]));
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(2_500),
+            "a starved attempt's mean is too low and counts at least what is expected"
+        );
+
+        worker.accept_load(quiet_sample(4, 500), Some(&[]));
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(2_500),
+            "an attempt the report omits counts its expected use"
+        );
+    }
+
+    #[test]
+    fn an_attempt_that_ends_leaves_the_sum_at_once() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let background = qos::PriorityTier::Background;
+        let first = assign(&mut workers, key, 2_000, 1_500, background, false);
+        let second = assign(&mut workers, key, 2_000, 1_000, background, false);
+        let worker = workers.get_mut(key).expect("worker");
+        worker.accept_load(
+            quiet_sample(1, 0),
+            Some(&[(first, 1_800, false), (second, 900, false)]),
+        );
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(2_700)
+        );
+        let reservation = ActionResources {
+            cpu_millicores: 2_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        workers
+            .on_attempt_executed(key, reservation, background, false, first)
+            .expect("executed");
+        assert_eq!(
+            workers
+                .get(key)
+                .expect("worker")
+                .used_cpu_millicores(qos::PriorityTier::Background),
+            Some(900),
+            "no later sample is needed for the ended attempt to stop counting"
+        );
+    }
+
+    #[test]
+    fn a_delayed_or_repeated_load_report_changes_nothing() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let background = qos::PriorityTier::Background;
+        let seq = assign(&mut workers, key, 2_000, 1_500, background, false);
+        let worker = workers.get_mut(key).expect("worker");
+        worker.accept_load(quiet_sample(5, 0), Some(&[(seq, 800, false)]));
+        assert!(!worker.accept_load(quiet_sample(5, 9_000), Some(&[(seq, 9_000, false)])));
+        assert!(!worker.accept_load(quiet_sample(4, 9_000), Some(&[])));
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(800)
+        );
+    }
+
+    #[test]
+    fn guaranteed_attempts_count_their_reservation_or_more_and_lower_tiers_only_until_measured() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let guaranteed = assign(
+            &mut workers,
+            key,
+            3_000,
+            3_000,
+            qos::PriorityTier::Background,
+            true,
+        );
+        let measured_low = assign(
+            &mut workers,
+            key,
+            1_000,
+            800,
+            qos::PriorityTier::Background,
+            false,
+        );
+        let unmeasured_low = assign(
+            &mut workers,
+            key,
+            1_000,
+            700,
+            qos::PriorityTier::Background,
+            false,
+        );
+        let gate = assign(
+            &mut workers,
+            key,
+            1_000,
+            600,
+            qos::PriorityTier::Gate,
+            false,
+        );
+        let worker = workers.get_mut(key).expect("worker");
+        let report = [
+            (guaranteed, 1_000, false),
+            (measured_low, 900, false),
+            (gate, 650, false),
+        ];
+        worker.accept_load(quiet_sample(1, 0), Some(&report));
+        let _ = unmeasured_low;
+        // Gate sees the guaranteed reservation, its own mean and the one lower-tier attempt
+        // nobody measured; the measured lower-tier attempt is the Gate's to take.
+        assert_eq!(
+            worker
+                .used_cpu_millicores(qos::PriorityTier::Gate)
+                .expect("load"),
+            3_000 + 650 + 700
+        );
+        // Background sees everything.
+        assert_eq!(
+            worker
+                .used_cpu_millicores(qos::PriorityTier::Background)
+                .expect("load"),
+            3_000 + 900 + 700 + 650
+        );
+        // A guaranteed attempt that uses more than it reserved counts the excess.
+        worker.accept_load(quiet_sample(2, 0), Some(&[(guaranteed, 4_200, false)]));
+        assert_eq!(
+            worker
+                .used_cpu_millicores(qos::PriorityTier::Gate)
+                .expect("load"),
+            4_200 + 600 + 800 + 700
+        );
+    }
+
+    #[test]
+    fn a_worker_that_does_not_list_its_attempts_counts_its_pool_or_their_expected_use() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let _ = assign(
+            &mut workers,
+            key,
+            2_000,
+            1_500,
+            qos::PriorityTier::Background,
+            false,
+        );
+        let worker = workers.get_mut(key).expect("worker");
+        worker.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 3_000,
+                ..quiet_sample(1, 0)
+            },
+            None,
+        );
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(3_000)
+        );
+        worker.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 400,
+                ..quiet_sample(2, 0)
+            },
+            None,
+        );
+        assert_eq!(
+            worker.used_cpu_millicores(qos::PriorityTier::Background),
+            Some(1_500)
+        );
+    }
+
+    #[test]
+    fn an_action_fits_by_what_it_is_expected_to_use_unless_the_client_floored_it() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let key = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let background = qos::PriorityTier::Background;
+        let seq = assign(&mut workers, key, 6_000, 3_000, background, false);
+        workers
+            .get_mut(key)
+            .expect("worker")
+            .accept_load(quiet_sample(1, 0), Some(&[(seq, 3_000, false)]));
+        let reserve = |workers: &mut WorkerRegistry, cpu_millicores, guaranteed, expected| {
+            let reservation = ActionResources {
+                cpu_millicores,
+                memory: Bytes::gib(1),
+                disk: Bytes::gib(1),
+            };
+            workers.commit_assignment(key, reservation, background, guaranteed, expected)
+        };
+        // 8,000 less 15% headroom and the 3,000 in use leaves 3,800, which the ledger (2,000 free)
+        // would not give a reservation of 5,000, but an action that uses 2,500 of it fits.
+        assert!(
+            reserve(&mut workers, 5_000, true, 2_500).is_err(),
+            "a floor fits whole"
+        );
+        assert!(
+            reserve(&mut workers, 5_000, false, 2_500).is_ok(),
+            "an estimate fits by use"
+        );
+        // Now 5,500 is in use: 1,300 left, so what uses 1,400 no longer fits and what uses 1,300 does.
+        assert!(reserve(&mut workers, 5_000, false, 1_400).is_err());
+        assert!(reserve(&mut workers, 5_000, false, 1_300).is_ok());
     }
 
     #[test]
@@ -5038,16 +5302,19 @@ mod tests {
             let placed =
                 place_operation(existing, &mut ops, &mut queue, &mut workers).expect("placed");
             let entry = workers.get_mut(worker).expect("worker");
-            entry.accept_load(crate::workers::WorkerLoadSnapshot {
-                observed_cpu_millicores: 2_000,
-                non_guaranteed_observed_cpu_millicores: 2_000,
-                cpu_psi_percent: 0,
-                cpu_saturated: false,
-                reclaimable_cpu_millicores: 4_800,
-                sample_seq: 1,
-                observed_assign_seq: placed.assign_seq,
-                higher_tier_cpu: None,
-            });
+            entry.accept_load(
+                crate::workers::WorkerLoadSnapshot {
+                    observed_cpu_millicores: 2_000,
+                    non_guaranteed_observed_cpu_millicores: 2_000,
+                    cpu_psi_percent: 0,
+                    cpu_saturated: false,
+                    reclaimable_cpu_millicores: 4_800,
+                    sample_seq: 1,
+                    unattributed_cpu_millicores: 0,
+                    higher_tier_cpu: None,
+                },
+                Some(&[(placed.assign_seq, 2_000, false)]),
+            );
             assert_eq!(
                 entry.effective_cpu_free(qos::PriorityTier::Background),
                 4_800
@@ -5116,16 +5383,19 @@ mod tests {
         assert!(placed.guaranteed);
         let entry = workers.get_mut(worker).expect("worker");
         assert_eq!(entry.guaranteed_cpu_millicores(), 8_000);
-        entry.accept_load(crate::workers::WorkerLoadSnapshot {
-            non_guaranteed_observed_cpu_millicores: 0,
-            observed_cpu_millicores: 0,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 6_800,
-            sample_seq: 1,
-            observed_assign_seq: placed.assign_seq,
-            higher_tier_cpu: None,
-        });
+        entry.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                non_guaranteed_observed_cpu_millicores: 0,
+                observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 6_800,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            None,
+        );
         let normal = admit_op(
             &mut ops,
             &mut queue,
@@ -5153,8 +5423,15 @@ mod tests {
             ..ActionResources::default()
         };
         workers
-            .commit_assignment(worker, whole, PriorityTier::Background, false)
+            .commit_assignment(
+                worker,
+                whole,
+                PriorityTier::Background,
+                false,
+                whole.cpu_millicores,
+            )
             .expect("background assigned");
+        let background = workers.get(worker).expect("worker").last_assigned_seq;
         let record = workers.get_mut(worker).expect("worker");
         let load = WorkerLoadSnapshot {
             observed_cpu_millicores: 8_000,
@@ -5163,7 +5440,7 @@ mod tests {
             cpu_saturated: true,
             reclaimable_cpu_millicores: 0,
             sample_seq: 1,
-            observed_assign_seq: record.last_assigned_seq,
+            unattributed_cpu_millicores: 0,
             higher_tier_cpu: Some(HigherTierCpuLoad::new(
                 TierCpuLoad {
                     cpu_psi_percent: None,
@@ -5179,20 +5456,37 @@ mod tests {
                 },
             )),
         };
-        assert!(record.accept_load(load));
+        // The Gate may take what the measured background attempt uses.
+        let measured = [(background, 8_000, false)];
+        assert!(record.accept_load(load, Some(&measured)));
         workers
-            .commit_assignment(worker, whole, PriorityTier::Gate, true)
+            .commit_assignment(
+                worker,
+                whole,
+                PriorityTier::Gate,
+                true,
+                whole.cpu_millicores,
+            )
             .expect("gate assigned");
         let record = workers.get_mut(worker).expect("worker");
-        assert!(record.accept_load(WorkerLoadSnapshot {
-            sample_seq: 2,
-            observed_assign_seq: record.last_assigned_seq,
-            ..load
-        }));
+        assert!(record.accept_load(
+            WorkerLoadSnapshot {
+                sample_seq: 2,
+                unattributed_cpu_millicores: 0,
+                ..load
+            },
+            Some(&measured)
+        ));
         assert_eq!(record.effective_cpu_free(PriorityTier::Gate), 0);
         assert!(
             workers
-                .commit_assignment(worker, whole, PriorityTier::Gate, true)
+                .commit_assignment(
+                    worker,
+                    whole,
+                    PriorityTier::Gate,
+                    true,
+                    whole.cpu_millicores
+                )
                 .is_err()
         );
     }
@@ -5215,45 +5509,53 @@ mod tests {
         }
         let entry = workers.get_mut(worker).expect("worker");
         let seq = entry.last_assigned_seq;
-        entry.accept_load(crate::workers::WorkerLoadSnapshot {
-            observed_cpu_millicores: 6_000,
-            non_guaranteed_observed_cpu_millicores: 6_000,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 7_600,
-            sample_seq: 1,
-            observed_assign_seq: seq,
-            higher_tier_cpu: None,
-        });
-        // Only the 2 unreserved physical cores remain; reclamation cannot invade explicit floors.
-        assert_eq!(
-            entry.effective_cpu_free(qos::PriorityTier::Background),
-            2_000
+        entry.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 6_000,
+                non_guaranteed_observed_cpu_millicores: 6_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 7_600,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(seq, 6_000, false)]),
         );
-        entry.accept_load(crate::workers::WorkerLoadSnapshot {
-            observed_cpu_millicores: 8_000,
-            non_guaranteed_observed_cpu_millicores: 8_000,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 5_600,
-            sample_seq: 2,
-            observed_assign_seq: seq,
-            higher_tier_cpu: None,
-        });
+        // The floor counts its 8,000 and the normal attempt its measured 6,000; the headroom (2,400 of
+        // the 16,000) keeps the two unreserved cores free, and reclamation cannot invade the floor.
         assert_eq!(entry.effective_cpu_free(qos::PriorityTier::Background), 0);
-        entry.accept_load(crate::workers::WorkerLoadSnapshot {
-            observed_cpu_millicores: 8_000,
-            non_guaranteed_observed_cpu_millicores: 0,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 5_600,
-            sample_seq: 3,
-            observed_assign_seq: seq,
-            higher_tier_cpu: None,
-        });
+        entry.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 8_000,
+                non_guaranteed_observed_cpu_millicores: 8_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 5_600,
+                sample_seq: 2,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(seq, 8_000, false)]),
+        );
+        assert_eq!(entry.effective_cpu_free(qos::PriorityTier::Background), 0);
+        entry.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 8_000,
+                non_guaranteed_observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 5_600,
+                sample_seq: 3,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(seq, 0, false)]),
+        );
         assert_eq!(
             entry.effective_cpu_free(qos::PriorityTier::Background),
-            5_600
+            5_600,
+            "16,000 less the headroom and the floor's 8,000"
         );
     }
 
@@ -5263,16 +5565,19 @@ mod tests {
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
         let entry = workers.get_mut(worker).expect("worker");
-        entry.accept_load(crate::workers::WorkerLoadSnapshot {
-            observed_cpu_millicores: 200,
-            non_guaranteed_observed_cpu_millicores: 0,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 6_600,
-            sample_seq: 1,
-            observed_assign_seq: 0,
-            higher_tier_cpu: None,
-        });
+        entry.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 200,
+                non_guaranteed_observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 6_600,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            None,
+        );
         assert_eq!(
             entry.effective_cpu_free(qos::PriorityTier::Background),
             8_000
@@ -5280,8 +5585,7 @@ mod tests {
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
         let big = admit_op(&mut ops, &mut queue, "operations/big", &[0], 100, 8_000, 1);
-        let placed = place_operation(big, &mut ops, &mut queue, &mut workers);
-        assert!(placed.is_some());
+        assert!(place_operation(big, &mut ops, &mut queue, &mut workers).is_some());
     }
 
     #[test]
@@ -5292,18 +5596,21 @@ mod tests {
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).unwrap();
         let busy = admit_op(&mut ops, &mut queue, "operations/busy", &[0], 100, 1_000, 1);
-        let placed = place_operation(busy, &mut ops, &mut queue, &mut workers).unwrap();
+        let _placed = place_operation(busy, &mut ops, &mut queue, &mut workers).unwrap();
         let record = workers.get_mut(worker).unwrap();
-        record.accept_load(crate::workers::WorkerLoadSnapshot {
-            observed_cpu_millicores: 6_000,
-            non_guaranteed_observed_cpu_millicores: 6_000,
-            cpu_psi_percent: 0,
-            cpu_saturated: false,
-            reclaimable_cpu_millicores: 800,
-            sample_seq: 1,
-            observed_assign_seq: placed.assign_seq,
-            higher_tier_cpu: None,
-        });
+        record.accept_load(
+            crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 6_000,
+                non_guaranteed_observed_cpu_millicores: 6_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 800,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            None,
+        );
         assert!(!record.is_cpu_blocked(qos::PriorityTier::Interactive));
         assert_eq!(record.ledger.free().cpu_millicores, 7_000);
         let waits = admit_op(
@@ -5335,18 +5642,18 @@ mod tests {
             cpu_saturated: false,
             reclaimable_cpu_millicores: 800,
             sample_seq: 1,
-            observed_assign_seq: 0,
+            unattributed_cpu_millicores: 0,
             higher_tier_cpu: None,
         };
-        workers.get_mut(hot).expect("hot").accept_load(load);
-        workers
-            .get_mut(cool)
-            .expect("cool")
-            .accept_load(crate::workers::WorkerLoadSnapshot {
+        workers.get_mut(hot).expect("hot").accept_load(load, None);
+        workers.get_mut(cool).expect("cool").accept_load(
+            crate::workers::WorkerLoadSnapshot {
                 non_guaranteed_observed_cpu_millicores: 0,
                 observed_cpu_millicores: 1_000,
                 ..load
-            });
+            },
+            None,
+        );
         assert!(
             compare_workers(
                 workers.get(cool).expect("cool"),
@@ -5377,6 +5684,7 @@ mod tests {
                 },
                 qos::PriorityTier::Background,
                 false,
+                4_000,
             )
             .expect("reserve");
 
@@ -5429,19 +5737,37 @@ mod tests {
         };
 
         workers
-            .commit_assignment(w_b, r4k, qos::PriorityTier::Background, false)
+            .commit_assignment(
+                w_b,
+                r4k,
+                qos::PriorityTier::Background,
+                false,
+                r4k.cpu_millicores,
+            )
             .expect("b");
         workers
-            .commit_assignment(w_c, r1k, qos::PriorityTier::Gate, false)
+            .commit_assignment(w_c, r1k, qos::PriorityTier::Gate, false, r1k.cpu_millicores)
             .expect("c");
         workers
-            .commit_assignment(w_d, r2k, qos::PriorityTier::Background, false)
+            .commit_assignment(
+                w_d,
+                r2k,
+                qos::PriorityTier::Background,
+                false,
+                r2k.cpu_millicores,
+            )
             .expect("d");
         // Keep w_a at 25% with seq=4? No, give w_a 0 gate_running and assign it BEFORE w_d?
         // Actually w_d got seq=3 above; let's assign w_a BEFORE w_d by committing w_a then w_d?
         // Here w_d already got seq=3, so if w_a gets seq=4, w_d has lower last_assigned_seq (LRU)!
         workers
-            .commit_assignment(w_a, r2k, qos::PriorityTier::Background, false)
+            .commit_assignment(
+                w_a,
+                r2k,
+                qos::PriorityTier::Background,
+                false,
+                r2k.cpu_millicores,
+            )
             .expect("a");
 
         // w_b has 50%; w_c has 25% + 1 gate; w_d and w_a have 25% + 0 gate, w_d has seq=3 < w_a seq=4.
@@ -5474,7 +5800,13 @@ mod tests {
         };
         for worker in [first, second] {
             workers
-                .commit_assignment(worker, busy, qos::PriorityTier::Background, false)
+                .commit_assignment(
+                    worker,
+                    busy,
+                    qos::PriorityTier::Background,
+                    false,
+                    busy.cpu_millicores,
+                )
                 .expect("busy");
         }
         let head = admit_op(
@@ -5497,6 +5829,7 @@ mod tests {
                 },
                 qos::PriorityTier::Background,
                 false,
+                1_000,
             )
             .expect("remaining work");
         workers
@@ -5552,7 +5885,13 @@ mod tests {
         };
         for worker in [first, second] {
             workers
-                .commit_assignment(worker, busy, qos::PriorityTier::Background, false)
+                .commit_assignment(
+                    worker,
+                    busy,
+                    qos::PriorityTier::Background,
+                    false,
+                    busy.cpu_millicores,
+                )
                 .expect("busy");
         }
         let head = admit_op(

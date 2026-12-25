@@ -44,8 +44,8 @@ use gang_spi::{
     WorkerCacheStats,
 };
 use gang_types::{
-    ActionEnvironment, ActionResources, AttemptId, Bytes, Ec2InstanceArn, FleetName, InstanceId,
-    InstanceType, NonZeroBytes, NonZeroDuration, WorkerId,
+    ActionEnvironment, ActionResources, AttemptId, AttemptIdError, Bytes, Ec2InstanceArn,
+    FleetName, InstanceId, InstanceType, NonZeroBytes, NonZeroDuration, WorkerId,
 };
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
@@ -630,6 +630,19 @@ async fn dispatch_keep_alive(
             })
         })
         .collect::<Result<Vec<_>, InboundError>>()?;
+    let report = keep_alive
+        .load
+        .as_ref()
+        .map(worker_load)
+        .transpose()
+        .map_err(|err| {
+            InboundError::Protocol(Status::invalid_argument(format!(
+                "AttemptCpu.attempt: {err}"
+            )))
+        })?;
+    let (load, attempt_cpu) = report.map_or((None, None), |report| {
+        (Some(report.load), report.attempt_cpu)
+    });
     if evacuation.is_some() || keep_alive.admission.is_some() {
         controller
             .report_worker_admission(worker_key, evacuation, keep_alive.admission)
@@ -642,7 +655,8 @@ async fn dispatch_keep_alive(
             WorkerEvent::KeepAlive {
                 cache,
                 memory_capacity,
-                load: keep_alive.load.map(worker_load),
+                load,
+                attempt_cpu,
                 inflight,
             },
         )
@@ -650,9 +664,21 @@ async fn dispatch_keep_alive(
         .map_err(|_| InboundError::ControllerClosed)
 }
 
+/// A worker's load report as the scheduler reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadReport {
+    /// The pool-wide and per-tier figures.
+    pub load: gang_scheduler::WorkerLoadSnapshot,
+    /// What each running attempt used, or `None` from a worker that does not list them.
+    pub attempt_cpu: Option<Vec<gang_scheduler::AttemptCpuReport>>,
+}
+
 /// Converts a worker's load report into what the scheduler reads.
-#[must_use]
-pub fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {
+///
+/// # Errors
+///
+/// Returns [`AttemptIdError`] if the report names an attempt with a malformed identifier.
+pub fn worker_load(load: &proto::WorkerLoad) -> Result<LoadReport, AttemptIdError> {
     let tier_load = |load: proto::TierCpuLoad| gang_scheduler::TierCpuLoad {
         observed_millicores: load.observed_millicores,
         saturated: load.saturated,
@@ -662,21 +688,44 @@ pub fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapsho
             .filter(|&percent| percent <= 100)
             .and_then(|percent| u8::try_from(percent).ok()),
     };
-    gang_scheduler::WorkerLoadSnapshot {
-        observed_cpu_millicores: load.observed_cpu_millicores,
-        non_guaranteed_observed_cpu_millicores: load.non_guaranteed_observed_cpu_millicores,
-        cpu_psi_percent: load.cpu_psi_percent,
-        cpu_saturated: load.cpu_saturated,
-        reclaimable_cpu_millicores: load.reclaimable_cpu_millicores,
-        sample_seq: load.sample_seq,
-        observed_assign_seq: load.observed_assign_seq,
-        higher_tier_cpu: load
-            .gate_cpu
-            .zip(load.interactive_cpu)
-            .map(|(gate, interactive)| {
-                gang_scheduler::HigherTierCpuLoad::new(tier_load(gate), tier_load(interactive))
-            }),
-    }
+    let attempt_cpu = load
+        .attempt_cpu
+        .as_ref()
+        .map(|report| {
+            report
+                .attempts
+                .iter()
+                .map(|attempt| {
+                    Ok(gang_scheduler::AttemptCpuReport {
+                        attempt_id: AttemptId::try_new(attempt.attempt.clone())?,
+                        millicores: attempt.millicores,
+                        starved: attempt.starved,
+                    })
+                })
+                .collect::<Result<Vec<_>, AttemptIdError>>()
+        })
+        .transpose()?;
+    Ok(LoadReport {
+        load: gang_scheduler::WorkerLoadSnapshot {
+            observed_cpu_millicores: load.observed_cpu_millicores,
+            non_guaranteed_observed_cpu_millicores: load.non_guaranteed_observed_cpu_millicores,
+            cpu_psi_percent: load.cpu_psi_percent,
+            cpu_saturated: load.cpu_saturated,
+            reclaimable_cpu_millicores: load.reclaimable_cpu_millicores,
+            sample_seq: load.sample_seq,
+            unattributed_cpu_millicores: load
+                .attempt_cpu
+                .as_ref()
+                .map_or(0, |report| report.unattributed_cpu_millicores),
+            higher_tier_cpu: load
+                .gate_cpu
+                .zip(load.interactive_cpu)
+                .map(|(gate, interactive)| {
+                    gang_scheduler::HigherTierCpuLoad::new(tier_load(gate), tier_load(interactive))
+                }),
+        },
+        attempt_cpu,
+    })
 }
 
 fn parse_reported_completion(
@@ -1346,7 +1395,7 @@ mod tests {
 
     #[test]
     fn worker_load_keeps_zero_tier_pressure_and_drops_invalid_percentages() {
-        let sample = super::worker_load(proto::WorkerLoad {
+        let report = super::worker_load(&proto::WorkerLoad {
             gate_cpu: Some(proto::TierCpuLoad {
                 cpu_psi_percent: Some(0),
                 ..proto::TierCpuLoad::default()
@@ -1356,7 +1405,13 @@ mod tests {
                 ..proto::TierCpuLoad::default()
             }),
             ..proto::WorkerLoad::default()
-        });
+        })
+        .expect("report");
+        assert_eq!(
+            report.attempt_cpu, None,
+            "a worker without the list sends none"
+        );
+        let sample = report.load;
         let gate = gang_scheduler::TierCpuLoad {
             observed_millicores: 0,
             saturated: false,
@@ -1370,6 +1425,42 @@ mod tests {
         assert_eq!(
             sample.higher_tier_cpu,
             Some(gang_scheduler::HigherTierCpuLoad::new(gate, interactive))
+        );
+    }
+
+    #[test]
+    fn worker_load_carries_each_attempts_cpu_and_what_belongs_to_none() {
+        let report = super::worker_load(&proto::WorkerLoad {
+            attempt_cpu: Some(proto::AttemptCpuReport {
+                attempts: vec![proto::AttemptCpu {
+                    attempt: "attempt-one".to_owned(),
+                    millicores: 1_200,
+                    starved: true,
+                }],
+                unattributed_cpu_millicores: 340,
+            }),
+            ..proto::WorkerLoad::default()
+        })
+        .expect("report");
+        assert_eq!(report.load.unattributed_cpu_millicores, 340);
+        assert_eq!(
+            report.attempt_cpu,
+            Some(vec![gang_scheduler::AttemptCpuReport {
+                attempt_id: AttemptId::try_new("attempt-one").expect("id"),
+                millicores: 1_200,
+                starved: true,
+            }])
+        );
+        let malformed = super::worker_load(&proto::WorkerLoad {
+            attempt_cpu: Some(proto::AttemptCpuReport {
+                attempts: vec![proto::AttemptCpu::default()],
+                unattributed_cpu_millicores: 0,
+            }),
+            ..proto::WorkerLoad::default()
+        });
+        assert!(
+            malformed.is_err(),
+            "an attempt without an identifier is a protocol error"
         );
     }
 

@@ -304,7 +304,7 @@ impl Arm {
                         .saturating_sub(PHYSICAL * 15 / 100)
                 },
                 sample_seq: self.sample_seq,
-                observed_assign_seq: seq,
+                unattributed_cpu_millicores: 0,
                 higher_tier_cpu: Some(HigherTierCpuLoad::new(tier, tier)),
             };
             let worker = self.workers[index];
@@ -315,6 +315,7 @@ impl Arm {
                     memory_capacity: None,
                     load: Some(load),
                     inflight: Vec::new(),
+                    attempt_cpu: None,
                 },
             );
             self.accept();
@@ -550,7 +551,8 @@ fn on_two_workers_a_hold_leaves_the_other_worker_open() {
 fn on_one_worker_a_hold_closes_after_one_wait() {
     let (arm, _, interactive) = scenario("one-worker", 1, false, 0);
     assert_closed(&arm);
-    let bound = 2 * WAIT_MS + LONGEST_SMALL_MS;
+    // Allow one load-reporting interval past the drain for the worker's sample to catch up.
+    let bound = 2 * WAIT_MS + LONGEST_SMALL_MS + LOAD_EVERY_MS;
     let wait = arm.wait_ms(interactive);
     assert!(
         wait.is_some_and(|ms| ms <= bound),

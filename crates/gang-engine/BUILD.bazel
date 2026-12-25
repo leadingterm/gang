@@ -13,6 +13,7 @@ workspace_rust_library(
         "//crates/gang-aws:gang_aws",
         "//crates/gang-testkit:gang_testkit",
     ],
+    integration_test_size = "medium",
     test_data = glob(
         [
             "Cargo.toml",
