@@ -84,8 +84,17 @@ enum LearnedSlotState {
 pub struct LearnedSlot {
     state: Arc<Mutex<LearnedSlotState>>,
     byte_limit: Arc<OnceLock<NonZeroUsize>>,
-    /// The reply of a request for changes the actor has not yet answered or a caller not yet read.
-    reply: Arc<Mutex<Option<oneshot::Receiver<Vec<LearnedChange>>>>>,
+    /// What the actor handed out that no caller has yet returned.
+    outstanding: Arc<Mutex<Outstanding>>,
+}
+
+/// Changes the actor has forgotten, on their way to a caller, and the request for more.
+#[derive(Debug, Default)]
+struct Outstanding {
+    /// Answers received, oldest first, not yet returned by a call.
+    received: Vec<LearnedChange>,
+    /// A request the actor has not yet answered.
+    request: Option<oneshot::Receiver<Vec<LearnedChange>>>,
 }
 
 impl Default for LearnedSlot {
@@ -101,7 +110,7 @@ impl LearnedSlot {
         Self {
             state: Arc::new(Mutex::new(LearnedSlotState::Empty)),
             byte_limit: Arc::new(OnceLock::new()),
-            reply: Arc::new(Mutex::new(None)),
+            outstanding: Arc::default(),
         }
     }
 
@@ -113,7 +122,7 @@ impl LearnedSlot {
         Self {
             state: Arc::new(Mutex::new(LearnedSlotState::Retained(Box::new(learned)))),
             byte_limit,
-            reply: Arc::new(Mutex::new(None)),
+            outstanding: Arc::default(),
         }
     }
 
@@ -155,14 +164,15 @@ impl LearnedSlot {
             .ok_or_else(|| PortError::unavailable("controller learned history is not initialized"))
     }
 
-    /// Replaces `into` with the learned-history changes since the previous call or restore,
-    /// handling live-to-retained exit races cleanly without holding any lock across `.await`
-    /// (`§6.1`).
+    /// Replaces `into` with every learned-history change made up to now since the previous
+    /// call or restore, oldest first, handling live-to-retained exit races cleanly without
+    /// holding any lock across `.await` (`§6.1`).
     ///
-    /// The actor forgets the changes it hands out, so the reply to a request is kept here until a
-    /// call has read it: a call dropped while it waits leaves the request under way, and the next
-    /// call reads its reply first instead of sending another. The caller owns the changes from
-    /// the moment this returns. One caller at a time.
+    /// The actor forgets the changes it hands out, so what it answers is kept in the slot until
+    /// a call has returned it: a call dropped while it waits leaves its request under way, or
+    /// the answer to it received, in the slot. The next call collects those first, then asks
+    /// once more, so it returns the answer to the abandoned request and everything noted since.
+    /// One caller at a time.
     ///
     /// # Errors
     ///
@@ -173,42 +183,40 @@ impl LearnedSlot {
         into: &mut Vec<LearnedChange>,
     ) -> Result<(), PortError> {
         into.clear();
-        if let Some(changes) = self.await_changes().await {
-            *into = changes;
-            return Ok(());
-        }
-        let live_tx = {
-            let mut guard = self.state.lock();
-            match &mut *guard {
-                LearnedSlotState::Live(tx) => tx.clone(),
-                LearnedSlotState::Retained(learned) => {
-                    learned.drain_changes(now, into);
-                    return Ok(());
-                }
-                LearnedSlotState::Empty => {
-                    return Err(PortError::unavailable(
-                        "controller learned state is not initialized",
-                    ));
-                }
+        self.finish_request().await;
+        let live_tx = match &*self.state.lock() {
+            LearnedSlotState::Live(tx) => Some(tx.clone()),
+            LearnedSlotState::Retained(_) => None,
+            LearnedSlotState::Empty => {
+                return Err(PortError::unavailable(
+                    "controller learned state is not initialized",
+                ));
             }
         };
-        // Reserve the queue slot first: from here to the send nothing awaits, so the changes the
-        // actor hands out always have an owner, this slot or the caller.
-        if let Ok(permit) = live_tx.reserve_owned().await {
-            let (reply, receiver) = oneshot::channel();
-            *self.reply.lock() = Some(receiver);
-            permit.send(ControlMsg::LearnedChanges { now, reply });
-            if let Some(changes) = self.await_changes().await {
-                *into = changes;
-                return Ok(());
+        let mut answered = false;
+        if let Some(live_tx) = live_tx {
+            // Reserve the queue slot first: from here to the send nothing awaits, so the changes
+            // the actor hands out always have an owner, this slot or the caller.
+            if let Ok(permit) = live_tx.reserve_owned().await {
+                let (reply, receiver) = oneshot::channel();
+                self.outstanding.lock().request = Some(receiver);
+                permit.send(ControlMsg::LearnedChanges { now, reply });
+                answered = self.finish_request().await;
             }
         }
 
-        // The actor exited before it answered: re-lock and read Retained.
-        let mut guard = self.state.lock();
-        match &mut *guard {
+        // Nothing awaits from here: what the slot holds moves to the caller in one step. When
+        // the actor exited before it answered, the retained state holds the rest.
+        let mut state = self.state.lock();
+        let mut outstanding = self.outstanding.lock();
+        match &mut *state {
             LearnedSlotState::Retained(learned) => {
+                into.append(&mut outstanding.received);
                 learned.drain_changes(now, into);
+                Ok(())
+            }
+            LearnedSlotState::Live(_) if answered => {
+                into.append(&mut outstanding.received);
                 Ok(())
             }
             LearnedSlotState::Live(_) | LearnedSlotState::Empty => Err(PortError::unavailable(
@@ -217,20 +225,23 @@ impl LearnedSlot {
         }
     }
 
-    /// Waits for the request under way, if there is one, and returns what the actor answered;
-    /// `None` when there is none or the actor dropped it unanswered. The receiver stays in the
-    /// slot while this waits, so dropping this future loses nothing.
-    async fn await_changes(&self) -> Option<Vec<LearnedChange>> {
+    /// Waits for the request under way, if there is one, and keeps what the actor answered in
+    /// the slot. Returns whether an answer arrived. The receiver stays in the slot while this
+    /// waits, so dropping this future loses nothing.
+    async fn finish_request(&self) -> bool {
         std::future::poll_fn(|cx| {
-            let mut reply = self.reply.lock();
-            let Some(receiver) = reply.as_mut() else {
-                return Poll::Ready(None);
+            let mut outstanding = self.outstanding.lock();
+            let Some(receiver) = outstanding.request.as_mut() else {
+                return Poll::Ready(false);
             };
             match Pin::new(receiver).poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(answer) => {
-                    *reply = None;
-                    Poll::Ready(answer.ok())
+                    outstanding.request = None;
+                    Poll::Ready(answer.is_ok_and(|mut changes| {
+                        outstanding.received.append(&mut changes);
+                        true
+                    }))
                 }
             }
         })
@@ -251,7 +262,7 @@ impl LearnedSlot {
         records: &[LearnedHistory],
     ) -> Result<(), PortError> {
         // What the actor handed out for an earlier state is not a change to the restored one.
-        *self.reply.lock() = None;
+        *self.outstanding.lock() = Outstanding::default();
         let undecodable = self.restore_counting_undecodable(now, records).await?;
         if undecodable > 0 {
             tracing::warn!(
@@ -1689,15 +1700,32 @@ mod tests {
             );
             assert!(futures::poll!(abandoned.as_mut()).is_pending());
         }
+        // The actor answers the caller that left, then more is learned: the final flush before
+        // a release must return both, the answer first.
+        tokio::task::yield_now().await;
+        learning.learn("operations/second", b"second").await;
         let handed = learning.changes().await;
+        let mut by_key: std::collections::BTreeMap<_, Vec<&LearnedHistory>> =
+            std::collections::BTreeMap::new();
+        for change in &handed {
+            let LearnedChange::Put(record) = change else {
+                panic!("only puts are expected: {change:?}");
+            };
+            by_key.entry(record.key).or_default().push(record);
+        }
+        let twice = by_key
+            .values()
+            .find(|records| records.len() == 2)
+            .expect("a key learned before and after the answer comes twice, oldest first");
+        assert_ne!(twice[0].body, twice[1].body);
         assert!(
-            !handed.is_empty(),
-            "the next call reads the answer to the abandoned one"
+            twice[0].expires_at <= twice[1].expires_at,
+            "the older change comes first"
         );
         assert!(learning.changes().await.is_empty(), "and only once");
 
-        // Changes made after the abandoned request are the next call's, not lost either.
-        learning.learn("operations/second", b"second").await;
+        // Changes made after the call are the next call's, not lost either.
+        learning.learn("operations/third", b"third").await;
         assert!(!learning.changes().await.is_empty());
         learning.handle.shutdown().await.expect("shutdown");
         learning.task.await.expect("actor joined");
