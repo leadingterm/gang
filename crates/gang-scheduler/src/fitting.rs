@@ -84,6 +84,15 @@ pub struct FittedPlan {
     pub expected_cpu_millicores: u64,
 }
 
+/// Learned or cold-start resources and optional CPU demand passed into [`fit_reservation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LearnedDemand {
+    /// Desired reservation before fitting: measured demand plus headroom, or cold-start defaults.
+    pub resources: ActionResources,
+    /// Measured CPU demand before headroom; `None` while nothing has measured it.
+    pub cpu_demand: Option<u64>,
+}
+
 /// A learned or cold-start reservation with the measured memory demand it was shaped from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LearnedReservation {
@@ -521,19 +530,17 @@ pub(crate) fn with_cold_defaults(
 /// # Errors
 ///
 /// Returns [`Refusal`] if no fleet in `admitted` satisfies `floors` under `catalog`.
-#[allow(clippy::too_many_arguments)]
 pub fn fit_reservation(
     catalog: &FleetCatalog,
     admitted: FleetSet,
     selectors: &BTreeMap<String, String>,
     floors: ClientFloors,
-    learned: ActionResources,
-    learned_cpu_demand: Option<u64>,
+    learned: LearnedDemand,
     min_memory: MinReservation,
     min_disk: DiskMinReservation,
 ) -> Result<FittedPlan, Refusal> {
     let eligible = filter_eligible_fleets(catalog, admitted, floors)?;
-    let mut desired = compute_desired(learned, floors, min_memory, min_disk);
+    let mut desired = compute_desired(learned.resources, floors, min_memory, min_disk);
     let fit_mem_kb = clamp_memory_to_largest(catalog, eligible, desired.memory.get() / 1024);
     desired.memory = Bytes::kib(fit_mem_kb);
     let fit_disk_kb =
@@ -586,9 +593,11 @@ pub fn fit_reservation(
         || desired.memory > reservation.memory)
         .then_some(desired);
 
-    let expected_cpu_millicores = learned_cpu_demand.map_or(reservation.cpu_millicores, |demand| {
-        demand.min(reservation.cpu_millicores)
-    });
+    let expected_cpu_millicores = learned
+        .cpu_demand
+        .map_or(reservation.cpu_millicores, |demand| {
+            demand.min(reservation.cpu_millicores)
+        });
     Ok(FittedPlan {
         fleet: fit.fleet,
         reservation,
@@ -1450,8 +1459,10 @@ mod tests {
             admitted,
             &BTreeMap::new(),
             ClientFloors::default(),
-            known,
-            None,
+            LearnedDemand {
+                resources: known,
+                cpu_demand: None,
+            },
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1545,12 +1556,14 @@ mod tests {
                 memory_kb: Some(2 * 1024 * 1024),
                 disk_kb: None,
             },
-            ActionResources {
-                cpu_millicores: 1_500,
-                memory: Bytes::gib(40),
-                disk: Bytes::gib(1),
+            LearnedDemand {
+                resources: ActionResources {
+                    cpu_millicores: 1_500,
+                    memory: Bytes::gib(40),
+                    disk: Bytes::gib(1),
+                },
+                cpu_demand: None,
             },
-            None,
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1580,12 +1593,14 @@ mod tests {
             capped_admitted,
             &BTreeMap::new(),
             ClientFloors::default(),
-            ActionResources {
-                cpu_millicores: 1_500,
-                memory: Bytes::gib(10),
-                disk: Bytes::mib(512), // raised to 1 GiB minimum
+            LearnedDemand {
+                resources: ActionResources {
+                    cpu_millicores: 1_500,
+                    memory: Bytes::gib(10),
+                    disk: Bytes::mib(512), // raised to 1 GiB minimum
+                },
+                cpu_demand: None,
             },
-            None,
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )
@@ -1610,8 +1625,7 @@ mod tests {
                 memory_kb: Some(20 * 1024 * 1024),
                 disk_kb: None,
             },
-            ActionResources::default(),
-            None,
+            LearnedDemand::default(),
             MinReservation::from_units(64 * 1024),
             DiskMinReservation::from_units(1024 * 1024),
         )

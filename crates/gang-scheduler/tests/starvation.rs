@@ -551,8 +551,7 @@ fn on_two_workers_a_hold_leaves_the_other_worker_open() {
 fn on_one_worker_a_hold_closes_after_one_wait() {
     let (arm, _, interactive) = scenario("one-worker", 1, false, 0);
     assert_closed(&arm);
-    // Allow one load-reporting interval past the drain for the worker's sample to catch up.
-    let bound = 2 * WAIT_MS + LONGEST_SMALL_MS + LOAD_EVERY_MS;
+    let bound = 2 * WAIT_MS + LONGEST_SMALL_MS;
     let wait = arm.wait_ms(interactive);
     assert!(
         wait.is_some_and(|ms| ms <= bound),

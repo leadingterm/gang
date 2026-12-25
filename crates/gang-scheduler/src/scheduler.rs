@@ -511,13 +511,15 @@ impl Scheduler {
             ..learned.resources
         };
         let demand = learned.memory_demand;
+        let cpu_demand = learned.cpu_demand;
         if when == Refit::IfRequestChanged
             && requested == profile.requested
+            && cpu_demand == profile.cpu_demand
             && demand == profile.memory_demand
         {
             return None;
         }
-        Some(self.refit(operation, requested, learned.cpu_demand, demand))
+        Some(self.refit(operation, requested, cpu_demand, demand))
     }
 
     /// Sets a live operation's candidates from its admitted fleets ([`candidate_fleets`]) and
@@ -542,7 +544,7 @@ impl Scheduler {
         else {
             return FleetSet::EMPTY;
         };
-        let before = (op.candidates, op.reservation);
+        let before = (op.candidates, op.reservation, op.expected_cpu_millicores);
         let catalog = self.capacity.current();
         let holding = crate::fitting::candidate_fleets(
             catalog,
@@ -557,8 +559,10 @@ impl Scheduler {
                 fleets,
                 &BTreeMap::new(),
                 profile.floors,
-                requested,
-                cpu_demand,
+                crate::fitting::LearnedDemand {
+                    resources: requested,
+                    cpu_demand,
+                },
                 self.policy.actions.memory.min_reservation,
                 self.policy.actions.disk.min_reservation,
             )
@@ -574,10 +578,11 @@ impl Scheduler {
             .set_candidates(operation, candidates, &mut self.queue);
         if let Some(profile) = self.profiles.get_mut(&operation) {
             profile.requested = requested;
+            profile.cpu_demand = cpu_demand;
             profile.memory_demand = demand;
         }
         self.apply_live_fit(operation, fit);
-        if before == (candidates, fit.reservation) {
+        if before == (candidates, fit.reservation, fit.expected_cpu_millicores) {
             return FleetSet::EMPTY;
         }
         let mut opened = before.0;
@@ -590,7 +595,9 @@ impl Scheduler {
     /// worker by it, so a smaller head is not delayed past its new fit by leases granted earlier.
     fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
         if let Some(op) = self.operations.get_mut(operation) {
-            if op.reservation != fit.reservation {
+            if op.reservation != fit.reservation
+                || op.expected_cpu_millicores != fit.expected_cpu_millicores
+            {
                 self.queue.void_block(operation, op);
                 self.queue
                     .reproject_backfill(QueueKey::new(op.priority, op.seq, operation));
@@ -2578,6 +2585,7 @@ const fn fallback_profile() -> ActionProfile {
             memory: Bytes::new(0),
             disk: Bytes::new(0),
         },
+        cpu_demand: None,
         cpu_before_memory_fit: 0,
         fitted_fleet: 0,
         matching: FleetSet::EMPTY,
@@ -4488,6 +4496,81 @@ mod tests {
             Bytes::gib(128),
             "a refit from history keeps the operation's own escalation"
         );
+    }
+
+    #[test]
+    fn refit_propagates_expected_cpu_only_change_and_voids_block() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let key = crate::sketch::SketchKey::for_attempt(Some("//app:cpu"), Some("Rustc"), "");
+        // Seed high CPU history so expected_cpu starts high under an 8 core explicit floor
+        // (Background tier stays elastic so expected_cpu drives placement).
+        assert!(sched.learned.histories_mut().resource_mut().observe(
+            key.clone(),
+            &crate::sketch::Observation {
+                cpu_millicores: Some(4_000),
+                peak_memory_kb: 1024 * 1024,
+                now_s: 1,
+                ..crate::sketch::Observation::default()
+            },
+            &mut crate::sketch::OperationPeaks::default(),
+        ));
+        let mut request = exec_req("operations/cpu-refit", b"operations/cpu-refit", 10);
+        request.target = Some(TargetLabel::try_new("//app:cpu").expect("target"));
+        request.mnemonic = Some(Mnemonic::try_new("Rustc").expect("mnemonic"));
+        request
+            .platform_properties
+            .insert(property::CPU_MILLICORES.to_owned(), "8000".to_owned());
+        let op_key = sched
+            .execute(now(1), request, &mut Effects::new())
+            .expect("admitted");
+        let before = sched.operations().get(op_key).expect("op");
+        let entry = QueueKey::new(before.priority, before.seq, op_key);
+        let res_before = before.reservation;
+        let expected_before = before.expected_cpu_millicores;
+        assert_eq!(res_before.cpu_millicores, 8_000);
+        assert!(expected_before >= 4_000);
+
+        // Give the op a pending block so we can verify void_block runs.
+        sched.queue.record_block(
+            &mut sched.operations,
+            entry,
+            None,
+            crate::pending::Block::CpuSaturation,
+            crate::pending::Coverage::All,
+        );
+        // Clear any prior unreasoned entries.
+        let _ = sched.queue.take_unreasoned();
+
+        // Replace history with lower CPU demand while keeping reservation held at the 8_000 floor.
+        let sketch = sched.learned.histories_mut().resource_mut();
+        sketch.clear();
+        for second in 2..=6 {
+            assert!(sketch.observe(
+                key.clone(),
+                &crate::sketch::Observation {
+                    cpu_millicores: Some(1_000),
+                    peak_memory_kb: 1024 * 1024,
+                    now_s: second,
+                    ..crate::sketch::Observation::default()
+                },
+                &mut crate::sketch::OperationPeaks::default(),
+            ));
+        }
+        let opened = sched.refit_siblings_of(&key, now(6), None);
+        assert!(
+            !opened.is_empty(),
+            "expected_cpu change must trigger rescan"
+        );
+        let after = sched.operations().get(op_key).expect("op");
+        assert_eq!(after.reservation, res_before);
+        assert!(after.expected_cpu_millicores < expected_before);
+        assert_eq!(after.expected_cpu_millicores, 1_000);
+        assert!(
+            sched.queue.pending_block(after).is_none(),
+            "expected_cpu change must void the stale block reason"
+        );
+        assert!(sched.queue.take_unreasoned().contains(&op_key));
     }
 
     /// Admits `name` at `second` for `target`, reserving `memory_gib` when given.
@@ -8961,8 +9044,8 @@ mod tests {
         }
         assert_eq!(
             running(&sched),
-            27,
-            "unlisted cold attempts count their whole reservations: 5,000 of 8,000 less 1,200 of headroom leaves seven more"
+            32,
+            "unlisted cold attempts count their whole reservations: 5,000 of 8,000 leaves twelve more without subtracting headroom from base_free"
         );
     }
 

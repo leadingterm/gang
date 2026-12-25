@@ -96,8 +96,12 @@ fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
     if worker.is_cpu_blocked(tier) {
         return Err(Block::CpuSaturation);
     }
-    let fit_cpu = cpu_to_fit(worker, op);
-    if fit_cpu > worker.effective_cpu_free(tier) {
+    if let Err(fit_cpu) = worker.check_cpu_fit(
+        op.reservation.cpu_millicores,
+        tier,
+        protects_cpu(op),
+        op.expected_cpu_millicores,
+    ) {
         return Err(if fit_cpu <= free.cpu_millicores {
             Block::CpuSaturation
         } else {
@@ -289,16 +293,6 @@ fn allows_held_dispatch(
     fleet: usize,
 ) -> bool {
     queue.allows_dispatch_on_fleet(fleet, entry.priority.0) || !already_held(queue, entry, op)
-}
-
-/// The CPU an operation must find free to start: all of its reservation when the client floored it
-/// or before the worker has reported any load, and what it is expected to use otherwise.
-fn cpu_to_fit(worker: &Worker, op: &Operation) -> u64 {
-    if protects_cpu(op) || worker.live_load.is_none() {
-        op.reservation.cpu_millicores
-    } else {
-        op.expected_cpu_millicores
-    }
 }
 
 fn protects_cpu(op: &Operation) -> bool {
@@ -4910,7 +4904,9 @@ mod tests {
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
         let mut idle = Vec::new();
-        for (index, cpu, remaining) in [(0, 7_000, 6_800), (1, 6_000, 3_000), (2, 3_000, 0)] {
+        // With attempt_cpu reported, spare (8,000 when used == 0) is not clamped by the stale
+        // reclaimable_cpu_millicores (6,800); subsequent attempts cap at ceiling - reserved.
+        for (index, cpu, remaining) in [(0, 7_000, 8_000), (1, 6_000, 3_000), (2, 3_000, 0)] {
             let name = format!("operations/gate-{index}");
             let key = admit_op(&mut ops, &mut queue, &name, &[0], 200, cpu, 1);
             let placed = place_operation(key, &mut ops, &mut queue, &mut workers).expect("placed");
@@ -5522,9 +5518,11 @@ mod tests {
             },
             Some(&[(seq, 6_000, false)]),
         );
-        // The floor counts its 8,000 and the normal attempt its measured 6,000; the headroom (2,400 of
-        // the 16,000) keeps the two unreserved cores free, and reclamation cannot invade the floor.
-        assert_eq!(entry.effective_cpu_free(qos::PriorityTier::Background), 0);
+        // Only the 2 unreserved physical cores remain; reclamation cannot invade explicit floors.
+        assert_eq!(
+            entry.effective_cpu_free(qos::PriorityTier::Background),
+            2_000
+        );
         entry.accept_load(
             crate::workers::WorkerLoadSnapshot {
                 observed_cpu_millicores: 8_000,

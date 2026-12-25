@@ -237,9 +237,10 @@ pub enum RegistrationError {
 /// A connected worker generation tracked by [`WorkerRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerLoadSnapshot {
-    /// Smoothed observed CPU burn.
+    /// Observed CPU burn over the latest 1-second sampling interval.
     pub observed_cpu_millicores: u64,
-    /// Smoothed CPU use by attempts whose reservations are not protected.
+    /// CPU use over the latest 1-second sampling interval by attempts whose reservations are not
+    /// protected.
     pub non_guaranteed_observed_cpu_millicores: u64,
     /// CPU pressure percentage.
     pub cpu_psi_percent: u32,
@@ -575,25 +576,37 @@ impl Worker {
 
     /// What `attempt` adds to the use `tier` sees. Guaranteed attempts of every tier count, as do
     /// elastic ones of the tier and above; a lower tier's elastic attempt is discounted once the
-    /// worker has measured it, because the tier above takes its cores when it needs them, and stays
-    /// charged until then.
-    fn counted_cpu(attempt: &AttemptCpu, tier: PriorityTier) -> u64 {
-        let discounted = !attempt.guaranteed
-            && attempt.tier.dispatch_index() > tier.dispatch_index()
-            && attempt.measured.is_some();
+    /// worker has measured it (or, on a legacy worker omitting `attempt_cpu`, when the worker
+    /// supplies `tier_cpu` facts that already retain unmeasured lower-tier work), because the tier
+    /// above takes its cores when it needs them, and stays charged until then.
+    fn counted_cpu(
+        &self,
+        attempt: &AttemptCpu,
+        tier: PriorityTier,
+        load: &WorkerLoadSnapshot,
+    ) -> u64 {
+        let lower_elastic =
+            !attempt.guaranteed && attempt.tier.dispatch_index() > tier.dispatch_index();
+        let discounted = lower_elastic
+            && if self.reports_attempt_cpu {
+                attempt.measured.is_some()
+            } else {
+                load.tier_cpu(tier).is_some()
+            };
         if discounted { 0 } else { attempt.cost() }
     }
 
     /// The CPU in use on this worker as `tier` sees it: what its running attempts use now plus
     /// what belongs to no attempt. An attempt that ended is gone from the sum; one that has not
     /// been measured counts what it is expected to use. A worker that does not report its attempts
-    /// is read as its smoothed pool use, or the expected use of its attempts when that is more.
+    /// is read as its latest 1-second pool use, or the expected use of its attempts when that is
+    /// more.
     fn used_cpu(&self, tier: PriorityTier, load: &WorkerLoadSnapshot) -> u64 {
-        let attempts: u64 = self
+        let attempts = self
             .cpu_attempts
             .iter()
-            .map(|attempt| Self::counted_cpu(attempt, tier))
-            .sum();
+            .map(|attempt| self.counted_cpu(attempt, tier, load))
+            .fold(0_u64, u64::saturating_add);
         if self.reports_attempt_cpu {
             load.unattributed_cpu_millicores.saturating_add(attempts)
         } else {
@@ -609,19 +622,19 @@ impl Worker {
             .map(|load| self.used_cpu(tier, load))
     }
 
-    /// Returns CPU available to a new assignment, including measured slack in elastic reservations.
-    #[must_use]
-    pub fn effective_cpu_free(&self, tier: PriorityTier) -> u64 {
+    /// Returns the CPU allowance components for `tier`: non-overcommitted `base_free`,
+    /// headroom-bounded `reclaimed` slack, and the `max_reclaimed_cpu_ratio` ceiling bounds.
+    fn cpu_budget(&self, tier: PriorityTier) -> (u64, u64, u64, u64) {
         let physical = self.ledger.capacity().cpu_millicores;
         let physical_free = self.ledger.free().cpu_millicores;
         if self.inflight_attempts == 0 {
-            return physical_free;
+            return (physical_free, 0, 0, physical);
         }
         if self.is_cpu_blocked(tier) {
-            return 0;
+            return (0, 0, 0, 0);
         }
         let Some(load) = self.live_load.as_ref() else {
-            return physical_free;
+            return (physical_free, 0, 0, physical);
         };
         let facts = load.tier_cpu(tier);
         let reserved =
@@ -633,9 +646,9 @@ impl Worker {
             u64::try_from(u128::from(physical) * u128::from(self.cpu_tuning.headroom_percent) / 100)
                 .unwrap_or(u64::MAX)
         };
-        let base_free = physical_free.min(physical.saturating_sub(headroom).saturating_sub(used));
+        let base_free = physical_free.min(physical.saturating_sub(used));
         let spare = physical.saturating_sub(headroom).saturating_sub(used);
-        let reclaimed = if facts.is_some() {
+        let reclaimed = if facts.is_some() || (self.reports_attempt_cpu && !load.cpu_saturated) {
             spare
         } else if load.cpu_saturated {
             0
@@ -644,9 +657,56 @@ impl Worker {
         };
         let ceiling =
             physical.saturating_mul(u64::from(self.cpu_tuning.max_reclaimed_cpu_ratio.get()));
+        (base_free, reclaimed, reserved.total, ceiling)
+    }
+
+    /// Returns CPU available to a new assignment, including measured slack in elastic reservations.
+    #[must_use]
+    pub fn effective_cpu_free(&self, tier: PriorityTier) -> u64 {
+        let (base_free, reclaimed, reserved_total, ceiling) = self.cpu_budget(tier);
         base_free
             .max(reclaimed)
-            .min(ceiling.saturating_sub(reserved.total))
+            .min(ceiling.saturating_sub(reserved_total))
+    }
+
+    /// Checks whether a candidate attempt fits this worker's CPU allowance and
+    /// `max_reclaimed_cpu_ratio` ceiling against its full `reservation_cpu`. A candidate fits if
+    /// it stays within `ceiling` and either fits strictly within unreserved physical capacity
+    /// (`reservation_cpu <= base_free`, without overcommit or headroom) or fits within
+    /// headroom-bounded `reclaimed` slack (`fit_cpu <= reclaimed`). Returns `Ok(fit_cpu)` when
+    /// admitted, or `Err(fit_cpu)` when rejected so callers can distinguish saturation from
+    /// physical capacity.
+    pub(crate) fn check_cpu_fit(
+        &self,
+        reservation_cpu: u64,
+        tier: PriorityTier,
+        guaranteed: bool,
+        expected_cpu: u64,
+    ) -> Result<u64, u64> {
+        let fit_cpu = if guaranteed || self.live_load.is_none() {
+            reservation_cpu
+        } else {
+            expected_cpu
+        };
+        if self.inflight_attempts == 0 || self.live_load.is_none() {
+            return if fit_cpu <= self.ledger.free().cpu_millicores {
+                Ok(fit_cpu)
+            } else {
+                Err(fit_cpu)
+            };
+        }
+        if self.is_cpu_blocked(tier) {
+            return Err(fit_cpu);
+        }
+        let (base_free, reclaimed, reserved_total, ceiling) = self.cpu_budget(tier);
+        if reserved_total.saturating_add(reservation_cpu) > ceiling {
+            return Err(fit_cpu);
+        }
+        if reservation_cpu <= base_free || fit_cpu <= reclaimed {
+            Ok(fit_cpu)
+        } else {
+            Err(fit_cpu)
+        }
     }
 
     /// The worker's drain, cordon, standby and pause sources.
@@ -1435,16 +1495,14 @@ impl WorkerRegistry {
         let Some(worker) = self.get_mut(key) else {
             return Err(LedgerError::InsufficientCapacity { resource: "worker" });
         };
-        let fit_cpu = if guaranteed || worker.live_load.is_none() {
-            reservation.cpu_millicores
-        } else {
-            expected_cpu
-        };
-        worker.ledger.try_reserve_with_cpu_fit(
-            reservation,
-            fit_cpu,
-            worker.effective_cpu_free(tier),
-        )?;
+        let fit_cpu = worker
+            .check_cpu_fit(reservation.cpu_millicores, tier, guaranteed, expected_cpu)
+            .map_err(|_| LedgerError::InsufficientCapacity {
+                resource: "cpu_millicores",
+            })?;
+        worker
+            .ledger
+            .try_reserve_with_cpu_fit(reservation, fit_cpu, fit_cpu)?;
         let reserved = &mut worker.cpu_reservations[tier.dispatch_index()];
         reserved.total = reserved.total.saturating_add(reservation.cpu_millicores);
         if guaranteed {
@@ -1878,5 +1936,352 @@ mod tests {
             FleetIdleCapacity::default()
         );
         let _ = w_draining;
+    }
+
+    #[test]
+    fn background_reclaims_spare_cpu_immediately_when_attempt_ends() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let w = reg
+            .register(now(1), "0.4.18", false, registration("i-bg", 1, 16))
+            .expect("register");
+        let big = ActionResources {
+            cpu_millicores: 12_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        let load = WorkerLoadSnapshot {
+            observed_cpu_millicores: 12_000,
+            non_guaranteed_observed_cpu_millicores: 12_000,
+            cpu_psi_percent: 0,
+            cpu_saturated: false,
+            // Deliberately stale zero reclaimable figure from the last sample.
+            reclaimable_cpu_millicores: 0,
+            sample_seq: 1,
+            unattributed_cpu_millicores: 0,
+            higher_tier_cpu: None,
+        };
+        reg.commit_assignment(w, big, PriorityTier::Background, false, 1_000)
+            .expect("first");
+        let first_seq = reg.get(w).expect("w").last_assigned_seq;
+        reg.get_mut(w)
+            .expect("w")
+            .accept_load(load, Some(&[(first_seq, 1_000, false)]));
+        reg.commit_assignment(w, big, PriorityTier::Background, false, 1_000)
+            .expect("second");
+        let second_seq = reg.get(w).expect("w").last_assigned_seq;
+        assert!(reg.get(w).expect("w").ledger.reserved().cpu_millicores > 16_000);
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                sample_seq: 2,
+                ..load
+            },
+            Some(&[(first_seq, 1_000, false), (second_seq, 10_000, false)]),
+        );
+        // 16_000 - headroom(2_400) - used(11_000) = 2_600.
+        assert_eq!(
+            reg.get(w)
+                .expect("w")
+                .effective_cpu_free(PriorityTier::Background),
+            2_600
+        );
+        // Ending the 10_000 mc attempt frees its share immediately despite reclaimable == 0.
+        reg.on_attempt_executed(w, big, PriorityTier::Background, false, second_seq)
+            .expect("executed");
+        assert_eq!(
+            reg.get(w)
+                .expect("w")
+                .effective_cpu_free(PriorityTier::Background),
+            12_600
+        );
+    }
+
+    #[test]
+    fn legacy_worker_without_attempt_cpu_reclaims_lower_tier_elastic_for_gate() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let w = reg
+            .register(now(1), "0.4.17", false, registration("i-legacy", 1, 16))
+            .expect("register");
+        let whole = ActionResources {
+            cpu_millicores: 16_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(w, whole, PriorityTier::Background, false, 16_000)
+            .expect("background fills host");
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                observed_cpu_millicores: 16_000,
+                non_guaranteed_observed_cpu_millicores: 16_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 13_600,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: Some(HigherTierCpuLoad::new(
+                    TierCpuLoad {
+                        observed_millicores: 0,
+                        saturated: false,
+                        elastic_millicores: 0,
+                        cpu_psi_percent: None,
+                    },
+                    TierCpuLoad {
+                        observed_millicores: 0,
+                        saturated: false,
+                        elastic_millicores: 0,
+                        cpu_psi_percent: None,
+                    },
+                )),
+            },
+            None,
+        );
+        // Gate ignores the lower-tier elastic attempt so it can still reclaim CPU.
+        assert_eq!(
+            reg.get(w)
+                .expect("w")
+                .effective_cpu_free(PriorityTier::Gate),
+            16_000
+        );
+        assert!(
+            reg.commit_assignment(w, whole, PriorityTier::Gate, true, 16_000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn used_cpu_saturates_on_extreme_attempt_reports() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let w = reg
+            .register(now(1), "0.4.18", false, registration("i-sat", 1, 16))
+            .expect("register");
+        let req = ActionResources {
+            cpu_millicores: 1_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(w, req, PriorityTier::Background, false, 1_000)
+            .expect("first");
+        let first = reg.get(w).expect("w").last_assigned_seq;
+        reg.commit_assignment(w, req, PriorityTier::Background, false, 1_000)
+            .expect("second");
+        let second = reg.get(w).expect("w").last_assigned_seq;
+        let huge = u64::MAX / 2 + 1;
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                observed_cpu_millicores: 0,
+                non_guaranteed_observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 0,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(first, huge, false), (second, huge, false)]),
+        );
+        assert_eq!(
+            reg.get(w)
+                .expect("w")
+                .used_cpu_millicores(PriorityTier::Background),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn max_reclaimed_cpu_ratio_checks_full_reservation_not_expected_cpu() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        reg.set_cpu_tuning(gang_config::CpuTuning {
+            max_reclaimed_cpu_ratio: std::num::NonZeroU32::MIN.saturating_add(1),
+            ..gang_config::CpuTuning::default()
+        });
+        let w = reg
+            .register(now(1), "0.4.18", false, registration("i-cap", 1, 16))
+            .expect("register");
+        let first = ActionResources {
+            cpu_millicores: 16_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(w, first, PriorityTier::Background, false, 1_000)
+            .expect("first");
+        let first_seq = reg.get(w).expect("w").last_assigned_seq;
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                observed_cpu_millicores: 1_000,
+                non_guaranteed_observed_cpu_millicores: 1_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 12_600,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(first_seq, 1_000, false)]),
+        );
+        let second = ActionResources {
+            cpu_millicores: 12_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(w, second, PriorityTier::Background, false, 1_000)
+            .expect("second fits within 32_000 ceiling (28_000)");
+        let second_seq = reg.get(w).expect("w").last_assigned_seq;
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                observed_cpu_millicores: 2_000,
+                non_guaranteed_observed_cpu_millicores: 2_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 11_600,
+                sample_seq: 2,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(first_seq, 1_000, false), (second_seq, 1_000, false)]),
+        );
+        // Reserved is 28_000, ceiling is 2 * 16_000 = 32_000.
+        // A 5_000 mc reservation expecting 1_000 mc fits expected (29_000 <= 32_000)
+        // but violates ceiling on full reservation (33_000 > 32_000).
+        let candidate = ActionResources {
+            cpu_millicores: 5_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        assert!(
+            reg.get(w)
+                .expect("w")
+                .check_cpu_fit(
+                    candidate.cpu_millicores,
+                    PriorityTier::Background,
+                    false,
+                    1_000
+                )
+                .is_err()
+        );
+        assert!(
+            reg.commit_assignment(w, candidate, PriorityTier::Background, false, 1_000)
+                .is_err()
+        );
+        // A 4_000 mc reservation expecting 1_000 mc hits the ceiling exactly (32_000).
+        let exact = ActionResources {
+            cpu_millicores: 4_000,
+            ..candidate
+        };
+        assert!(
+            reg.commit_assignment(w, exact, PriorityTier::Background, false, 1_000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn sampled_workers_fill_physical_cores_with_guaranteed_work() {
+        for cores in [2_u64, 8_u64] {
+            let cat = catalog();
+            let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+            let mut spec = registration("i-fill", 1, 16);
+            spec.capacity.cpu_millicores = cores * 1_000;
+            spec.ceilings.cpu_millicores = cores * 1_000;
+            let w = reg
+                .register(now(1), "0.4.18", false, spec)
+                .expect("register");
+            let one_core = ActionResources {
+                cpu_millicores: 1_000,
+                memory: Bytes::gib(1),
+                disk: Bytes::gib(1),
+            };
+            let mut measured = Vec::new();
+            for seq in 1..cores {
+                reg.commit_assignment(w, one_core, PriorityTier::Gate, true, 1_000)
+                    .expect("guaranteed fits");
+                let assign_seq = reg.get(w).expect("w").last_assigned_seq;
+                measured.push((assign_seq, 1_000, false));
+                reg.get_mut(w).expect("w").accept_load(
+                    WorkerLoadSnapshot {
+                        observed_cpu_millicores: seq * 1_000,
+                        non_guaranteed_observed_cpu_millicores: 0,
+                        cpu_psi_percent: 0,
+                        cpu_saturated: false,
+                        reclaimable_cpu_millicores: 0,
+                        sample_seq: seq,
+                        unattributed_cpu_millicores: 0,
+                        higher_tier_cpu: None,
+                    },
+                    Some(&measured),
+                );
+            }
+            // The last physical core must remain available without subtracting headroom.
+            assert_eq!(
+                reg.get(w)
+                    .expect("w")
+                    .effective_cpu_free(PriorityTier::Gate),
+                1_000
+            );
+            assert!(
+                reg.commit_assignment(w, one_core, PriorityTier::Gate, true, 1_000)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn elastic_overcommit_cannot_bypass_headroom_via_base_free() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let w = reg
+            .register(now(1), "0.4.18", false, registration("i-elastic", 1, 16))
+            .expect("register");
+        let busy = ActionResources {
+            cpu_millicores: 14_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(w, busy, PriorityTier::Gate, true, 14_000)
+            .expect("guaranteed");
+        let assign_seq = reg.get(w).expect("w").last_assigned_seq;
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                observed_cpu_millicores: 14_000,
+                non_guaranteed_observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 0,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[(assign_seq, 14_000, false)]),
+        );
+        // base_free == 2_000, headroom == 2_400 so spare == 0.
+        // An elastic attempt with expected (1_000) < base_free (2_000) < reservation (3_000)
+        // would overcommit physical capacity and must NOT bypass headroom.
+        assert_eq!(
+            reg.get(w)
+                .expect("w")
+                .effective_cpu_free(PriorityTier::Background),
+            2_000
+        );
+        let elastic = ActionResources {
+            cpu_millicores: 3_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        assert!(
+            reg.get(w)
+                .expect("w")
+                .check_cpu_fit(
+                    elastic.cpu_millicores,
+                    PriorityTier::Background,
+                    false,
+                    1_000
+                )
+                .is_err()
+        );
+        assert!(
+            reg.commit_assignment(w, elastic, PriorityTier::Background, false, 1_000)
+                .is_err()
+        );
     }
 }
