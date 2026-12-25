@@ -621,18 +621,17 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         let mut token = self
             .stored_token()?
             .filter(|stored| stored.generation == session.generation);
-        let generation = match session.generation {
-            Some(generation) => generation,
-            None => {
-                let generation = LoginGeneration::generate()?;
-                session.generation = Some(generation);
-                if let Some(token) = &mut token {
-                    token.generation = Some(generation);
-                    self.write_bearer(token)?;
-                }
-                session.store(&self.home)?;
-                generation
+        let generation = if let Some(generation) = session.generation {
+            generation
+        } else {
+            let generation = LoginGeneration::generate()?;
+            session.generation = Some(generation);
+            if let Some(token) = &mut token {
+                token.generation = Some(generation);
+                self.write_bearer(token)?;
             }
+            session.store(&self.home)?;
+            generation
         };
         let read = |path: PathBuf| self.home.read(&path);
         Ok(Login {

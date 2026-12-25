@@ -10,8 +10,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use gang_clock::{Clock, Patience, SystemClock, TestClock};
 use gang_tls::{
-    Alpn, Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpSettings,
-    HttpTransport, Progress, RequestBody, ServerTrust, Stage, is_certificate_refused,
+    Alpn, Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest,
+    HttpSettings, HttpTransport, Progress, RequestBody, ServerTrust, Stage, is_certificate_refused,
 };
 use gang_types::{AccessToken, NonZeroBytes, NonZeroDuration, Url};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, LOCATION};

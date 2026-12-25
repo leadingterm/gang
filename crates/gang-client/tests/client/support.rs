@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gang_client::{Client, ClientHome, ClientOptions, Console, LoginProviders, RefreshStarter};
-use gang_clock::{Clock, Patience, TestClock, Timestamp};
+use gang_clock::{Clock, Patience, Sleep, TestClock, Tick, Timestamp};
 use gang_mtls::{CertificateAuthority, KeyPair, ServerCertificateRequest, SubjectName};
 use gang_spi::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError,
@@ -394,8 +395,6 @@ struct ServerState {
     forced: Option<ForcedResponse>,
     scripted: VecDeque<ForcedResponse>,
     requests: Vec<(String, String, Option<String>, String)>,
-    /// Told each time a request is recorded.
-    request_notify: Arc<Notify>,
     device_answers: VecDeque<(u16, Option<u64>)>,
     device_calls: Vec<(String, Timestamp)>,
     device_notify: Arc<Notify>,
@@ -656,18 +655,6 @@ impl FakeServer {
             .count()
     }
 
-    /// Waits until `count` token exchanges have been received.
-    pub async fn exchanges_reaching(&self, count: usize) {
-        let notify = self.state.lock().request_notify.clone();
-        loop {
-            let arrival = notify.notified();
-            if self.exchanges() >= count {
-                return;
-            }
-            arrival.await;
-        }
-    }
-
     /// Answers every later request of every endpoint with `status` and `body`.
     pub fn force_response(&self, status: u16, body: Vec<u8>) {
         self.force_response_with_headers(status, &[], body);
@@ -732,7 +719,6 @@ fn new_state(info: Server<serde_json::Value>, clock: Arc<TestClock>) -> SharedSe
         forced: None,
         scripted: VecDeque::new(),
         requests: Vec::new(),
-        request_notify: Arc::new(Notify::new()),
         device_answers: VecDeque::new(),
         device_calls: Vec::new(),
         device_notify: Arc::new(Notify::new()),
@@ -813,7 +799,6 @@ async fn dispatch(
             bearer.clone(),
             body.clone(),
         ));
-        state.request_notify.notify_waiters();
         if let Some(answer) = state.scripted.pop_front() {
             return forced_response(&answer);
         }
@@ -1575,6 +1560,107 @@ async fn send_oversized_head(callback: &Url) -> Option<String> {
     Some(String::from_utf8_lossy(&answer[..end]).into_owned())
 }
 
+/// The harness's clock as the client under test reads it. It tells the test which waits the
+/// client has begun, so that a test moves time when the client waits for it and never earlier,
+/// and it lets the test set the wall reading, as sleep or the network time set a laptop's, while
+/// the monotonic reading goes on as it does.
+pub struct ObservedClock {
+    inner: Arc<TestClock>,
+    offset_millis: AtomicI64,
+    sleeps: Mutex<Vec<Duration>>,
+    begun: Notify,
+}
+
+impl ObservedClock {
+    #[must_use]
+    pub fn new(inner: Arc<TestClock>) -> Self {
+        Self {
+            inner,
+            offset_millis: AtomicI64::new(0),
+            sleeps: Mutex::new(Vec::new()),
+            begun: Notify::new(),
+        }
+    }
+
+    pub fn advance(&self, by: Duration) {
+        self.inner.advance(by);
+    }
+
+    pub fn set_wall(&self, by_millis: i64) {
+        self.offset_millis.store(by_millis, Ordering::SeqCst);
+    }
+
+    /// How many sleeps of `length` have been begun.
+    #[must_use]
+    pub fn sleeping(&self, length: Duration) -> usize {
+        self.sleeps
+            .lock()
+            .iter()
+            .filter(|begun| **begun == length)
+            .count()
+    }
+
+    /// Waits until `count` sleeps of `length` have been begun.
+    pub async fn until_sleeping(&self, length: Duration, count: usize) {
+        awaiting(&format!("{count} sleeps of {length:?}"), async {
+            loop {
+                let begun = self.begun.notified();
+                if self.sleeping(length) >= count {
+                    return;
+                }
+                begun.await;
+            }
+        })
+        .await;
+    }
+
+    /// Waits for `awaited`, which waits in sleeps of `length`, and lets each of them pass as it
+    /// is begun.
+    pub async fn passing<F: Future>(&self, length: Duration, awaited: F) -> F::Output {
+        awaiting(
+            &format!("a task that waits in sleeps of {length:?}"),
+            async {
+                let mut awaited = pin!(awaited);
+                let mut passed = 0;
+                loop {
+                    let begun = self.begun.notified();
+                    let sleeping = self.sleeping(length);
+                    if sleeping > passed {
+                        passed = sleeping;
+                        self.inner.advance(length);
+                        continue;
+                    }
+                    tokio::select! {
+                        output = &mut awaited => return output,
+                        () = begun => {}
+                    }
+                }
+            },
+        )
+        .await
+    }
+}
+
+impl Clock for ObservedClock {
+    fn wall(&self) -> Timestamp {
+        let offset = self.offset_millis.load(Ordering::SeqCst);
+        let now = self.inner.wall().as_unix_millis();
+        Timestamp::from_unix_millis(now.saturating_add_signed(offset))
+    }
+
+    fn monotonic(&self) -> Tick {
+        self.inner.monotonic()
+    }
+
+    fn sleep_until(&self, deadline: Tick) -> Sleep {
+        self.sleeps
+            .lock()
+            .push(deadline.saturating_duration_since(self.inner.monotonic()));
+        self.begun.notify_waiters();
+        self.inner.sleep_until(deadline)
+    }
+}
+
 /// The state every login test starts from: a temporary client home, a fake server, fake
 /// providers and a console in the requested mode, all sharing one clock.
 pub struct Harness {
@@ -1640,6 +1726,26 @@ impl Harness {
             self.console.clone(),
             self.clock.clone(),
         )
+    }
+
+    /// Creates a fresh client over the shared home, providers and console, reading the shared
+    /// clock through an [`ObservedClock`], which is returned beside it.
+    #[must_use]
+    pub fn observed_client(
+        &self,
+    ) -> (
+        Client<FakeProviders, FakeConsole, Arc<ObservedClock>>,
+        Arc<ObservedClock>,
+    ) {
+        let time = Arc::new(ObservedClock::new(self.clock.clone()));
+        let client = Client::new(
+            self.home.clone(),
+            ClientOptions::default(),
+            self.providers.clone(),
+            self.console.clone(),
+            time.clone(),
+        );
+        (client, time)
     }
 
     /// Returns the console the clients created by [`Harness::client`] use.

@@ -180,11 +180,20 @@ async fn stale_token_is_answered_at_once_and_starts_one_replacement() {
 #[tokio::test]
 async fn expiring_tokens_share_one_exchange_and_are_answered_with_its_token() {
     let harness = logged_in_with(EXPIRING).await;
-    let client = harness.client();
+    let (client, time) = harness.observed_client();
     let request = request_for(&harness, "/cache/blob");
     let starter = InProcessRefresh::through(&client);
 
-    let replies = join_all((0..8).map(|_| client.get(&request, &starter)).collect()).await;
+    // The callers that find the renewal lock taken try it again after each retry delay.
+    let retry = gang_client::ClientOptions::default()
+        .api_retry_initial_backoff
+        .get();
+    let replies = time
+        .passing(
+            retry,
+            join_all((0..8).map(|_| client.get(&request, &starter)).collect()),
+        )
+        .await;
 
     assert_eq!(starter.count(), 8, "every caller starts a replacement");
     for reply in replies {

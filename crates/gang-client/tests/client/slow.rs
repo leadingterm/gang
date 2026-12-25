@@ -8,16 +8,15 @@
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
 use gang_client::{
     Client, ClientError, ClientOptions, ProofSource, Refresh, RefreshStarter, WorkloadLogin,
 };
-use gang_clock::{Clock, Sleep, TestClock, Tick, Timestamp};
+use gang_clock::{Clock, Sleep, TestClock};
 use gang_types::Url;
-use parking_lot::Mutex;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -26,106 +25,6 @@ use tokio::task::JoinHandle;
 use super::support::*;
 
 type TestClient = Client<FakeProviders, FakeConsole, Arc<ObservedClock>>;
-
-/// The harness's clock as the client under test reads it. It tells the test which waits the
-/// client has begun, so that a test moves time when the client waits for it and never earlier,
-/// and it lets the test set the wall reading, as sleep or the network time set a laptop's, while
-/// the monotonic reading goes on as it does.
-struct ObservedClock {
-    inner: Arc<TestClock>,
-    offset_millis: AtomicI64,
-    sleeps: Mutex<Vec<Duration>>,
-    begun: Notify,
-}
-
-impl ObservedClock {
-    fn new(inner: Arc<TestClock>) -> Self {
-        Self {
-            inner,
-            offset_millis: AtomicI64::new(0),
-            sleeps: Mutex::new(Vec::new()),
-            begun: Notify::new(),
-        }
-    }
-
-    fn advance(&self, by: Duration) {
-        self.inner.advance(by);
-    }
-
-    fn set_wall(&self, by_millis: i64) {
-        self.offset_millis.store(by_millis, Ordering::SeqCst);
-    }
-
-    /// How many sleeps of `length` have been begun.
-    fn sleeping(&self, length: Duration) -> usize {
-        self.sleeps
-            .lock()
-            .iter()
-            .filter(|begun| **begun == length)
-            .count()
-    }
-
-    /// Waits until `count` sleeps of `length` have been begun.
-    async fn until_sleeping(&self, length: Duration, count: usize) {
-        awaiting(&format!("{count} sleeps of {length:?}"), async {
-            loop {
-                let begun = self.begun.notified();
-                if self.sleeping(length) >= count {
-                    return;
-                }
-                begun.await;
-            }
-        })
-        .await;
-    }
-
-    /// Waits for `awaited`, which waits in sleeps of `length`, and lets each of them pass as it
-    /// is begun.
-    async fn passing<F: Future>(&self, length: Duration, awaited: F) -> F::Output {
-        awaiting(
-            &format!("a task that waits in sleeps of {length:?}"),
-            async {
-                let mut awaited = pin!(awaited);
-                let mut passed = 0;
-                loop {
-                    let begun = self.begun.notified();
-                    let sleeping = self.sleeping(length);
-                    if sleeping > passed {
-                        passed = sleeping;
-                        self.inner.advance(length);
-                        continue;
-                    }
-                    tokio::select! {
-                        output = &mut awaited => return output,
-                        () = begun => {}
-                    }
-                }
-            },
-        )
-        .await
-    }
-}
-
-impl Clock for ObservedClock {
-    fn wall(&self) -> Timestamp {
-        let offset = self.offset_millis.load(Ordering::SeqCst);
-        let now = self.inner.wall().as_unix_millis();
-        Timestamp::from_unix_millis(now.saturating_add_signed(offset))
-    }
-
-    fn monotonic(&self) -> Tick {
-        self.inner.monotonic()
-    }
-
-    fn sleep_until(&self, deadline: Tick) -> Sleep {
-        self.sleeps
-            .lock()
-            .push(deadline.saturating_duration_since(self.inner.monotonic()));
-        self.begun.notify_waiters();
-        self.inner.sleep_until(deadline)
-    }
-}
-
 /// How long a renewal that cannot take the renewal lock, or has a connection cut, waits before
 /// it tries again.
 fn retry() -> Duration {
@@ -262,14 +161,7 @@ async fn through_front(
     let session = std::fs::read_to_string(&path).expect("reading the session");
     std::fs::write(&path, session.replace(server.as_str(), front.url.as_str()))
         .expect("pointing the session at the front");
-    let time = Arc::new(ObservedClock::new(harness.clock.clone()));
-    let client = Client::new(
-        harness.home.clone(),
-        ClientOptions::default(),
-        harness.providers.clone(),
-        harness.console().clone(),
-        time.clone(),
-    );
+    let (client, time) = harness.observed_client();
     (front, Arc::new(client), time)
 }
 
@@ -611,18 +503,13 @@ fn record_renewing(harness: &Harness, doing: &str) {
     std::fs::write(harness.home.renewal_file(), record.to_string()).expect("writing the record");
 }
 
-#[tokio::test]
-async fn a_login_during_a_renewal_does_not_wait_for_it_and_wins() {
-    let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
-    let (_front, client, _time) = through_front(&harness, Duration::from_mins(5), Vec::new()).await;
-    let (entered, release) = harness.server.hold_next_mint();
-    let renewal = renewing(&client);
-    awaiting("the request to reach the server", entered.notified()).await;
+/// Logs in anew through the workload proof while an exchange waits at the server: the login does
+/// not wait for it.
+async fn login_again(harness: &Harness) -> gang_client::LoggedIn {
     let source = harness.home.dir().with_file_name("proof");
     let server = harness.server.url();
     let name = provider("google");
-
-    let logged_in = awaiting(
+    awaiting(
         "the login, which must not wait for the renewal",
         harness.client().login_workload(WorkloadLogin {
             server: &server,
@@ -632,7 +519,19 @@ async fn a_login_during_a_renewal_does_not_wait_for_it_and_wins() {
         }),
     )
     .await
-    .expect("the login completes while the renewal waits for its answer");
+    .expect("the login completes while the renewal waits for its answer")
+}
+
+#[tokio::test]
+async fn a_login_during_a_renewal_does_not_wait_for_it_and_wins() {
+    let harness = Harness::start_plain(ConsoleMode::Silent, google()).await;
+    let (_front, client, _time) = through_front(&harness, Duration::from_mins(5), Vec::new()).await;
+    let (entered, release) = harness.server.hold_next_mint();
+    let renewal = renewing(&client);
+    awaiting("the request to reach the server", entered.notified()).await;
+    let name = provider("google");
+
+    let logged_in = login_again(&harness).await;
     let stored = std::fs::read(harness.home.token_file()).expect("the login's token");
     release.notify_one();
     let renewed = awaiting("the renewal to end", renewal)
@@ -660,20 +559,7 @@ async fn a_renewal_that_fails_after_a_login_replaced_its_own_ends_as_superseded(
     let (entered, release) = harness.server.hold_next_mint();
     let renewal = renewing(&client);
     awaiting("the request to reach the server", entered.notified()).await;
-    let source = harness.home.dir().with_file_name("proof");
-    let server = harness.server.url();
-    let name = provider("google");
-    awaiting(
-        "the login, which must not wait for the renewal",
-        harness.client().login_workload(WorkloadLogin {
-            server: &server,
-            provider: &name,
-            source: ProofSource::File { path: source },
-            ca_pin: None,
-        }),
-    )
-    .await
-    .expect("the login completes while the renewal waits for its answer");
+    let _logged_in = login_again(&harness).await;
     let session = std::fs::read(harness.home.session_file()).expect("the login's session");
     let token = std::fs::read(harness.home.token_file()).expect("the login's token");
     harness
@@ -715,20 +601,7 @@ async fn a_command_whose_exchange_fails_after_a_login_replaced_its_own_uses_the_
         tokio::spawn(async move { client.token().await })
     };
     awaiting("the request to reach the server", entered.notified()).await;
-    let source = harness.home.dir().with_file_name("proof");
-    let server = harness.server.url();
-    let name = provider("google");
-    awaiting(
-        "the login, which must not wait for the renewal",
-        harness.client().login_workload(WorkloadLogin {
-            server: &server,
-            provider: &name,
-            source: ProofSource::File { path: source },
-            ca_pin: None,
-        }),
-    )
-    .await
-    .expect("the login completes while the renewal waits for its answer");
+    let _logged_in = login_again(&harness).await;
     harness
         .server
         .force_response(403, br#"{"message":"principal revoked"}"#.to_vec());

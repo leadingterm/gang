@@ -157,15 +157,6 @@ pub(crate) enum RenewalRecord {
     },
 }
 
-impl RenewalRecord {
-    /// The exchange that wrote the record.
-    pub(crate) fn id(&self) -> ExchangeId {
-        match self {
-            Self::Starting { id, .. } | Self::Renewing { id, .. } | Self::Failed { id, .. } => *id,
-        }
-    }
-}
-
 /// What the renewal a caller gave up on is stuck on: the cause of a
 /// [`ClientError::TokenRefreshTimedOut`].
 #[derive(Debug, Clone, PartialEq, Eq)]

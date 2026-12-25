@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use gang_clock::{Clock, Patience};
 use gang_tls::{
-    Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
-    HttpTransport, RequestBody, ServerTrust,
+    Answer, Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme,
+    HttpSettings, HttpTransport, RequestBody, ServerTrust,
 };
 use gang_types::Url;
 use http::{Method, StatusCode};
