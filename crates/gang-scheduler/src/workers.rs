@@ -689,10 +689,10 @@ impl Worker {
             expected_cpu
         };
         if self.inflight_attempts == 0 || self.live_load.is_none() {
-            return if fit_cpu <= self.ledger.free().cpu_millicores {
+            return if reservation_cpu <= self.ledger.free().cpu_millicores {
                 Ok(fit_cpu)
             } else {
-                Err(fit_cpu)
+                Err(reservation_cpu)
             };
         }
         if self.is_cpu_blocked(tier) {
@@ -2281,6 +2281,49 @@ mod tests {
         );
         assert!(
             reg.commit_assignment(w, elastic, PriorityTier::Background, false, 1_000)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_sampled_worker_rejects_reservation_above_physical() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let w = reg
+            .register(now(1), "0.4.18", false, registration("i-empty", 1, 16))
+            .expect("register");
+        reg.get_mut(w).expect("w").accept_load(
+            WorkerLoadSnapshot {
+                observed_cpu_millicores: 0,
+                non_guaranteed_observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 0,
+                sample_seq: 1,
+                unattributed_cpu_millicores: 0,
+                higher_tier_cpu: None,
+            },
+            Some(&[]),
+        );
+        let worker = reg.get(w).expect("w");
+        assert_eq!(worker.inflight_attempts, 0);
+        assert!(worker.live_load.is_some());
+        let oversized = ActionResources {
+            cpu_millicores: 20_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        assert_eq!(
+            worker.check_cpu_fit(
+                oversized.cpu_millicores,
+                PriorityTier::Background,
+                false,
+                4_000,
+            ),
+            Err(oversized.cpu_millicores)
+        );
+        assert!(
+            reg.commit_assignment(w, oversized, PriorityTier::Background, false, 4_000)
                 .is_err()
         );
     }
