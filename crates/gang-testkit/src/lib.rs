@@ -16,6 +16,7 @@
 //! - [`ready_now`]: polls a future once, for tests asserting that an operation completes without waiting.
 //! - [`must_ready`]: polls once and asserts that a future completes without waiting.
 //! - [`FakeCache`]: a cache whose stores are in memory.
+//! - [`ClosedPort`]: a loopback port that refuses connections and that nothing else can take.
 //! - [`TestSigner`], [`FailingSigner`], [`WrongKeySigner`], [`GarbageSigner`]: deterministic certificate signers.
 //! - [`TestAuthority`] and [`TestLeaf`]: a throwaway certificate authority that issues TLS test certificates.
 //! - [`FakeRepository`]: an in-memory state repository with failure injection.
@@ -43,6 +44,7 @@ mod builders;
 mod cache;
 mod call_log;
 mod child_test;
+mod closed_port;
 /// Shared contract checks for database implementations.
 pub mod database_contract;
 mod errors;
@@ -92,6 +94,7 @@ pub use builders::{fleet, fleet_of, fleet_policy, scheduled_minimum};
 pub use cache::FakeCache;
 pub use call_log::CallLog;
 pub use child_test::ChildTest;
+pub use closed_port::ClosedPort;
 pub use database_contract::Fixture;
 pub use errors::assert_sources_not_repeated;
 pub use fake_dynamodb::{FakeDynamoDb, FakeDynamoError};

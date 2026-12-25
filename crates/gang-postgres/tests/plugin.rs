@@ -3,7 +3,6 @@
 mod support;
 
 use std::error::Error;
-use std::net::TcpListener;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::Path;
 use std::time::Duration;
@@ -17,7 +16,7 @@ use gang_spi::{
     RecordVersion, Renewal, ScalingAuditEvent, ScalingEventKind, ScalingEventSeq,
     StateRepositoryPort, Takeover,
 };
-use gang_testkit::{POSTGRES_ARCHIVE_ENV, PostgresServer, SUPERUSER, shared_postgres};
+use gang_testkit::{ClosedPort, POSTGRES_ARCHIVE_ENV, PostgresServer, SUPERUSER, shared_postgres};
 use gang_types::{
     CertSerial, FleetName, Identity, InstanceId, NonZeroDuration, Principal, ProviderName, WorkerId,
 };
@@ -585,11 +584,9 @@ async fn current_schema_reopen_preserves_record_sequence_fencing() -> Result<(),
 
 #[tokio::test]
 async fn unreachable_server_is_unavailable() -> Result<(), Box<dyn Error>> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let closed = ClosedPort::bind()?;
     let mut config = PostgresConfig::new("127.0.0.1", "postgres", SUPERUSER);
-    config.port = NonZeroU16::new(port).ok_or("listener port is zero")?;
+    config.port = NonZeroU16::new(closed.address().port()).ok_or("closed port is zero")?;
     config.tls = Tls::Disable;
     config.connect_timeout = NonZeroDuration::from_secs(1);
     let db = support::build(config)?;
