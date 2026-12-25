@@ -33,8 +33,9 @@
 //!   messages take no time.
 //!
 //! The bar compares against both v0.4.16 (decay 10s, headroom 5%) and v0.4.17 (decay 3s, headroom
-//! 5%) in this replay so the model's ~+4 pp offset cancels: beat v0.4.17 on every window a-e and
-//! v0.4.16 by at least 5 pp where it burned under 70%.
+//! 5%) in this replay so the model's ~+4 pp offset cancels: within 1.0 pp of v0.4.17 on every
+//! window a-e (to absorb discrete-event phase jitter) and at least 5 pp above v0.4.16 where it
+//! burned under 70%.
 
 #![cfg(test)]
 #![allow(
@@ -51,9 +52,9 @@ use std::time::Duration;
 use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, CpuTuning};
 use gang_engine::{
-    AttemptCgroupSample, AttemptRegistration, CpuPoolSample, MemoryPoolSample, SampleProbe,
-    SamplingConfig, SamplingRegistry, TrackedAttemptGuard, WorkerSampler, kill_channel,
-    worker_load,
+    AttemptCgroupSample, AttemptRegistration, CpuHostSample, CpuPoolSample, MemoryPoolSample,
+    SampleProbe, SamplingConfig, SamplingRegistry, TrackedAttemptGuard, WorkerSampler,
+    kill_channel, worker_load,
 };
 use gang_scheduler::{
     AdmissionRequest, AttemptUsage, AttemptUsageUpdate, CompletionStatus, DeclineReason,
@@ -207,6 +208,7 @@ fn phases(index: usize, row: &Row) -> Vec<(u64, u64)> {
 #[derive(Default)]
 struct Pool {
     usage_us: u64,
+    host_usage_us: u64,
     psi_us: u64,
     attempts: HashMap<String, (u64, u64)>,
 }
@@ -247,6 +249,14 @@ impl SampleProbe for FluidProbe {
         CpuPoolSample {
             usage_usec: Some(pool.usage_us),
             psi_total_usec: Some(pool.psi_us),
+        }
+    }
+
+    fn read_cpu_host(&self) -> CpuHostSample {
+        let pool = self.0.lock();
+        CpuHostSample {
+            usage_usec: Some(pool.host_usage_us),
+            capacity_millicores: HOST_MC,
         }
     }
 
@@ -316,6 +326,7 @@ struct Totals {
     cpu_work: u64,
     cpu_work_phased: u64,
     saturation_flips: u64,
+    max_unattributed_mc: u64,
 }
 
 struct Replay {
@@ -785,6 +796,7 @@ impl Replay {
                 }
             }
             pool.usage_us += served_total * STEP_MS;
+            pool.host_usage_us += (served_total + self.outside_mc) * STEP_MS;
             pool.psi_us += (STEP_MS as f64 * 1_000.0 * psi) as u64;
             if measuring {
                 self.totals.served_us += served_total * STEP_MS;
@@ -921,6 +933,14 @@ impl Replay {
                     })
                     .collect();
                 let report = load.as_ref().map(|load| worker_load(load).expect("report"));
+                if self.measuring()
+                    && let Some(unattributed) = report
+                        .as_ref()
+                        .map(|report| report.load.unattributed_cpu_millicores)
+                {
+                    self.totals.max_unattributed_mc =
+                        self.totals.max_unattributed_mc.max(unattributed);
+                }
                 self.event(
                     worker,
                     WorkerEvent::KeepAlive {
@@ -1024,6 +1044,7 @@ struct Outcome {
     mean_attempts_per_worker: f64,
     phased_cpu_share_percent: f64,
     flips_per_worker_minute: f64,
+    max_unattributed_mc: u64,
 }
 
 /// Replays one window.
@@ -1061,21 +1082,20 @@ fn replay_window(window: &Window, tuning: CpuTuning) -> Outcome {
         gate_wait_p50_s: percentile_f(&mut waits, 50),
         reservation_ratio: totals.reserved_ratio_sum / totals.reserved_ratio_n.max(1) as f64,
         reservation_vs_use: totals.reserved_sum as f64 / totals.use_with_headroom_sum.max(1) as f64,
-        phased_share_percent: replay.phased_started as f64 * 100.0
-            / replay.totals.started.max(1) as f64,
-        started_per_second: replay.totals.started as f64 / seconds,
-        mean_attempts_per_worker: replay.totals.running_ms as f64
-            / (MEASURED_MS as f64 * WORKERS as f64),
-        phased_cpu_share_percent: replay.totals.cpu_work_phased as f64 * 100.0
-            / replay.totals.cpu_work.max(1) as f64,
-        flips_per_worker_minute: replay.totals.saturation_flips as f64
+        phased_share_percent: replay.phased_started as f64 * 100.0 / totals.started.max(1) as f64,
+        started_per_second: totals.started as f64 / seconds,
+        mean_attempts_per_worker: totals.running_ms as f64 / (MEASURED_MS as f64 * WORKERS as f64),
+        phased_cpu_share_percent: totals.cpu_work_phased as f64 * 100.0
+            / totals.cpu_work.max(1) as f64,
+        flips_per_worker_minute: totals.saturation_flips as f64
             / (MEASURED_MS as f64 / 60_000.0 * WORKERS as f64),
+        max_unattributed_mc: totals.max_unattributed_mc,
     }
 }
 
 fn report(label: &str, outcome: &Outcome) {
     eprintln!(
-        "REPLAY {label} window={} ec2_cpu={:.1}% (recorded {:.1}%) pool={:.2} reserved={:.2} saturated={:.1}% held_idle_cores={:.2} declines_per_hour={:.0} small_p95={:.3} gate_p95={:.3} phased_p95={:.3} gate_wait_p50_s={:.1} reservation_vs_recorded={:.2} reservation_vs_use={:.2} phased_share={:.1}% phased_cpu_share={:.0}% flips_per_worker_minute={:.2} started_per_s={:.2} running_per_worker={:.2}",
+        "REPLAY {label} window={} ec2_cpu={:.1}% (recorded {:.1}%) pool={:.2} reserved={:.2} saturated={:.1}% held_idle_cores={:.2} declines_per_hour={:.0} small_p95={:.3} gate_p95={:.3} phased_p95={:.3} gate_wait_p50_s={:.1} reservation_vs_recorded={:.2} reservation_vs_use={:.2} phased_share={:.1}% phased_cpu_share={:.0}% flips_per_worker_minute={:.2} started_per_s={:.2} running_per_worker={:.2} unattributed_max_mc={}",
         outcome.window,
         outcome.ec2_percent,
         outcome.reference,
@@ -1095,6 +1115,7 @@ fn report(label: &str, outcome: &Outcome) {
         outcome.flips_per_worker_minute,
         outcome.started_per_second,
         outcome.mean_attempts_per_worker,
+        outcome.max_unattributed_mc,
     );
 }
 
@@ -1137,6 +1158,11 @@ fn assert_ships(index: usize) {
         "window {}: reservations fell to {:.2} of the recorded ones",
         outcome.window,
         outcome.reservation_ratio
+    );
+    assert!(
+        outcome.max_unattributed_mc > 0,
+        "window {}: read_cpu_host() must produce non-zero unattributed CPU",
+        outcome.window
     );
 }
 

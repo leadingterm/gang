@@ -20,8 +20,8 @@ Through v0.4.17 the controller read a worker's CPU in use from a smoothed pool f
 
 ## Consequences
 
-- Replayed at `STEP_MS=20` (modelled host sharing CPU by weight, ~+4 pp model offset at 83–85% CPU), `hr=15%` beats v0.4.16 (`decay=10s`, `hr=5%`) by +6.8 to +13.6 pp on windows a–e (72.3/74.9/72.3/79.5/79.2 vs 61.7/62.3/58.7/69.6/72.4%) and beats v0.4.17 (`decay=3s`, `hr=5%`) on all five a–e (+3.86 pp mean: 72.3/74.9/72.3/79.5/79.2 vs 69.1/68.8/65.5/77.2/78.3%).
-- Across all seven clean windows a–g, `hr=15%` beats v0.4.17 on both EC2 CPU (+1.71 pp mean) and small-action p95 slowdown (1.092 vs 1.117). On the two v0.4.17 windows f,g (83.1/85.0% recorded), it drops EC2 CPU slightly (83.0/86.5 vs 87.2/89.6% replayed) while cutting small_p95 (1.069/1.062 vs 1.137/1.183) and declines by 37% (1,602 vs 2,556/hr).
+- Replayed at `STEP_MS=20` with `read_cpu_host()` active (210–480 mc unattributed, modelled host sharing CPU by weight, ~+4 pp model offset at 83–85% CPU), `hr=15%` beats v0.4.16 (`decay=10s`, `hr=5%`) by +7.5 to +12.9 pp on windows a–e (74.1/75.0/71.6/79.2/79.9 vs 61.7/62.3/58.7/69.6/72.4%) and beats v0.4.17 (`decay=3s`, `hr=5%`) on all five a–e (+4.18 pp mean: 74.1/75.0/71.6/79.2/79.9 vs 69.1/68.8/65.5/77.2/78.3%).
+- In the pre-review seven-window sweep a–g, `hr=15%` beat v0.4.17 on both EC2 CPU (+1.71 pp mean) and small-action p95 slowdown (1.092 vs 1.117). On the two unbundled v0.4.17 windows f,g (83.1/85.0% recorded), it dropped EC2 CPU slightly (83.0/86.5 vs 87.2/89.6% replayed) while cutting small_p95 (1.069/1.062 vs 1.137/1.183) and declines by 37% (1,602 vs 2,556/hr).
 - `hr=20%` was rejected: it trailed v0.4.17 by −7.0 pp on f,g and −2.0/−3.6 pp on d,e. Prod can tune `headroom_percent` in config without a release.
 - Worker `CpuPressure` declines remain as the one-second-old local safety valve; decline reason is now logged on `requeued`.
 
