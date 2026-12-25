@@ -10,7 +10,7 @@ use bytes::Bytes;
 use gang_clock::{Clock, Patience, Tick, Timestamp};
 use gang_tls::{
     Dialing, HttpClient, HttpError, HttpProtocol, HttpReply, HttpRequest, HttpScheme, HttpSettings,
-    HttpTransport, Progress, RequestBody, ServerTrust,
+    HttpTransport, RequestBody, ServerTrust,
 };
 use gang_types::{AccessToken, CertSerial, DeviceSecret, Identity, Url};
 use gang_wire::routes::{self, Method, Route};
@@ -26,24 +26,6 @@ use serde::de::DeserializeOwned;
 
 use crate::errors::ClientError;
 use crate::options::ClientOptions;
-
-/// How an exchange that is not an interactive command's is carried out.
-#[derive(Clone, Default)]
-pub(crate) struct Exchange {
-    /// Told the stages the exchange's connections reach.
-    pub progress: Option<Arc<dyn Progress>>,
-    /// When nobody waits for the exchange: how long it may go on. Every connection and every
-    /// request takes its share of the time left, never less than the interactive limits, and a
-    /// request that was sent and not answered is sent again, on a new connection.
-    ///
-    /// Sending it again until the time is up is never worse than giving up. If the first request
-    /// was processed, its answer is lost and so is anything it rotated, whether this exchange or
-    /// the next presents the old credential once the server no longer shares the grant between
-    /// presentations; if it never arrived, the old credential is still good and only a repeat
-    /// uses it. Many repeats fall inside the server's reuse window, which is what the short wait
-    /// for each answer buys.
-    pub patience: Option<Patience>,
-}
 
 /// An HTTP client bound to one Gang server.
 ///
@@ -86,16 +68,24 @@ impl ServerApi {
         options: &ClientOptions,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ClientError> {
-        Self::for_exchange(base, trust, options, clock, Exchange::default())
+        Self::for_exchange(base, trust, options, clock, Dialing::default())
     }
 
-    /// As [`ServerApi::try_new`], for an exchange carried out as `exchange` says.
+    /// As [`ServerApi::try_new`], for an exchange whose connections are opened as `dialing` says:
+    /// with a patience, nobody waits for it, and it is sent again on a new connection when
+    /// nothing answers, until the patience is spent.
+    ///
+    /// Sending it again is never worse than giving up. If the first request was processed, its
+    /// answer and anything it rotated are lost whether or not it is presented again; if it
+    /// never arrived, the old credential is still good and only a repeat uses it. Many repeats
+    /// fall inside the time the server shares one grant between presentations of a token, which
+    /// is what the short wait for each answer buys.
     pub(crate) fn for_exchange(
         base: &Url,
         trust: ServerTrust<'_>,
         options: &ClientOptions,
         clock: Arc<dyn Clock>,
-        exchange: Exchange,
+        dialing: Dialing,
     ) -> Result<Self, ClientError> {
         let scheme = HttpScheme::of(base)
             .ok_or_else(|| ClientError::UnsupportedServerUrl { url: base.clone() })?;
@@ -103,6 +93,7 @@ impl ServerApi {
             HttpScheme::Https => (HttpTransport::Tls { trust }, HttpProtocol::Negotiated),
             HttpScheme::Http => (HttpTransport::Plain, HttpProtocol::Http2),
         };
+        let patience = dialing.patience;
         let http = HttpClient::try_new_dialing(
             &HttpSettings {
                 transport,
@@ -111,10 +102,7 @@ impl ServerApi {
                 max_body: options.max_response_size,
                 clock: clock.clone(),
             },
-            Dialing {
-                patience: exchange.patience,
-                progress: exchange.progress,
-            },
+            dialing,
         )
         .map_err(|error| client_error(base, error))?;
         Ok(Self {
@@ -125,7 +113,7 @@ impl ServerApi {
             retry_initial: options.api_retry_initial_backoff.get(),
             retry_max: options.api_retry_max_backoff.get(),
             retry_budget: options.api_retry_budget.get(),
-            patience: exchange.patience,
+            patience,
         })
     }
 

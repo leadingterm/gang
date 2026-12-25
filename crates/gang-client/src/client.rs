@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gang_clock::{Clock, Patience, Timestamp};
 use gang_spi::{LoginGrant, LoginPort, LoginRequest, LoginSupport, PortError};
-use gang_tls::ServerTrust;
+use gang_tls::{Dialing, ServerTrust};
 use gang_types::{
     AccessToken, CaPin, CertSerial, Identity, Proof, ProviderName, RefreshToken, Url,
 };
@@ -20,7 +20,7 @@ use gang_wire::{
 };
 use serde_json::Value;
 
-use crate::api::{Exchange, ServerApi};
+use crate::api::ServerApi;
 use crate::bazelrc;
 use crate::browser::LocalBrowser;
 use crate::console::Console;
@@ -655,9 +655,9 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             ServerTrust::from(session.ca_pin.as_ref()),
             &self.options,
             self.clock.clone(),
-            Exchange {
-                progress: Some(renewal.notes.clone()),
+            Dialing {
                 patience,
+                progress: Some(renewal.notes.clone()),
             },
         );
         let minted = match api {
