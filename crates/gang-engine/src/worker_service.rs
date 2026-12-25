@@ -701,6 +701,8 @@ fn parse_reported_completion(
             remote_bytes = stats.remote_bytes,
             relayed_blobs = stats.relayed_blobs,
             relayed_bytes = stats.relayed_bytes,
+            tree_levels = stats.tree_levels,
+            tree_wait_micros = stats.tree_wait_micros,
             remote_source,
             completion_code,
             executed_exit_code = parsed.0.execution_timestamps.map(|_| parsed.1.exit_code),
@@ -1242,6 +1244,79 @@ mod tests {
         ));
         assert_eq!(status.code(), Code::FailedPrecondition);
         assert_eq!(status.message(), super::RETIREMENT_UNSUPPORTED_MESSAGE);
+    }
+
+    /// The fields of the events one test logs, by name.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<parking_lot::Mutex<Vec<HashMap<&'static str, String>>>>);
+
+    struct Fields(HashMap<&'static str, String>);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(HashMap::new());
+            event.record(&mut fields);
+            self.0.lock().push(fields.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn the_log_line_of_an_attempts_input_hydration_carries_its_tree_levels_and_wait() -> TestResult
+    {
+        let logged = Logged::default();
+        let completed = proto::Completed {
+            attempt: "00000000-0000-4000-8000-000000000001".to_owned(),
+            outcome: Some(CompletedOutcome::Result(ActionResult::default())),
+            input_fetch: Some(proto::InputFetchStats {
+                elapsed_millis: 104,
+                relayed_blobs: 12,
+                tree_levels: 11,
+                tree_wait_micros: 93_500,
+                ..proto::InputFetchStats::default()
+            }),
+        };
+        let worker = WorkerId::try_new("inst-log-00000000-0000-4000-8000-000000000001")?;
+
+        let parsed = gang_testkit::with_subscriber(logged.clone(), || {
+            super::parse_reported_completion(completed, &mut HashMap::new(), &worker)
+        });
+        parsed.map_err(|error| format!("{error:?}"))?;
+
+        let lines = logged.0.lock();
+        let line = lines
+            .iter()
+            .find(|fields| {
+                fields
+                    .get("message")
+                    .is_some_and(|message| message.contains("input hydration finished"))
+            })
+            .ok_or("the line was logged")?;
+        assert_eq!(line["tree_levels"], "11");
+        assert_eq!(line["tree_wait_micros"], "93500");
+        assert_eq!(line["relayed_blobs"], "12");
+        Ok(())
     }
 
     #[tokio::test]
@@ -2381,6 +2456,8 @@ mod tests {
                     remote_bytes: 50,
                     relayed_blobs: 3,
                     relayed_bytes: 700,
+                    tree_levels: 4,
+                    tree_wait_micros: 9_000,
                     remote_source: proto::InputFetchSource::Direct.into(),
                 }),
                 attempt,

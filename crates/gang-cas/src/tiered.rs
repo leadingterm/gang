@@ -3,14 +3,17 @@
 use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
+use gang_clock::{Clock, SystemClock};
 use gang_spi::EngineStore;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
@@ -79,6 +82,10 @@ pub struct ReadStats {
     pub relayed_blobs: u64,
     /// Logical bytes represented by the relayed reads.
     pub relayed_bytes: u64,
+    /// Levels of the input directory tree the attempt waited for blobs of.
+    pub tree_levels: u64,
+    /// Time the attempt spent waiting in those levels.
+    pub tree_wait: Duration,
 }
 
 /// An attempt's read tally and the relay slots it has reserved.
@@ -191,7 +198,6 @@ impl<F, S> Clone for Tiered<F, S> {
     }
 }
 
-#[derive(Debug)]
 struct TieredInner<F, S> {
     fast: F,
     slow: S,
@@ -200,6 +206,19 @@ struct TieredInner<F, S> {
     relay: Option<Arc<Relay>>,
     /// Digests whose current fill the relay served, until the attempt that receives it is credited.
     relayed_fills: Mutex<HashSet<CacheKey>>,
+    /// Times what an attempt waits for in its input tree.
+    clock: Arc<dyn Clock>,
+}
+
+impl<F: fmt::Debug, S: fmt::Debug> fmt::Debug for TieredInner<F, S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TieredInner")
+            .field("fast", &self.fast)
+            .field("slow", &self.slow)
+            .field("relay", &self.relay)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<F, S> Tiered<F, S> {
@@ -213,6 +232,13 @@ impl<F, S> Tiered<F, S> {
     /// attempts that track their reads.
     #[must_use]
     pub fn with_relay(fast: F, slow: S, relay: Option<Arc<Relay>>) -> Self {
+        Self::with_clock(fast, slow, relay, Arc::new(SystemClock::new()))
+    }
+
+    /// Creates a [`Tiered`] like [`Self::with_relay`] whose attempts time their waits for the
+    /// input tree on `clock`.
+    #[must_use]
+    pub fn with_clock(fast: F, slow: S, relay: Option<Arc<Relay>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             inner: Arc::new(TieredInner {
                 fast,
@@ -220,6 +246,7 @@ impl<F, S> Tiered<F, S> {
                 scope: BlockingScope::new(),
                 relay,
                 relayed_fills: Mutex::new(HashSet::new()),
+                clock,
             }),
             reads: None,
             attempt: None,
@@ -285,6 +312,25 @@ impl<F, S> Tiered<F, S> {
         self.reads
             .as_deref()
             .map_or_else(ReadStats::default, |reads| *reads.stats.lock())
+    }
+
+    /// Waits for `level`, the blobs of one level of the input directory tree, and counts it and
+    /// its wait in the attempt's tally. A level whose blobs were all at hand is not one to count:
+    /// call this only for a level that had to be fetched.
+    pub async fn tree_level<T>(&self, level: impl Future<Output = T>) -> T {
+        let started = self.inner.clock.monotonic();
+        let answer = level.await;
+        if let Some(reads) = &self.reads {
+            let waited = self
+                .inner
+                .clock
+                .monotonic()
+                .saturating_duration_since(started);
+            let mut stats = reads.stats.lock();
+            stats.tree_levels += 1;
+            stats.tree_wait += waited;
+        }
+        answer
     }
 
     /// Accounts for a directory received outside the store through REAPI `GetTree`.
@@ -620,12 +666,18 @@ where
             return Ok(store.await?.map(|stream| (stream, Route::Store)));
         };
         let Some(slot) = relay.slot(digest) else {
-            return Ok(store.await?.map(|stream| (stream, Route::Store)));
+            return Ok(relay
+                .direct(digest, store)
+                .await?
+                .map(|stream| (stream, Route::Store)));
         };
         // Asking is what uses a slot of the budget, not being answered: a controller that fails is
         // asked about at most this many blobs of one attempt.
         let Some(_budget) = RelayBudget::reserve(tally) else {
-            return Ok(store.await?.map(|stream| (stream, Route::Store)));
+            return Ok(relay
+                .direct(digest, store)
+                .await?
+                .map(|stream| (stream, Route::Store)));
         };
         let (answer, route) = relay.read(slot, digest, store).await;
         let mut fills = inner.relayed_fills.lock();
@@ -989,6 +1041,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use futures::{StreamExt as _, stream};
@@ -1861,13 +1914,28 @@ mod tests {
         server: &crate::testing::BlobServer,
         clock: &Arc<gang_clock::TestClock>,
     ) -> TestResult<(DiskCas, Tiered<DiskCas, Arc<MockSlowStore>>)> {
+        relayed_tiered_by(
+            dir,
+            slow,
+            server,
+            Arc::new(crate::Relay::new(String::new(), clock.clone())),
+        )
+        .await
+    }
+
+    /// Like [`relayed_tiered`], with the relay of the caller's making.
+    async fn relayed_tiered_by(
+        dir: &TempDir,
+        slow: &Arc<MockSlowStore>,
+        server: &crate::testing::BlobServer,
+        relay: Arc<crate::Relay>,
+    ) -> TestResult<(DiskCas, Tiered<DiskCas, Arc<MockSlowStore>>)> {
         let fast = DiskCas::open(
             dir.path(),
             1024 * 1024,
             crate::ScratchLedger::new(dir.path().to_owned()),
         )
         .await?;
-        let relay = Arc::new(crate::Relay::new(String::new(), clock.clone()));
         relay.set_channel(Some(server.channel()));
         relay.adopt(256 * 1024);
         let tiered =
@@ -1883,6 +1951,43 @@ mod tests {
         let digest = slow.insert(payload);
         assert_eq!(server.insert(Bytes::copy_from_slice(payload)), digest);
         digest
+    }
+
+    #[tokio::test]
+    async fn an_attempt_counts_the_tree_levels_it_waited_for_and_for_how_long() -> TestResult {
+        let dir = TempDir::new()?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let fast = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
+        let shared = Tiered::with_clock(
+            fast,
+            Arc::new(MockSlowStore::default()),
+            None,
+            clock.clone(),
+        );
+        let attempt = shared.track_reads();
+        let level = |millis| {
+            let clock = Arc::clone(&clock);
+            async move { clock.advance(Duration::from_millis(millis)) }
+        };
+
+        attempt.tree_level(level(8)).await;
+        attempt.tree_level(level(9)).await;
+        shared.tree_level(level(50)).await;
+
+        let reads = attempt.read_stats();
+        assert_eq!(reads.tree_levels, 2);
+        assert_eq!(
+            reads.tree_wait,
+            Duration::from_millis(17),
+            "the attempt's own two levels, not the handle that tracks nothing"
+        );
+        assert_eq!(shared.read_stats(), ReadStats::default());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1934,6 +2039,80 @@ mod tests {
 
         assert_eq!(server.reads(), 0);
         assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_reads_the_controller_was_not_asked_about_are_timed_as_direct() -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let relay = Arc::new(crate::Relay::new(String::new(), clock.clone()).observing({
+            let seen = Arc::clone(&seen);
+            move |result, _| seen.lock().push(result)
+        }));
+        let (_, tiered) = relayed_tiered_by(&dir, &slow, &server, relay).await?;
+        let attempt = tiered.track_reads();
+        let total = RELAYED_READS_PER_ATTEMPT + 3;
+        let digests: Vec<Digest> = (0..total)
+            .map(|index| held_by_both(&slow, &server, format!("blob {index}").as_bytes()))
+            .collect();
+        let large = slow.insert(&vec![7_u8; 512 * 1024]);
+
+        for batch in digests.chunks(16) {
+            for read in futures::future::join_all(
+                batch
+                    .iter()
+                    .map(|digest| attempt.fetch_to_local(*digest, false)),
+            )
+            .await
+            {
+                read?;
+            }
+        }
+        attempt.fetch_to_local(large, false).await?;
+
+        let seen = seen.lock();
+        let count = |wanted| seen.iter().filter(|result| **result == wanted).count();
+        assert_eq!(count(crate::RelayResult::Served), 64, "asked, and answered");
+        assert_eq!(
+            count(crate::RelayResult::Direct),
+            3,
+            "the three past the attempt's budget; a blob over the limit is not a small read"
+        );
+        assert_eq!(seen.len(), 67);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_small_read_that_finds_every_slot_taken_is_timed_as_direct() -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let relay = Arc::new(crate::Relay::new(String::new(), clock.clone()).observing({
+            let seen = Arc::clone(&seen);
+            move |result, _| seen.lock().push(result)
+        }));
+        let (_, tiered) = relayed_tiered_by(&dir, &slow, &server, Arc::clone(&relay)).await?;
+        let digest = held_by_both(&slow, &server, b"a small directory listing");
+        let slots: Vec<_> = (0..crate::RELAY_MAX_IN_FLIGHT)
+            .filter_map(|_| relay.slot(digest))
+            .collect();
+        assert_eq!(
+            slots.len(),
+            crate::RELAY_MAX_IN_FLIGHT,
+            "every slot is taken"
+        );
+
+        tiered.track_reads().fetch_to_local(digest, false).await?;
+
+        assert_eq!(*seen.lock(), [crate::RelayResult::Direct]);
+        assert_eq!(server.reads(), 0, "the controller was not asked");
+        drop(slots);
         Ok(())
     }
 

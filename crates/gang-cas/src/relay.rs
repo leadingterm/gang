@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gang_clock::Clock;
+use gang_clock::{Clock, Tick};
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError};
 use gang_types::Digest;
 use parking_lot::Mutex;
@@ -54,7 +54,7 @@ pub(crate) enum Route {
     Store,
 }
 
-/// What became of a read asked of the controller.
+/// What became of a read of a small blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayResult {
     /// The controller's answer was the one used.
@@ -66,6 +66,9 @@ pub enum RelayResult {
     /// The store answered first, or the controller did not answer within the hedge delay of the
     /// store's failure.
     Overtaken,
+    /// The blob was read from the store without asking the controller: every slot was taken, or
+    /// the attempt had already asked about as many blobs as it may.
+    Direct,
 }
 
 impl RelayResult {
@@ -77,11 +80,12 @@ impl RelayResult {
             Self::Missed => "missed",
             Self::Failed => "failed",
             Self::Overtaken => "overtaken",
+            Self::Direct => "direct",
         }
     }
 }
 
-type Observer = Arc<dyn Fn(RelayResult) + Send + Sync>;
+type Observer = Arc<dyn Fn(RelayResult, Duration) + Send + Sync>;
 
 /// Reads small blobs from the controller of the current session.
 pub struct Relay {
@@ -95,7 +99,7 @@ pub struct Relay {
     /// Largest blob to ask the controller for; zero until a session advertises one.
     limit: AtomicU64,
     in_flight: AtomicUsize,
-    /// Told once for every read asked of the controller, as it is decided.
+    /// Told once for every read of a small blob, as it is decided.
     observer: Option<Observer>,
 }
 
@@ -123,9 +127,14 @@ impl Relay {
         }
     }
 
-    /// Calls `observer` once for every read asked of the controller, with what became of it.
+    /// Calls `observer` once for every read of a small blob, with what became of it and how long
+    /// the caller waited for the read's stream (the whole blob for the controller's answer, the
+    /// first of it for the store's).
     #[must_use]
-    pub fn observing(mut self, observer: impl Fn(RelayResult) + Send + Sync + 'static) -> Self {
+    pub fn observing(
+        mut self,
+        observer: impl Fn(RelayResult, Duration) + Send + Sync + 'static,
+    ) -> Self {
         self.observer = Some(Arc::new(observer));
         self
     }
@@ -176,6 +185,31 @@ impl Relay {
         digest: Digest,
         store: impl Future<Output = Result<Option<BlobStream>, PortError>>,
     ) -> (Result<Option<BlobStream>, PortError>, Route) {
+        let started = self.clock.monotonic();
+        let (answer, route, result) = self.hedged(slot, digest, store).await;
+        self.observe(result, started);
+        (answer, route)
+    }
+
+    /// Reads the small blob `digest` from the store without asking the controller, for a read
+    /// that got no slot or whose attempt has asked enough; times it as such. A blob the controller
+    /// would not be asked about, whatever the slots, is read untimed.
+    pub(crate) async fn direct<T>(&self, digest: Digest, store: impl Future<Output = T>) -> T {
+        if digest.is_empty() || digest.size() > self.limit() {
+            return store.await;
+        }
+        let started = self.clock.monotonic();
+        let answer = store.await;
+        self.observe(RelayResult::Direct, started);
+        answer
+    }
+
+    async fn hedged(
+        &self,
+        slot: Slot,
+        digest: Digest,
+        store: impl Future<Output = Result<Option<BlobStream>, PortError>>,
+    ) -> (Result<Option<BlobStream>, PortError>, Route, RelayResult) {
         let mut relayed = self.fetch(slot, digest);
         tokio::pin!(store);
         let hedge = self.clock.sleep(RELAY_HEDGE_DELAY);
@@ -195,59 +229,48 @@ impl Relay {
             };
             match raced {
                 Ok(answer) => answer,
-                Err(Ok(found)) => {
-                    self.observe(RelayResult::Overtaken);
-                    return (Ok(found), Route::Store);
-                }
+                Err(Ok(found)) => return (Ok(found), Route::Store, RelayResult::Overtaken),
                 // The store failed while the controller is still answering: it may succeed, for
                 // one more hedge delay.
                 Err(Err(failure)) => {
                     let grace = Clock::timeout(&self.clock, RELAY_HEDGE_DELAY, &mut relayed).await;
                     return match grace {
-                        Ok(answer) => match self.judge(digest, answer) {
-                            Some(stream) => (Ok(Some(stream)), Route::Relay),
-                            None => (Err(failure), Route::Store),
+                        Ok(answer) => match Self::judge(digest, answer) {
+                            Ok(stream) => (Ok(Some(stream)), Route::Relay, RelayResult::Served),
+                            Err(result) => (Err(failure), Route::Store, result),
                         },
-                        Err(_elapsed) => {
-                            self.observe(RelayResult::Overtaken);
-                            (Err(failure), Route::Store)
-                        }
+                        Err(_elapsed) => (Err(failure), Route::Store, RelayResult::Overtaken),
                     };
                 }
             }
         };
-        match self.judge(digest, answer) {
-            Some(stream) => (Ok(Some(stream)), Route::Relay),
-            None => (store.await, Route::Store),
+        match Self::judge(digest, answer) {
+            Ok(stream) => (Ok(Some(stream)), Route::Relay, RelayResult::Served),
+            Err(result) => (store.await, Route::Store, result),
         }
     }
 
-    fn observe(&self, result: RelayResult) {
+    fn observe(&self, result: RelayResult, started: Tick) {
         if let Some(observer) = &self.observer {
-            observer(result);
+            observer(
+                result,
+                self.clock.monotonic().saturating_duration_since(started),
+            );
         }
     }
 
-    /// The controller's blob, or `None` when the store's answer is the one to use; tells the
-    /// observer which.
+    /// The controller's blob, or what became of the read when the store's answer is the one to
+    /// use.
     fn judge(
-        &self,
         digest: Digest,
         answer: Result<Option<BlobStream>, PortError>,
-    ) -> Option<BlobStream> {
+    ) -> Result<BlobStream, RelayResult> {
         match answer {
-            Ok(Some(stream)) => {
-                self.observe(RelayResult::Served);
-                Some(stream)
-            }
-            Ok(None) => {
-                self.observe(RelayResult::Missed);
-                None
-            }
+            Ok(Some(stream)) => Ok(stream),
+            Ok(None) => Err(RelayResult::Missed),
             Err(error) => {
-                self.observe(RelayResult::Failed);
                 tracing::debug!(%digest, %error, "the controller could not serve a relayed read");
-                None
+                Err(RelayResult::Failed)
             }
         }
     }
@@ -343,7 +366,7 @@ mod tests {
         relay: Arc<Relay>,
         clock: Arc<TestClock>,
         store_polled: AtomicBool,
-        results: Arc<Mutex<Vec<RelayResult>>>,
+        results: Arc<Mutex<Vec<(RelayResult, Duration)>>>,
     }
 
     impl Rig {
@@ -353,7 +376,7 @@ mod tests {
             let results = Arc::new(Mutex::new(Vec::new()));
             let relay = Relay::new(String::new(), clock.clone()).observing({
                 let results = Arc::clone(&results);
-                move |result| results.lock().push(result)
+                move |result, elapsed| results.lock().push((result, elapsed))
             });
             relay.set_channel(Some(server.channel()));
             relay.adopt(LIMIT);
@@ -368,7 +391,20 @@ mod tests {
 
         /// What became of the reads so far, in the order it was decided.
         fn results(&self) -> Vec<RelayResult> {
-            self.results.lock().clone()
+            self.results
+                .lock()
+                .iter()
+                .map(|(result, _)| *result)
+                .collect()
+        }
+
+        /// How long each read took, in the same order.
+        fn elapsed(&self) -> Vec<Duration> {
+            self.results
+                .lock()
+                .iter()
+                .map(|(_, elapsed)| *elapsed)
+                .collect()
         }
 
         /// A blob the controller and the store both have.
@@ -735,6 +771,11 @@ mod tests {
             "the store answered while the controller held its answer"
         );
         assert_eq!(rig.results(), [RelayResult::Overtaken]);
+        assert_eq!(
+            rig.elapsed(),
+            [RELAY_HEDGE_DELAY],
+            "timed from the start of the read to the store's answer, on the relay's clock"
+        );
         assert_eq!(bytes, Some(Bytes::from_static(b"from the store")));
         Ok(())
     }
@@ -862,6 +903,32 @@ mod tests {
                 RelayResult::Failed,
                 RelayResult::Failed,
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_read_that_asked_nobody_is_timed_as_direct_and_only_when_it_is_small() -> TestResult {
+        let rig = Rig::new().await?;
+        let small = Digest::from_bytes(b"small");
+        let large = Digest::from_bytes(&vec![1_u8; usize::try_from(LIMIT)? + 1]);
+        let slow = |clock: Arc<TestClock>| async move {
+            clock.advance(Duration::from_millis(7));
+        };
+
+        rig.relay.direct(small, slow(rig.clock.clone())).await;
+        rig.relay.direct(large, slow(rig.clock.clone())).await;
+        rig.relay
+            .direct(Digest::EMPTY, slow(rig.clock.clone()))
+            .await;
+        rig.relay.adopt(0);
+        rig.relay.direct(small, slow(rig.clock.clone())).await;
+
+        assert_eq!(rig.results(), [RelayResult::Direct]);
+        assert_eq!(
+            rig.elapsed(),
+            [Duration::from_millis(7)],
+            "a blob the controller would not be asked about is not a small read"
         );
         Ok(())
     }

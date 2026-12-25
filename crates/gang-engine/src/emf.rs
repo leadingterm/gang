@@ -63,14 +63,36 @@ impl Exported {
         self.provider.meter(name)
     }
 
-    /// Exports what was recorded since the last call, and returns the series of `metric`, sorted.
-    pub(crate) fn series(&self, metric: &str) -> Vec<Series> {
+    /// Exports what was recorded since the last call.
+    pub(crate) fn flush(&self) -> Records {
         self.provider.force_flush().expect("the export succeeds");
         let bytes = std::mem::take(&mut *self.lines.lock());
-        let mut series: Vec<Series> = std::str::from_utf8(&bytes)
-            .expect("UTF-8 records")
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("one JSON record"))
+        Records(
+            std::str::from_utf8(&bytes)
+                .expect("UTF-8 records")
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("one JSON record")
+                })
+                .collect(),
+        )
+    }
+
+    /// Exports what was recorded since the last call, and returns the series of `metric`, sorted.
+    pub(crate) fn series(&self, metric: &str) -> Vec<Series> {
+        self.flush().series(metric)
+    }
+}
+
+/// The records of one export.
+pub(crate) struct Records(Vec<serde_json::Value>);
+
+impl Records {
+    /// The series of the counter or gauge `metric`, sorted.
+    pub(crate) fn series(&self, metric: &str) -> Vec<Series> {
+        let mut series: Vec<Series> = self
+            .0
+            .iter()
             .filter_map(|record| {
                 Some(Series::new(
                     record["result"].as_str().unwrap_or_default(),
@@ -81,5 +103,24 @@ impl Exported {
             .collect();
         series.sort();
         series
+    }
+
+    /// The histogram `metric` by `result`: observations and the sum of what was observed, sorted
+    /// by `result`.
+    pub(crate) fn histogram(&self, metric: &str) -> Vec<(String, u64, f64)> {
+        let mut histograms: Vec<(String, u64, f64)> = self
+            .0
+            .iter()
+            .filter_map(|record| {
+                let histogram = &record[metric];
+                Some((
+                    record["result"].as_str().unwrap_or_default().to_owned(),
+                    histogram["Count"].as_u64()?,
+                    histogram["Sum"].as_f64()?,
+                ))
+            })
+            .collect();
+        histograms.sort_by(|a, b| a.0.cmp(&b.0));
+        histograms
     }
 }

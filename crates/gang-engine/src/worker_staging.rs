@@ -1259,14 +1259,16 @@ where
         }
 
         if !to_fetch.is_empty() {
-            let fetched: Vec<Result<(Digest, Option<reapi::Directory>), StagingError>> =
-                futures::stream::iter(to_fetch)
-                    .map(|digest| async move {
-                        Ok((digest, read_directory_blob(tiered, digest).await?))
-                    })
-                    .buffer_unordered(concurrency.get())
-                    .collect()
-                    .await;
+            let fetched: Vec<Result<(Digest, Option<reapi::Directory>), StagingError>> = tiered
+                .tree_level(
+                    futures::stream::iter(to_fetch)
+                        .map(|digest| async move {
+                            Ok((digest, read_directory_blob(tiered, digest).await?))
+                        })
+                        .buffer_unordered(concurrency.get())
+                        .collect(),
+                )
+                .await;
 
             let mut missing = Vec::new();
             for item in fetched {
@@ -2594,6 +2596,10 @@ mod tests {
         assert_eq!(staging.server.reads(), 9);
         assert_eq!((reads.relayed_blobs, reads.remote_blobs), (9, 0));
         assert!(reads.relayed_bytes > 0);
+        assert_eq!(
+            reads.tree_levels, 8,
+            "the root and the seven directories below it are eight levels, each read after its parent"
+        );
         Ok(())
     }
 
@@ -2618,6 +2624,10 @@ mod tests {
 
         let reads = staging.stage().await?;
 
+        assert_eq!(
+            reads.tree_levels, 2,
+            "the root, then the directory of files"
+        );
         let total = u64::try_from(files + 2)?;
         assert_eq!(
             reads.relayed_blobs, RELAYED_READS_PER_ATTEMPT,
