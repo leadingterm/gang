@@ -1,0 +1,7 @@
+### Added
+
+- `GetActionResult` and `Execute` (a cache hit, and the completed result of the execution) now fill the output bytes a client asks for into the same answer: the output files named in `inline_output_files` (`OutputFile.contents`) and, with `inline_stdout` and `inline_stderr`, `stdout_raw` and `stderr_raw`. Bazel asks for the `.d` and `.jdeps` files of C++ and Java actions this way, and a client that asked for stdout or stderr no longer makes a second round trip to read them. The controller reads the bytes from its small-blob cache, or from S3 when it has them in neither, only for blobs up to `small_blob_max_bytes` (256 KiB by default; `0` disables inlining), only while the answer stays below the message size limit, and only when the in-flight blob budget has room. A hint is never an error and never waits long: what cannot be read within 100 ms is left out, digest and all, and the client reads it as before. New metrics: `gang.action_cache.inline` (counter, by `result`: `filled`, `too_large`, `no_room`, `unreadable`, `late`) and `gang.action_cache.inline.wait` (histogram, seconds).
+
+### Changed
+
+- The bytes in `contents`, `stdout_raw` and `stderr_raw` of a stored action result are no longer served where the result has a digest for them: what a client wrote there is not checked by anything. Bytes without a digest (a `stdout_raw` of a result that has no `stdout_digest`) still read as stored.

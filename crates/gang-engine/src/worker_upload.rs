@@ -11,7 +11,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -56,8 +56,6 @@ pub struct UploadConfig {
     pub hash_concurrency: NonZeroUsize,
     /// Maximum concurrent slow-store blob uploads.
     pub upload_concurrency: NonZeroUsize,
-    /// Maximum `stdout`/`stderr` byte length to inline into `ActionResult` (`0` = always upload).
-    pub inline_stdio_max_bytes: u64,
 }
 
 impl Default for UploadConfig {
@@ -74,7 +72,6 @@ impl UploadConfig {
         Self {
             hash_concurrency: config.effective_hash_concurrency(),
             upload_concurrency: config.download_concurrency.max(DEFAULT_UPLOAD_CONCURRENCY),
-            inline_stdio_max_bytes: 0,
         }
     }
 }
@@ -495,7 +492,6 @@ struct TopLevelDir {
 #[derive(Debug)]
 enum StdioPlan {
     Empty,
-    Inline(Bytes),
     UploadBytes { bytes: Bytes, digest: Digest },
     UploadFile { file_index: usize },
 }
@@ -707,10 +703,8 @@ where
     )
     .await?;
 
-    let stdout_plan =
-        plan_stdio(input.stdout, config.inline_stdio_max_bytes, &mut collector).await?;
-    let stderr_plan =
-        plan_stdio(input.stderr, config.inline_stdio_max_bytes, &mut collector).await?;
+    let stdout_plan = plan_stdio(input.stdout, &mut collector).await?;
+    let stderr_plan = plan_stdio(input.stderr, &mut collector).await?;
     collector.flush().await?;
     if !collector.inherited.is_empty() {
         collector.inherited.sort_unstable();
@@ -1393,7 +1387,6 @@ fn lower_output<'a>(
 
 async fn plan_stdio<F, S>(
     captured: Option<CapturedOutput>,
-    inline_max: u64,
     collector: &mut FileCollector<'_, F, S>,
 ) -> Result<StdioPlan, UploadError>
 where
@@ -1408,13 +1401,8 @@ where
             if bytes.is_empty() {
                 return Ok(StdioPlan::Empty);
             }
-            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            if len <= inline_max {
-                Ok(StdioPlan::Inline(bytes))
-            } else {
-                let digest = Digest::from_bytes(&bytes);
-                Ok(StdioPlan::UploadBytes { bytes, digest })
-            }
+            let digest = Digest::from_bytes(&bytes);
+            Ok(StdioPlan::UploadBytes { bytes, digest })
         }
         CapturedOutput::File(path) => {
             let fd = fd_fs::open(
@@ -1431,16 +1419,10 @@ where
                     actual: "non-regular file",
                 });
             }
-            let mut file = File::from(fd);
+            let file = File::from(fd);
             let meta = file.metadata().map_err(|source| output_io(&path, source))?;
             if meta.len() == 0 {
                 return Ok(StdioPlan::Empty);
-            }
-            if meta.len() <= inline_max {
-                let mut raw = Vec::new();
-                file.read_to_end(&mut raw)
-                    .map_err(|source| output_io(&path, source))?;
-                return Ok(StdioPlan::Inline(Bytes::from(raw)));
             }
             let idx = collector.push(path, file).await?;
             Ok(StdioPlan::UploadFile { file_index: idx })
@@ -1454,7 +1436,6 @@ fn finalize_stdio(
 ) -> Result<(Bytes, Option<reapi::Digest>), UploadError> {
     match plan {
         StdioPlan::Empty => Ok((Bytes::new(), None)),
-        StdioPlan::Inline(bytes) => Ok((bytes.clone(), None)),
         StdioPlan::UploadBytes { digest, .. } => Ok((Bytes::new(), Some(to_proto(digest)?))),
         StdioPlan::UploadFile { file_index } => {
             let digest = files[*file_index].digest;
@@ -2128,7 +2109,6 @@ mod tests {
         UploadConfig {
             hash_concurrency: NonZeroUsize::new(2).expect("2 is non-zero"),
             upload_concurrency: NonZeroUsize::new(4).expect("4 is non-zero"),
-            inline_stdio_max_bytes: 0,
         }
     }
 
@@ -2546,8 +2526,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebases_symlinks_through_symlinked_work_root_and_inlines_stdio_when_configured()
-    -> TestResult {
+    async fn rebases_symlinks_through_symlinked_work_root_and_uploads_stdout() -> TestResult {
         let tmp = TempDir::new()?;
         let physical = tmp.path().join("physical");
         fs::create_dir_all(physical.join("attempt/work/sub/out"))?;
@@ -2579,10 +2558,7 @@ mod tests {
             output_paths: vec!["out".to_owned()],
             ..Default::default()
         };
-        let cfg = UploadConfig {
-            inline_stdio_max_bytes: 1024,
-            ..test_config()
-        };
+        let cfg = test_config();
         let outcome = upload_outputs(
             UploadInput {
                 action_digest: Digest::from_bytes(b"alias-action"),
@@ -2603,11 +2579,18 @@ mod tests {
         )
         .await?;
 
+        let stdout = Digest::from_bytes(b"hi-from-file");
         assert_eq!(
-            outcome.action_result.stdout_raw,
-            Bytes::from_static(b"hi-from-file")
+            outcome.action_result.stdout_digest,
+            Some(gang_reapi::to_proto(&stdout)?),
+            "stdout is stored by digest"
         );
-        assert!(outcome.action_result.stdout_digest.is_none());
+        assert!(outcome.action_result.stdout_raw.is_empty());
+        assert_eq!(
+            tiered.slow().get_bytes(stdout),
+            Some(Bytes::from_static(b"hi-from-file")),
+            "and uploaded"
+        );
 
         let tree_digest = from_proto(
             outcome.action_result.output_directories[0]
@@ -2691,7 +2674,6 @@ mod tests {
         let cfg = UploadConfig {
             hash_concurrency: NonZeroUsize::new(2).expect("2"),
             upload_concurrency: NonZeroUsize::new(3).expect("3"),
-            inline_stdio_max_bytes: 0,
         };
         let _outcome = upload_outputs(
             UploadInput {

@@ -13,6 +13,8 @@ mod capacity_mismatch;
 mod cas_fixture;
 mod config;
 mod controller;
+#[cfg(test)]
+mod emf;
 mod engine;
 mod gate;
 mod handoff;
@@ -28,6 +30,7 @@ mod reapi_bytestream;
 mod reapi_capabilities;
 mod reapi_cas;
 mod reapi_execution;
+mod reapi_inline;
 mod refusals;
 mod retention;
 mod serve;
@@ -91,6 +94,7 @@ pub use reapi_bytestream::{ByteStreamConfig, ByteStreamService};
 pub use reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};
 pub use reapi_cas::{BlobPermit, CasConfig, CasService, InflightBlobBudget};
 pub use reapi_execution::{ExecutionService, ExecutionServiceConfig, OperationsService};
+pub use reapi_inline::Inliner;
 #[cfg(any(target_os = "linux", test))]
 pub use vfs_capacity::LeaseBudgetError;
 #[cfg(target_os = "linux")]

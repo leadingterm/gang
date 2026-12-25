@@ -53,6 +53,7 @@ use crate::reapi_bytestream::{ByteStreamConfig, ByteStreamService};
 use crate::reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};
 use crate::reapi_cas::{CasConfig, CasService, InflightBlobBudget};
 use crate::reapi_execution::{ExecutionService, ExecutionServiceConfig};
+use crate::reapi_inline::Inliner;
 use crate::serve::{Listener, ScopedRoutes, ServeShutdown, serve};
 use crate::transport::ListenerBudget;
 use crate::worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerRuntimeSpec};
@@ -944,10 +945,28 @@ enum CacheAudience {
     Workers,
 }
 
+/// What the controller's cache and execution services serve output bytes with: its content, a
+/// payload `budget`, the message size limit and the clock.
+fn inliner<C: ContentStore, A, U>(
+    stores: &ControllerStores<C, A, U>,
+    budget: &InflightBlobBudget,
+    config: &EngineConfig,
+    clock: &Arc<dyn Clock>,
+) -> Inliner<C> {
+    Inliner::new(
+        Arc::clone(&stores.content),
+        budget.clone(),
+        config.http2.max_message_size.as_u64(),
+        Arc::clone(clock),
+        &global::meter("gang.action_cache"),
+    )
+}
+
 fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     stores: &ControllerStores<C, A, U>,
     budget: &InflightBlobBudget,
     config: &EngineConfig,
+    clock: &Arc<dyn Clock>,
     audience: CacheAudience,
 ) -> (Routes, crate::reapi_bytestream::ByteStreamShutdown) {
     let limit = config.http2.max_message_size.get().as_usize();
@@ -961,10 +980,8 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     };
     let mut action_cache = ActionCacheService::new(
         Arc::clone(&stores.actions),
-        Arc::clone(&stores.content),
-        budget.clone(),
-    )
-    .with_message_limit(config.http2.max_message_size.as_u64());
+        inliner(stores, budget, config, clock),
+    );
     if audience == CacheAudience::Clients {
         action_cache = action_cache.guarding_pins();
     }
@@ -1029,12 +1046,13 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     raise_open_file_limit(config.max_open_files);
     let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
     let limit = config.http2.max_message_size.get().as_usize();
-    let clock = SystemClock::new();
-    let admission = Arc::new(CacheAdmission::new(&config, Arc::new(clock), &budget));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    let admission = Arc::new(CacheAdmission::new(&config, Arc::clone(&clock), &budget));
     let (routes, uploads) = shared_cache_routes(
         &stores,
         &budget.with_admission(&admission),
         &config,
+        &clock,
         CacheAudience::Clients,
     );
     let capabilities = CapabilitiesService::new(CapabilitiesConfig {
@@ -1123,6 +1141,7 @@ fn build_controller_routes<
             &spec.stores,
             &budget.with_admission(&admission),
             config,
+            &spec.clock,
             CacheAudience::Clients,
         );
         bytestream_shutdowns.push(shutdown);
@@ -1140,11 +1159,10 @@ fn build_controller_routes<
 
     let exec_svc = ExecutionService::new(
         handle.clone(),
-        Arc::clone(&spec.stores.content),
         Arc::clone(&spec.stores.actions),
+        inliner(&spec.stores, &budget, config, &spec.clock),
         ExecutionServiceConfig::default().with_service_domain(config.service_domain.clone()),
     )
-    .with_clock(Arc::clone(&spec.clock))
     .with_handoff(handoff.clone());
     let ops_svc = exec_svc.operations_service();
     let public_leader = Routes::from(Router::new())
@@ -1163,8 +1181,13 @@ fn build_controller_routes<
         .into_axum_router()
         .layer(BuildObserverLayer::new(spec.observations.clone()));
 
-    let (worker_cache_routes, worker_bs_shutdown) =
-        shared_cache_routes(&spec.stores, &budget, config, CacheAudience::Workers);
+    let (worker_cache_routes, worker_bs_shutdown) = shared_cache_routes(
+        &spec.stores,
+        &budget,
+        config,
+        &spec.clock,
+        CacheAudience::Workers,
+    );
     bytestream_shutdowns.push(worker_bs_shutdown);
     let worker_shared = worker_cache_routes
         .into_axum_router()

@@ -2522,7 +2522,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         ActionCacheService, ByteStreamConfig, ByteStreamService, CasConfig, CasService,
-        InflightBlobBudget,
+        InflightBlobBudget, Inliner,
     };
 
     const WRITE_OUTPUT_CHILD: ChildTest = ChildTest::new("worker::tests::write_output_child");
@@ -2863,7 +2863,14 @@ pub(crate) mod tests {
                     budget.clone(),
                     ByteStreamConfig::default(),
                 );
-                let action_cache = ActionCacheService::new(ac, content, budget);
+                let inliner = Inliner::new(
+                    content,
+                    budget,
+                    4 * 1024 * 1024,
+                    Arc::new(SystemClock::new()),
+                    &opentelemetry::global::meter("gang.action_cache"),
+                );
+                let action_cache = ActionCacheService::new(ac, inliner);
                 let _ = builder
                     .add_service(ContentAddressableStorageServer::new(cas))
                     .add_service(ByteStreamServer::new(bytestream))
@@ -4801,62 +4808,14 @@ pub(crate) mod tests {
         })
     }
 
-    /// What the exporter that feeds `CloudWatch` writes, one EMF record per line.
-    #[derive(Clone, Default)]
-    struct EmfLines(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for EmfLines {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl EmfLines {
-        /// The `gang.worker.relay.reads` records since the last call: `(result, aggregation, value)`.
-        fn take_relay_reads(&self) -> TestResult<Vec<(String, String, u64)>> {
-            let bytes = std::mem::take(&mut *self.0.lock());
-            let mut reads = Vec::new();
-            for line in std::str::from_utf8(&bytes)?.lines() {
-                let record: serde_json::Value = serde_json::from_str(line)?;
-                let Some(value) = record["gang.worker.relay.reads"].as_u64() else {
-                    continue;
-                };
-                reads.push((
-                    record["result"].as_str().unwrap_or_default().to_owned(),
-                    record["aggregation"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    value,
-                ));
-            }
-            reads.sort();
-            Ok(reads)
-        }
-    }
-
     /// `CloudWatch` sums what a counter exports: each interval must carry that interval's reads and
     /// say it is a counter, not a running total marked as a gauge.
     #[test]
-    fn relay_reads_export_the_reads_of_each_interval_as_a_counter() -> TestResult {
-        use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+    fn relay_reads_export_the_reads_of_each_interval_as_a_counter() {
+        use crate::emf::{Exported, Series};
 
-        let lines = EmfLines::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(
-                PeriodicReader::builder(gang_aws::EmfExporter::new("gang.test", lines.clone()))
-                    .with_interval(Duration::from_hours(1))
-                    .build(),
-            )
-            .build();
-        let observe = relay_reads(&opentelemetry::metrics::MeterProvider::meter(
-            &provider,
-            "gang.worker.relay",
-        ));
+        let exported = Exported::new();
+        let observe = relay_reads(&exported.meter("gang.worker.relay"));
 
         for result in [
             RelayResult::Served,
@@ -4866,27 +4825,24 @@ pub(crate) mod tests {
         ] {
             observe(result);
         }
-        provider.force_flush()?;
         assert_eq!(
-            lines.take_relay_reads()?,
+            exported.series("gang.worker.relay.reads"),
             [
-                ("overtaken".to_owned(), "counter".to_owned(), 1),
-                ("served".to_owned(), "counter".to_owned(), 3),
+                Series::new("overtaken", "counter", 1),
+                Series::new("served", "counter", 3),
             ]
         );
 
         observe(RelayResult::Served);
         observe(RelayResult::Failed);
-        provider.force_flush()?;
         assert_eq!(
-            lines.take_relay_reads()?,
+            exported.series("gang.worker.relay.reads"),
             [
-                ("failed".to_owned(), "counter".to_owned(), 1),
-                ("served".to_owned(), "counter".to_owned(), 1),
+                Series::new("failed", "counter", 1),
+                Series::new("served", "counter", 1),
             ],
             "the second interval carries its own reads, not the running total"
         );
-        Ok(())
     }
 
     /// The limit in force follows the session: the controller that registered sets it, and between
