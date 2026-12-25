@@ -1541,7 +1541,9 @@ impl ResourceSketch {
         inner.insert(key, entry).is_some()
     }
 
-    /// Looks up `key`, promoting it to most recently used if present and unexpired.
+    /// Looks up `key`, promoting it to most recently used if present and unexpired, and returns
+    /// it settled to `now_s`: a half-window that has passed since its last sample is no longer
+    /// "current", exactly as after a restart.
     ///
     /// Expired entries are dropped.
     pub fn lookup(&mut self, key: &SketchKey, now_s: u64) -> Option<Entry> {
@@ -1549,13 +1551,14 @@ impl ResourceSketch {
         let cutoff = now_s.saturating_sub(window_s);
         let inner = self.shard_mut(key);
         let map = &mut inner.families[key.family().index()];
-        let entry = map.get(key)?;
+        let entry = map.get_mut(key)?;
         if !entry.seeded && entry.last_seen_s < cutoff {
             map.pop(key);
             inner.bytes[key.family().index()] -= entry_charge(key);
             inner.changed.insert(key.clone());
             return None;
         }
+        entry.settle(now_s, window_s);
         Some(entry.clone())
     }
 

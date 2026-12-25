@@ -523,6 +523,59 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_entry_reads_the_same_live_and_after_a_restart_in_every_dimension() {
+        const HALF: u64 = 43_200;
+        let key = SketchKey::for_attempt(Some("//pkg:a"), None, "");
+        let observe = |histories: &mut Histories, now_s: u64, gib: u64| {
+            histories.resource_mut().observe(
+                key.clone(),
+                &Observation {
+                    now_s,
+                    peak_memory_kb: gib * 1024 * 1024,
+                    peak_disk_kb: gib * 1024 * 1024,
+                    cpu_millicores: Some(1_000 * gib),
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
+            );
+        };
+        let shaped = |histories: &mut Histories, now_s: u64| {
+            let entry = histories.resource_mut().lookup(&key, now_s)?;
+            Some(histories.resource().shape(&entry, LiveUsage::default()))
+        };
+
+        // An 8 GiB peak in the first half-window, a 1 GiB one in the second, then nothing.
+        let mut source = histories(2 * HALF, 8);
+        observe(&mut source, 10, 8);
+        observe(&mut source, HALF + 10, 1);
+        let stored = snapshot_of(&mut source, time(HALF + 11));
+
+        for (now_s, memory_kb) in [
+            (HALF + 20, 8 * 1024 * 1024),
+            (2 * HALF + 10, 1024 * 1024),
+            (3 * HALF + 5, 0),
+        ] {
+            let live = shaped(&mut source, now_s);
+            let mut restarted = histories(2 * HALF, 8);
+            restarted.restore(time(now_s), &stored).expect("restore");
+            assert_eq!(
+                shaped(&mut restarted, now_s),
+                live,
+                "at {now_s} s a restart changes nothing"
+            );
+            assert_eq!(
+                live.as_ref().map_or(0, |shaped| shaped.memory_kb),
+                memory_kb
+            );
+            assert_eq!(live.as_ref().map_or(0, |shaped| shaped.disk_kb), memory_kb);
+        }
+        assert!(
+            drained(&mut source, time(3 * HALF + 5)).is_empty(),
+            "reading changes no record"
+        );
+    }
+
+    #[test]
     fn a_duration_that_expires_in_memory_is_noted_by_nobody_and_its_record_expires_alone() {
         let mut source = histories(86_400, 8);
         source
