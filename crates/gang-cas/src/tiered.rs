@@ -66,7 +66,20 @@ pub const RELAYED_READS_PER_ATTEMPT: u64 = 64;
 /// credit a later store read. Bounded, cleared when full (the credit then falls to `remote`).
 const RELAYED_FILLS_BOUND: usize = 4096;
 
-/// Read activity attributed to one staging attempt, excluding directory and tree cache hits.
+/// Which tier served a completed blob read through [`Tiered::read_with_source`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadSource {
+    /// Served from local [`DiskCas`] (including empty digests and coalesced local reuse).
+    Local,
+    /// Served from the controller's small-blob cache through the relay.
+    Relayed,
+    /// Served directly from the slow store (including reads overtaken by the store).
+    Remote,
+}
+
+/// Read activity attributed to one staging attempt. `local_*`, `remote_*`, and `relayed_*`
+/// exclude directory and tree cache hits; `dir_*` counts input directory resolutions including
+/// `DirectoryCache` hits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadStats {
     /// Resident blob hits, including reuse of another attempt's fill.
@@ -82,10 +95,18 @@ pub struct ReadStats {
     pub relayed_blobs: u64,
     /// Logical bytes represented by the relayed reads.
     pub relayed_bytes: u64,
-    /// Levels of the input directory tree the attempt waited for blobs of.
+    /// Levels of the input directory tree that waited for at least one non-disk fetch.
     pub tree_levels: u64,
     /// Time the attempt spent waiting in those levels.
     pub tree_wait: Duration,
+    /// Input directories served from the worker's in-memory `DirectoryCache`.
+    pub dir_cache_hits: u64,
+    /// Input directories served from local `DiskCas` (or coalesced local reuse).
+    pub dir_disk_hits: u64,
+    /// Input directories served from the controller's small-blob cache through the relay.
+    pub dir_relayed: u64,
+    /// Input directories served directly from the slow store (including overtaken reads).
+    pub dir_s3: u64,
 }
 
 /// An attempt's read tally and the relay slots it has reserved.
@@ -315,12 +336,18 @@ impl<F, S> Tiered<F, S> {
     }
 
     /// Waits for `level`, the blobs of one level of the input directory tree, and counts it and
-    /// its wait in the attempt's tally. A level whose blobs were all at hand is not one to count:
-    /// call this only for a level that had to be fetched.
-    pub async fn tree_level<T>(&self, level: impl Future<Output = T>) -> T {
+    /// its wait in the attempt's tally only when `missed_disk(&answer)` reports that at least one
+    /// blob missed local disk.
+    pub async fn tree_level<T>(
+        &self,
+        level: impl Future<Output = T>,
+        missed_disk: impl FnOnce(&T) -> bool,
+    ) -> T {
         let started = self.inner.clock.monotonic();
         let answer = level.await;
-        if let Some(reads) = &self.reads {
+        if let Some(reads) = &self.reads
+            && missed_disk(&answer)
+        {
             let waited = self
                 .inner
                 .clock
@@ -333,6 +360,25 @@ impl<F, S> Tiered<F, S> {
         answer
     }
 
+    /// Accounts for an input directory served from the worker's in-memory `DirectoryCache`.
+    pub fn record_dir_cache_hit(&self) {
+        if let Some(reads) = &self.reads {
+            reads.stats.lock().dir_cache_hits += 1;
+        }
+    }
+
+    /// Accounts for one completed input directory read from `source`.
+    pub fn record_dir_read(&self, source: ReadSource) {
+        if let Some(reads) = &self.reads {
+            let mut stats = reads.stats.lock();
+            match source {
+                ReadSource::Local => stats.dir_disk_hits += 1,
+                ReadSource::Relayed => stats.dir_relayed += 1,
+                ReadSource::Remote => stats.dir_s3 += 1,
+            }
+        }
+    }
+
     /// Accounts for a directory received outside the store through REAPI `GetTree`.
     pub fn record_remote_directory(&self, bytes: u64) {
         if let Some(reads) = &self.reads {
@@ -343,10 +389,10 @@ impl<F, S> Tiered<F, S> {
     }
 
     /// Credits the attempt that received the fill of `key` with a read from the store, or from the
-    /// controller when the relay served that fill.
-    fn record_remote_read(&self, key: CacheKey) {
+    /// controller when the relay served that fill. Returns `true` when the relay served it.
+    fn record_remote_read(&self, key: CacheKey) -> bool {
         let Some(reads) = &self.reads else {
-            return;
+            return false;
         };
         let digest = key.digest;
         let relayed = self.inner.relayed_fills.lock().remove(&key);
@@ -358,6 +404,7 @@ impl<F, S> Tiered<F, S> {
             stats.remote_blobs += 1;
             stats.remote_bytes += digest.size();
         }
+        relayed
     }
 
     fn record_local_hit(&self, bytes: u64) {
@@ -560,6 +607,55 @@ where
             result = self.disk().verified().acquire(key, TierSource::new(self), scope) => {
                 result.map_err(|error| map_store_error(key.digest, error))
             }
+        }
+    }
+
+    /// Reads `digest` like [`ContentStore::read`] and reports which tier served it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if reading from local disk, the slow store, or the range check fails.
+    pub async fn read_with_source(
+        &self,
+        digest: Digest,
+        range: ByteRange,
+    ) -> Result<Option<(BlobStream, ReadSource)>, PortError> {
+        let disk = self.disk();
+        if digest.is_empty() {
+            if range.offset > 0 {
+                return Err(PortError::refused(Rejection::OutOfRange));
+            }
+            disk.stats().record_local_read(0);
+            return Ok(Some((BlobStream::empty(), ReadSource::Local)));
+        }
+
+        if let Some(stream) = disk.read(digest, range).await? {
+            self.record_local_hit(stream.size);
+            return Ok(Some((stream, ReadSource::Local)));
+        }
+
+        if range.offset > digest.size() {
+            return Err(PortError::refused(Rejection::OutOfRange));
+        }
+        let key = CacheKey::new(digest, BlobMode::Plain);
+        match self.acquire_verified(key).await {
+            Ok(lease) => {
+                let remote = lease.supplied_source();
+                let stream = lease_stream(lease, digest, range)?;
+                let source = if remote {
+                    if self.record_remote_read(key) {
+                        ReadSource::Relayed
+                    } else {
+                        ReadSource::Remote
+                    }
+                } else {
+                    self.record_cached_read(stream.size);
+                    ReadSource::Local
+                };
+                Ok(Some((stream, source)))
+            }
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -803,38 +899,10 @@ where
         digest: Digest,
         range: ByteRange,
     ) -> Result<Option<BlobStream>, PortError> {
-        let disk = self.disk();
-        if digest.is_empty() {
-            if range.offset > 0 {
-                return Err(PortError::refused(Rejection::OutOfRange));
-            }
-            disk.stats().record_local_read(0);
-            return Ok(Some(BlobStream::empty()));
-        }
-
-        if let Some(stream) = disk.read(digest, range).await? {
-            self.record_local_hit(stream.size);
-            return Ok(Some(stream));
-        }
-
-        if range.offset > digest.size() {
-            return Err(PortError::refused(Rejection::OutOfRange));
-        }
-        let key = CacheKey::new(digest, BlobMode::Plain);
-        match self.acquire_verified(key).await {
-            Ok(lease) => {
-                let remote = lease.supplied_source();
-                let stream = lease_stream(lease, digest, range)?;
-                if remote {
-                    self.record_remote_read(key);
-                } else {
-                    self.record_cached_read(stream.size);
-                }
-                Ok(Some(stream))
-            }
-            Err(PortError::NotFound(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(self
+            .read_with_source(digest, range)
+            .await?
+            .map(|(stream, _source)| stream))
     }
 
     async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
@@ -1052,7 +1120,9 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
-    use super::{FetchOutcome, RELAYED_READS_PER_ATTEMPT, ReadStats, TestQuota, Tiered};
+    use super::{
+        FetchOutcome, RELAYED_READS_PER_ATTEMPT, ReadSource, ReadStats, TestQuota, Tiered,
+    };
     use crate::disk::{DiskCas, WriteOutcome};
 
     struct TempDir {
@@ -1975,18 +2045,68 @@ mod tests {
             async move { clock.advance(Duration::from_millis(millis)) }
         };
 
-        attempt.tree_level(level(8)).await;
-        attempt.tree_level(level(9)).await;
-        shared.tree_level(level(50)).await;
+        attempt.tree_level(level(8), |()| true).await;
+        attempt.tree_level(level(5), |()| false).await;
+        attempt.tree_level(level(9), |()| true).await;
+        shared.tree_level(level(50), |()| true).await;
 
         let reads = attempt.read_stats();
         assert_eq!(reads.tree_levels, 2);
         assert_eq!(
             reads.tree_wait,
             Duration::from_millis(17),
-            "the attempt's own two levels, not the handle that tracks nothing"
+            "only the attempt's two levels that missed disk, not the disk-only level or untracked handle"
         );
         assert_eq!(shared.read_stats(), ReadStats::default());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_with_source_distinguishes_disk_relayed_and_remote_reads() -> TestResult {
+        let dir = TempDir::new()?;
+        let slow = Arc::new(MockSlowStore::default());
+        let server = crate::testing::BlobServer::start().await?;
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (_fast, tiered) = relayed_tiered(&dir, &slow, &server, &clock).await?;
+        let relayed_digest = held_by_both(&slow, &server, b"relayed dir proto");
+        let remote_digest = slow.insert(b"store only dir proto");
+        let attempt = tiered.track_reads();
+
+        let (stream, source) = attempt
+            .read_with_source(relayed_digest, ByteRange::FULL)
+            .await?
+            .ok_or("relayed blob missing")?;
+        assert_eq!(source, ReadSource::Relayed);
+        let _ = stream.collect().await?;
+        attempt.record_dir_read(source);
+
+        let (stream, source) = attempt
+            .read_with_source(relayed_digest, ByteRange::FULL)
+            .await?
+            .ok_or("cached blob missing")?;
+        assert_eq!(source, ReadSource::Local);
+        let _ = stream.collect().await?;
+        attempt.record_dir_read(source);
+
+        let (stream, source) = attempt
+            .read_with_source(remote_digest, ByteRange::FULL)
+            .await?
+            .ok_or("remote blob missing")?;
+        assert_eq!(source, ReadSource::Remote);
+        let _ = stream.collect().await?;
+        attempt.record_dir_read(source);
+
+        attempt.record_dir_cache_hit();
+        let reads = attempt.read_stats();
+        assert_eq!(
+            (
+                reads.dir_cache_hits,
+                reads.dir_disk_hits,
+                reads.dir_relayed,
+                reads.dir_s3
+            ),
+            (1, 1, 1, 1)
+        );
         Ok(())
     }
 

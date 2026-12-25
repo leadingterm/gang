@@ -1807,6 +1807,10 @@ fn record_reads(stats: &mut proto::InputFetchStats, reads: ReadStats) {
     stats.relayed_bytes = reads.relayed_bytes;
     stats.tree_levels = reads.tree_levels;
     stats.tree_wait_micros = u64::try_from(reads.tree_wait.as_micros()).unwrap_or(u64::MAX);
+    stats.dir_cache_hits = reads.dir_cache_hits;
+    stats.dir_disk_hits = reads.dir_disk_hits;
+    stats.dir_relayed = reads.dir_relayed;
+    stats.dir_s3 = reads.dir_s3;
 }
 
 fn remote_tree_source<C, A, K>(runtime: &WorkerRuntime<C, A, K>) -> Option<RemoteTreeSource> {
@@ -4898,11 +4902,24 @@ pub(crate) mod tests {
             ReadStats {
                 tree_levels: 8,
                 tree_wait: Duration::from_micros(93_500),
+                dir_cache_hits: 5,
+                dir_disk_hits: 3,
+                dir_relayed: 2,
+                dir_s3: 1,
                 ..ReadStats::default()
             },
         );
 
         assert_eq!((stats.tree_levels, stats.tree_wait_micros), (8, 93_500));
+        assert_eq!(
+            (
+                stats.dir_cache_hits,
+                stats.dir_disk_hits,
+                stats.dir_relayed,
+                stats.dir_s3
+            ),
+            (5, 3, 2, 1)
+        );
     }
 
     /// The limit in force follows the session: the controller that registered sets it, and between

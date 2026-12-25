@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use gang_cas::{
-    BlobMode, CacheKey, CasPin, DiskCas, DownloadWindow, FetchOutcome, OwnedInput, Tiered,
-    TreeCache, TreeLease,
+    BlobMode, CacheKey, CasPin, DiskCas, DownloadWindow, FetchOutcome, OwnedInput, ReadSource,
+    Tiered, TreeCache, TreeLease,
 };
 use gang_config::WorkerConfig;
 #[cfg(target_os = "linux")]
@@ -1252,6 +1252,7 @@ where
                 continue;
             }
             if let Some(cached) = dir_cache.get(&digest) {
+                tiered.record_dir_cache_hit();
                 dir_map.insert(digest, (*cached).clone());
             } else {
                 to_fetch.push(digest);
@@ -1259,33 +1260,7 @@ where
         }
 
         if !to_fetch.is_empty() {
-            let fetched: Vec<Result<(Digest, Option<reapi::Directory>), StagingError>> = tiered
-                .tree_level(
-                    futures::stream::iter(to_fetch)
-                        .map(|digest| async move {
-                            Ok((digest, read_directory_blob(tiered, digest).await?))
-                        })
-                        .buffer_unordered(concurrency.get())
-                        .collect(),
-                )
-                .await;
-
-            let mut missing = Vec::new();
-            for item in fetched {
-                let (digest, dir) = item?;
-                let Some(dir) = dir else {
-                    record_missing(&mut missing, digest);
-                    continue;
-                };
-                dir_cache.insert(digest, Arc::new(dir.clone()));
-                dir_map.insert(digest, dir);
-            }
-            if !missing.is_empty() {
-                return Err(StagingError::MissingBlobs {
-                    kind: "Directory",
-                    digests: missing,
-                });
-            }
+            fetch_directory_level(tiered, dir_cache, &mut dir_map, to_fetch, concurrency).await?;
         }
 
         let mut next_frontier = Vec::new();
@@ -1319,12 +1294,67 @@ where
     Ok((dir_map, root_digest))
 }
 
-async fn read_directory_blob(
-    store: &impl ContentStore,
+async fn fetch_directory_level<F, S>(
+    tiered: &Tiered<F, S>,
+    dir_cache: &DirectoryCache,
+    dir_map: &mut HashMap<Digest, reapi::Directory>,
+    to_fetch: Vec<Digest>,
+    concurrency: NonZeroUsize,
+) -> Result<(), StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    type FetchedDir = Result<(Digest, Option<reapi::Directory>, Option<ReadSource>), StagingError>;
+    let fetched = tiered
+        .tree_level(
+            futures::stream::iter(to_fetch)
+                .map(|digest| async move {
+                    let (dir, source) = read_directory_blob(tiered, digest).await?;
+                    Ok((digest, dir, source))
+                })
+                .buffer_unordered(concurrency.get())
+                .collect::<Vec<FetchedDir>>(),
+            |fetched| {
+                fetched
+                    .iter()
+                    .any(|item| !matches!(item, Ok((_, Some(_), Some(ReadSource::Local)))))
+            },
+        )
+        .await;
+
+    let mut missing = Vec::new();
+    for item in fetched {
+        let (digest, dir, source) = item?;
+        let Some(dir) = dir else {
+            record_missing(&mut missing, digest);
+            continue;
+        };
+        if let Some(source) = source {
+            tiered.record_dir_read(source);
+        }
+        dir_cache.insert(digest, Arc::new(dir.clone()));
+        dir_map.insert(digest, dir);
+    }
+    if !missing.is_empty() {
+        return Err(StagingError::MissingBlobs {
+            kind: "Directory",
+            digests: missing,
+        });
+    }
+    Ok(())
+}
+
+async fn read_directory_blob<F, S>(
+    tiered: &Tiered<F, S>,
     digest: Digest,
-) -> Result<Option<reapi::Directory>, StagingError> {
-    let Some(stream) = store.read(digest, ByteRange::FULL).await? else {
-        return Ok(None);
+) -> Result<(Option<reapi::Directory>, Option<ReadSource>), StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    let Some((stream, source)) = tiered.read_with_source(digest, ByteRange::FULL).await? else {
+        return Ok((None, None));
     };
     let dir = reapi::Directory::decode(stream.collect().await?).map_err(|source| {
         StagingError::MalformedProto {
@@ -1332,7 +1362,7 @@ async fn read_directory_blob(
             source,
         }
     })?;
-    Ok(Some(dir))
+    Ok((Some(dir), Some(source)))
 }
 
 async fn fetch_tree_via_grpc(
@@ -2201,13 +2231,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use bytes::Bytes;
     use gang_cas::{DiskCas, RELAYED_READS_PER_ATTEMPT, Tiered, TreeCache, TreeCacheConfig};
     use gang_reapi::build::bazel::remote::execution::v2 as reapi;
     use gang_reapi::leadingterm::gang::worker::v1 as worker_proto;
     use gang_reapi::to_proto;
-    use gang_spi::MAX_RO_BINDS;
+    use gang_spi::{ByteRange, ContentStore, MAX_RO_BINDS, PortError};
     use gang_testkit::{MemoryContentStore, TestResult};
     use gang_types::{AttemptId, Digest, NonZeroBytes, Percent};
     use prost::Message as _;
@@ -2600,6 +2631,15 @@ mod tests {
             reads.tree_levels, 8,
             "the root and the seven directories below it are eight levels, each read after its parent"
         );
+        assert_eq!(
+            (
+                reads.dir_cache_hits,
+                reads.dir_disk_hits,
+                reads.dir_relayed,
+                reads.dir_s3
+            ),
+            (0, 0, 8, 0)
+        );
         Ok(())
     }
 
@@ -2614,6 +2654,182 @@ mod tests {
         assert_eq!(reads.relayed_blobs, 3, "the controller served three blobs");
         assert_eq!(reads.remote_blobs, 6, "the store served the other six");
         assert_eq!(staging.direct.read_calls(), 6);
+        assert_eq!(
+            (
+                reads.dir_cache_hits,
+                reads.dir_disk_hits,
+                reads.dir_relayed,
+                reads.dir_s3
+            ),
+            (0, 0, 3, 5)
+        );
+        assert_eq!(reads.tree_levels, 8);
+        Ok(())
+    }
+
+    #[derive(Clone, Debug)]
+    struct ClockStore {
+        inner: MemoryContentStore,
+        clock: Arc<gang_clock::TestClock>,
+        delay: Duration,
+    }
+
+    impl ContentStore for ClockStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<gang_spi::BlobStream>, PortError> {
+            self.clock.advance(self.delay);
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(&self, digest: Digest, body: gang_spi::BlobStream) -> Result<(), PortError> {
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<gang_spi::EngineStore> {
+            self.inner.usage()
+        }
+    }
+
+    async fn stage_reads(
+        assign: &worker_proto::Assign,
+        work: &Path,
+        tiered: &Tiered<DiskCas, ClockStore>,
+        dir_cache: &DirectoryCache,
+    ) -> TestResult<gang_cas::ReadStats> {
+        stage_attempt(
+            assign,
+            work,
+            tiered,
+            None,
+            dir_cache,
+            None,
+            &simple_config(1_000),
+        )
+        .await?;
+        Ok(tiered.read_stats())
+    }
+
+    const fn dir_counts(reads: gang_cas::ReadStats) -> (u64, u64, u64, u64) {
+        (
+            reads.dir_cache_hits,
+            reads.dir_disk_hits,
+            reads.dir_relayed,
+            reads.dir_s3,
+        )
+    }
+
+    #[tokio::test]
+    async fn disk_and_cache_only_levels_do_not_increment_tree_levels_or_wait() -> TestResult {
+        let tmp = TempDir::new()?;
+        let direct = MemoryContentStore::new();
+        let server = CasFixture::start().await?;
+        // 4 levels: root (l0) -> d1 (l1) -> d2 (l2) -> d3 (l3) + 1 leaf file.
+        let leaf = direct.insert(b"leaf".to_vec());
+        let l3 = make_dir(&direct, vec![("leaf", leaf, false)], vec![], vec![])?;
+        let l2 = make_dir(&direct, vec![], vec![("d3", l3)], vec![])?;
+        let l1 = make_dir(&direct, vec![], vec![("d2", l2)], vec![])?;
+        let l0 = make_dir(&direct, vec![], vec![("d1", l1)], vec![])?;
+        // Only l2 is served by the relay; l3 is store-only.
+        let l2_bytes = direct
+            .read(l2, ByteRange::FULL)
+            .await?
+            .ok_or("missing l2")?
+            .collect()
+            .await?;
+        server.insert(l2_bytes);
+
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let relay = Arc::new(gang_cas::Relay::new(String::new(), clock.clone()));
+        relay.set_channel(Some(server.channel()));
+        relay.adopt(256 * 1024);
+
+        let disk = open_test_cas(tmp.path(), 1024 * 1024).await?;
+        let store = ClockStore {
+            inner: direct.clone(),
+            clock: clock.clone(),
+            delay: Duration::from_millis(7),
+        };
+        let shared = Tiered::with_clock(disk, store, Some(relay), clock);
+
+        // Seed l1 into DiskCas and l0 into DirectoryCache before the mixed attempt runs.
+        let _ = shared.read(l1, ByteRange::FULL).await?;
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
+        let l0_bytes = direct
+            .read(l0, ByteRange::FULL)
+            .await?
+            .ok_or("missing l0")?
+            .collect()
+            .await?;
+        dir_cache.insert(l0, Arc::new(reapi::Directory::decode(l0_bytes)?));
+
+        let command = reapi::Command {
+            arguments: vec!["true".to_owned()],
+            ..Default::default()
+        };
+        let action = reapi::Action {
+            command_digest: Some(to_proto(&store_proto(&direct, &command))?),
+            input_root_digest: Some(to_proto(&l0)?),
+            ..Default::default()
+        };
+        let assign = make_assign(
+            AttemptId::generate()?.as_str(),
+            store_proto(&direct, &action),
+            Some(&action),
+            Some(&command),
+        )?;
+
+        let mixed = stage_reads(
+            &assign,
+            &tmp.path().join("work-mixed"),
+            &shared.track_reads(),
+            &dir_cache,
+        )
+        .await?;
+        assert_eq!(dir_counts(mixed), (1, 1, 1, 1));
+        assert_eq!(
+            (mixed.tree_levels, mixed.tree_wait),
+            (2, Duration::from_millis(7))
+        );
+
+        // Ensure l0 is also resident in DiskCas (the mixed run read it from DirectoryCache).
+        let _ = shared.read(l0, ByteRange::FULL).await?;
+        let empty_dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
+        let disk_reads = stage_reads(
+            &assign,
+            &tmp.path().join("work-disk"),
+            &shared.track_reads(),
+            &empty_dir_cache,
+        )
+        .await?;
+        assert_eq!(dir_counts(disk_reads), (0, 4, 0, 0));
+        assert_eq!(
+            (disk_reads.tree_levels, disk_reads.tree_wait),
+            (0, Duration::ZERO)
+        );
+
+        let cache_reads = stage_reads(
+            &assign,
+            &tmp.path().join("work-cache"),
+            &shared.track_reads(),
+            &empty_dir_cache,
+        )
+        .await?;
+        assert_eq!(dir_counts(cache_reads), (4, 0, 0, 0));
+        assert_eq!(
+            (cache_reads.tree_levels, cache_reads.tree_wait),
+            (0, Duration::ZERO)
+        );
         Ok(())
     }
 

@@ -754,6 +754,10 @@ fn parse_reported_completion(
             relayed_bytes = stats.relayed_bytes,
             tree_levels = stats.tree_levels,
             tree_wait_micros = stats.tree_wait_micros,
+            dir_cache_hits = stats.dir_cache_hits,
+            dir_disk_hits = stats.dir_disk_hits,
+            dir_relayed = stats.dir_relayed,
+            dir_s3 = stats.dir_s3,
             remote_source,
             completion_code,
             executed_exit_code = parsed.0.execution_timestamps.map(|_| parsed.1.exit_code),
@@ -1345,6 +1349,10 @@ mod tests {
                 relayed_blobs: 12,
                 tree_levels: 11,
                 tree_wait_micros: 93_500,
+                dir_cache_hits: 4,
+                dir_disk_hits: 3,
+                dir_relayed: 2,
+                dir_s3: 1,
                 ..proto::InputFetchStats::default()
             }),
         };
@@ -1367,6 +1375,60 @@ mod tests {
         assert_eq!(line["tree_levels"], "11");
         assert_eq!(line["tree_wait_micros"], "93500");
         assert_eq!(line["relayed_blobs"], "12");
+        assert_eq!(line["dir_cache_hits"], "4");
+        assert_eq!(line["dir_disk_hits"], "3");
+        assert_eq!(line["dir_relayed"], "2");
+        assert_eq!(line["dir_s3"], "1");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_input_fetch_stats_without_dir_fields_decode_and_log_as_zero() -> TestResult {
+        use prost::Message as _;
+
+        // Encode only legacy fields (tag 1: elapsed_millis=42, tag 9: tree_levels=2).
+        let wire = proto::InputFetchStats {
+            elapsed_millis: 42,
+            tree_levels: 2,
+            ..proto::InputFetchStats::default()
+        }
+        .encode_to_vec();
+        let decoded = proto::InputFetchStats::decode(wire.as_slice())?;
+        assert_eq!(
+            (
+                decoded.dir_cache_hits,
+                decoded.dir_disk_hits,
+                decoded.dir_relayed,
+                decoded.dir_s3
+            ),
+            (0, 0, 0, 0)
+        );
+
+        let logged = Logged::default();
+        let completed = proto::Completed {
+            attempt: "00000000-0000-4000-8000-000000000002".to_owned(),
+            outcome: Some(CompletedOutcome::Result(ActionResult::default())),
+            input_fetch: Some(decoded),
+        };
+        let worker = WorkerId::try_new("inst-log-00000000-0000-4000-8000-000000000002")?;
+        let parsed = gang_testkit::with_subscriber(logged.clone(), || {
+            super::parse_reported_completion(completed, &mut HashMap::new(), &worker)
+        });
+        parsed.map_err(|error| format!("{error:?}"))?;
+
+        let lines = logged.0.lock();
+        let line = lines
+            .iter()
+            .find(|fields| {
+                fields
+                    .get("message")
+                    .is_some_and(|message| message.contains("input hydration finished"))
+            })
+            .ok_or("the line was logged")?;
+        assert_eq!(line["dir_cache_hits"], "0");
+        assert_eq!(line["dir_disk_hits"], "0");
+        assert_eq!(line["dir_relayed"], "0");
+        assert_eq!(line["dir_s3"], "0");
         Ok(())
     }
 
@@ -2551,6 +2613,10 @@ mod tests {
                     relayed_bytes: 700,
                     tree_levels: 4,
                     tree_wait_micros: 9_000,
+                    dir_cache_hits: 0,
+                    dir_disk_hits: 0,
+                    dir_relayed: 0,
+                    dir_s3: 0,
                     remote_source: proto::InputFetchSource::Direct.into(),
                 }),
                 attempt,

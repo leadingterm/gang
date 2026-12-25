@@ -281,13 +281,25 @@ pub struct InputFetchStats {
     /// Logical size of the relayed reads.
     #[prost(uint64, tag = "8")]
     pub relayed_bytes: u64,
-    /// Levels of the input directory tree the attempt had to fetch blobs for. A level is read after
-    /// the one above it, so each costs at least one round trip.
+    /// Levels of the input directory tree that had to wait for at least one non-disk fetch. A level
+    /// is read after the one above it, so each costs at least one round trip.
     #[prost(uint64, tag = "9")]
     pub tree_levels: u64,
     /// Time the attempt waited for those levels, in microseconds.
     #[prost(uint64, tag = "10")]
     pub tree_wait_micros: u64,
+    /// Input directories served from the worker's in-memory directory cache.
+    #[prost(uint64, tag = "11")]
+    pub dir_cache_hits: u64,
+    /// Input directories served from local disk CAS (or coalesced local reuse).
+    #[prost(uint64, tag = "12")]
+    pub dir_disk_hits: u64,
+    /// Input directories served from the controller's small-blob cache through the relay.
+    #[prost(uint64, tag = "13")]
+    pub dir_relayed: u64,
+    /// Input directories served directly from the slow store (including overtaken reads).
+    #[prost(uint64, tag = "14")]
+    pub dir_s3: u64,
 }
 impl ::prost::Name for InputFetchStats {
     const NAME: &'static str = "InputFetchStats";
