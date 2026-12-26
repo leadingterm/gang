@@ -1,8 +1,8 @@
 {
-  "tag": "v0.4.16",
+  "tag": "v0.4.17",
   "binaries": {
-    "aarch64": "633f07e47cfb3c3f481f4c0f0a2d9e0bcbb083ed28419a642f37edeab54ebd56",
-    "x86_64": "76152fd0c33c34c647b862a89764d5fab5b3603d4f5c7baebc6d266410ce878f"
+    "aarch64": "ee99ff7144b0feea97ad5eb4bc4db9eafa85e0d37a2fe0fd178c59b36899cdb7",
+    "x86_64": "4b8911b16e4ce5735b51ef6e969a89a97c052033655b501bd9a335afdb4fcebd"
   },
-  "fixture": "9fd360c7229fe70abae8070e9352d8e78a26f11d8c81958da4ddf60f66410743"
+  "fixture": "6523c9dadaaabfae2208e49c84484851bdc430fd3bf9248e3cb832f1520fc3af"
 }
