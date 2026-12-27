@@ -113,6 +113,8 @@ pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Fin
             "the server advertises no rootfs pin",
         );
     };
+    let explicit = has_explicit_exec_platforms(options);
+    let mut missing = false;
     for (flag, key) in [
         ("repo_env", "GANG_ACTION_ENVIRONMENT"),
         (
@@ -126,15 +128,29 @@ pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Fin
             .filter(|(name, _)| *name == key)
             .map(|(_, value)| value)
             .last();
-        if actual != Some(expected.as_str()) {
-            return Finding::fail(
-                Check::ActionEnvironment,
-                format!("--{flag} has a missing or stale {key}"),
-                "run gang setup and remove any conflicting Bazel overrides",
-            );
+        match actual {
+            Some(value) if value == expected.as_str() => {}
+            None if explicit => missing = true,
+            _ => {
+                return Finding::fail(
+                    Check::ActionEnvironment,
+                    format!("--{flag} has a missing or stale {key}"),
+                    "run gang setup and remove any conflicting Bazel overrides",
+                );
+            }
         }
     }
-    if has_explicit_exec_platforms(options) {
+    if explicit {
+        if missing {
+            return Finding::warn(
+                Check::ActionEnvironment,
+                "explicit exec platforms are configured without rc rootfs pins",
+                format!(
+                    "verify your platform exec_properties set {} = {expected}, or run `gang setup`",
+                    gang_types::property::ACTION_ENVIRONMENT
+                ),
+            );
+        }
         return Finding::warn(
             Check::ActionEnvironment,
             "the rc pins the current rootfs; explicit exec platforms must carry it too",
@@ -852,6 +868,73 @@ mod tests {
                     "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
                 ),
             );
+        }
+    }
+
+    #[test]
+    fn explicit_exec_platforms_warn_when_rc_pins_are_missing_and_fail_when_stale() {
+        let server = server();
+        let info = info_with_environment(Some("host:test"));
+        let gang = Gang {
+            server: &server,
+            info: &info,
+        };
+        let repo_env = (
+            "repo_env",
+            "GANG_ACTION_ENVIRONMENT=host:test",
+            OptionSource::Unknown,
+        );
+        let exec_props = (
+            "remote_default_exec_properties",
+            "gang_action_environment=host:test",
+            OptionSource::Unknown,
+        );
+        let stale_exec_props = (
+            "remote_default_exec_properties",
+            "gang_action_environment=host:old",
+            OptionSource::Unknown,
+        );
+        let stale_repo_env = (
+            "repo_env",
+            "GANG_ACTION_ENVIRONMENT=host:old",
+            OptionSource::Unknown,
+        );
+
+        for flag in ["extra_execution_platforms", "platforms"] {
+            let platform = (flag, "//platforms:linux", OptionSource::Client);
+
+            let both_missing = [platform.clone()];
+            assert_finding(
+                &action_environment(&gang, &options(&both_missing)),
+                Check::ActionEnvironment,
+                Status::Warn,
+                "explicit exec platforms are configured without rc rootfs pins",
+                Some("gang_action_environment = host:test"),
+            );
+
+            for partial in [
+                vec![repo_env.clone(), platform.clone()],
+                vec![exec_props.clone(), platform.clone()],
+            ] {
+                assert_finding(
+                    &action_environment(&gang, &options(&partial)),
+                    Check::ActionEnvironment,
+                    Status::Warn,
+                    "explicit exec platforms are configured without rc rootfs pins",
+                    Some("gang setup"),
+                );
+            }
+
+            for stale in [
+                vec![stale_repo_env.clone(), exec_props.clone(), platform.clone()],
+                vec![stale_exec_props.clone(), platform.clone()],
+                vec![repo_env.clone(), stale_exec_props.clone(), platform.clone()],
+            ] {
+                let finding = action_environment(&gang, &options(&stale));
+                assert_eq!(finding.check, Check::ActionEnvironment);
+                assert_eq!(finding.status, Status::Fail);
+                assert!(finding.fix.expect("fix").contains("gang setup"));
+            }
         }
     }
 
