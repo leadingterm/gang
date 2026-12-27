@@ -1,5 +1,5 @@
 {
-  "checksum": "7672fceec815f50d63d33b836e0f9ab6c133aa6decfba16a476c866e8122c168",
+  "checksum": "d8df311c942d439efda731db8f0b7ab433821a20b135b90348511abf3c03bc8b",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -11217,6 +11217,10 @@
             {
               "id": "hyper-util 0.1.21",
               "target": "hyper_util"
+            },
+            {
+              "id": "lru 0.18.5",
+              "target": "lru"
             },
             {
               "id": "opentelemetry 0.32.0",

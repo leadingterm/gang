@@ -70,6 +70,7 @@ mod worker_sampling;
 mod worker_service;
 mod worker_session;
 mod worker_staging;
+mod worker_tree;
 mod worker_upload;
 
 pub use actor::{
@@ -129,7 +130,12 @@ pub use worker_session::{
     generate_worker_id, run_session,
 };
 pub use worker_staging::{
-    BoundTree, DirectoryCache, RemoteTreeSource, StageConfig, StagedAttempt, StagingError,
+    BoundTree, DirectoryCache, RecentRoots, RemoteTreeSource, StageConfig, StagedAttempt,
+    StagingError,
+};
+pub use worker_tree::{
+    MAX_TREE_RESOLVE_BASE_LOOKUPS, MAX_TREE_RESOLVE_BASE_ROOTS, MAX_TREE_RESOLVE_DEPTH,
+    TREE_RESOLVE_DEADLINE, WorkerTreeService, tree_resolve_limit,
 };
 pub use worker_upload::{
     CapturedOutput as UploadCapturedOutput, ExecutionTiming, UploadConfig, UploadError,

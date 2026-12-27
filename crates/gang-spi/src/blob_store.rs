@@ -111,6 +111,22 @@ pub trait ContentStore: fmt::Debug + Send + Sync + 'static {
         0
     }
 
+    /// Returns a verified blob already resident in the store's in-memory cache without issuing any
+    /// backend call or filling the cache on a miss. Returns `None` on a miss, expiry, or when the
+    /// store keeps no in-memory cache.
+    fn cached_blob(&self, digest: &Digest) -> Option<bytes::Bytes> {
+        let _ = digest;
+        None
+    }
+
+    /// Returns a verified blob already resident in the store's in-memory cache without issuing any
+    /// backend call, filling the cache, recording a lookup metric, or updating LRU recency.
+    /// Returns `None` on a miss, expiry, or when the store keeps no in-memory cache.
+    fn peek_cached_blob(&self, digest: &Digest) -> Option<bytes::Bytes> {
+        let _ = digest;
+        None
+    }
+
     /// Clears `missing`, then pushes each digest of `digests` the store lacks, in input order.
     /// [`Digest::EMPTY`] is never missing.
     ///

@@ -14,6 +14,38 @@ service WorkerService {
   rpc Connect(stream WorkerMessage) returns (stream ControllerMessage);
 }
 
+// Stateless worker-plane cache reads served by any controller replica.
+service WorkerCacheService {
+  // Returns serialized REAPI `Directory` blobs reachable from `root_digest` that are resident in
+  // the controller's in-memory small-blob cache, pruning subtrees that match `base_roots`.
+  // Never falls back to the slow store; misses stop that branch and set `truncated`.
+  rpc ResolveInputTree(ResolveInputTreeRequest) returns (ResolveInputTreeResponse);
+}
+
+// Requests cache-resident `Directory` blobs for an action's input tree.
+message ResolveInputTreeRequest {
+  // REAPI instance name.
+  string instance_name = 1;
+  // Digest of the action's input root `Directory`.
+  build.bazel.remote.execution.v2.Digest root_digest = 2;
+  // Up to 4 recent input root digests held by the worker for lockstep Merkle-diff pruning.
+  repeated build.bazel.remote.execution.v2.Digest base_roots = 3;
+  // Maximum number of directories to return (clamped server-side).
+  uint32 max_directories = 4;
+  // Maximum total raw directory bytes to return (clamped server-side).
+  uint32 max_bytes = 5;
+}
+
+// Cache-resident `Directory` blobs returned by `ResolveInputTree`.
+message ResolveInputTreeResponse {
+  // Raw serialized REAPI `Directory` blobs from the controller's small-blob cache.
+  // Callers must verify each blob's SHA-256 digest before inserting or decoding it.
+  repeated bytes directories = 1;
+  // True when traversal stopped early due to a cache miss, cap, depth limit, budget
+  // exhaustion, or deadline.
+  bool truncated = 2;
+}
+
 // Frame sent from a worker to the controller on the session stream.
 message WorkerMessage {
   // Current finite attempt capacity after discounting unreaped helpers. Zero means no slots.
@@ -298,6 +330,10 @@ message Registered {
   // none. A worker with direct store access reads blobs up to this size through the controller
   // first. Absent (zero) from controllers that predate the field.
   uint64 small_blob_max_bytes = 4;
+  // Largest `ResolveInputTree` response payload in bytes this controller serves from its
+  // small-blob cache; zero when unsupported or when the small-blob cache is disabled. Absent
+  // (zero) from controllers that predate the field.
+  uint32 tree_resolve_max_bytes = 5;
 }
 
 // Correlates a retirement directive and acknowledgement on the same authenticated session.

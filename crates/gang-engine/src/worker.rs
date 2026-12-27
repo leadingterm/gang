@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use gang_cas::{
     AttemptReservation, Compression, DiskCas, ReadStats, Relay, RelayResult, RemoteCas,
-    RemoteCasConfig, ScratchLedger, Tiered, TreeCache, TreeCacheConfig,
+    RemoteCasConfig, ScratchLedger, Tiered, TreeCache, TreeCacheConfig, TreeResolveResult,
 };
 use gang_clock::Tick;
 use gang_clock::{Clock, Timestamp};
@@ -67,7 +67,7 @@ use crate::worker_session::{
     SessionOutbound, TelemetrySource, run_session,
 };
 use crate::worker_staging::{
-    DirectoryCache, RemoteTreeSource, StageConfig, StagedAttempt, StagingError,
+    DirectoryCache, RecentRoots, RemoteTreeSource, StageConfig, StagedAttempt, StagingError,
     stage_attempt_in_worker,
 };
 use crate::worker_upload::{
@@ -307,6 +307,18 @@ fn small_reads(meter: &Meter) -> impl Fn(RelayResult, Duration) + Send + Sync + 
     }
 }
 
+/// Reports `ResolveInputTree` attempts on `gang.worker.relay.tree_resolves` by `result`:
+/// `served`, `partial`, `empty`, `failed`, or `overtaken`.
+fn tree_resolves(meter: &Meter) -> impl Fn(TreeResolveResult) + Send + Sync + 'static {
+    let calls = meter
+        .u64_counter("gang.worker.relay.tree_resolves")
+        .with_description("ResolveInputTree calls attempted by the worker, by outcome.")
+        .build();
+    move |result| {
+        calls.add(1, &[KeyValue::new("result", result.name())]);
+    }
+}
+
 /// Keeps the relay in step with the session: the controller that registered sets the limit, and
 /// between sessions nobody is asked.
 fn follow_session(relay: Option<&Relay>, event: &SessionEvent) {
@@ -316,9 +328,16 @@ fn follow_session(relay: Option<&Relay>, event: &SessionEvent) {
     match event {
         SessionEvent::Registered {
             small_blob_max_bytes,
+            tree_resolve_max_bytes,
             ..
-        } => relay.adopt(*small_blob_max_bytes),
-        SessionEvent::Disconnected { .. } => relay.adopt(0),
+        } => {
+            relay.adopt(*small_blob_max_bytes);
+            relay.adopt_tree_limit(*tree_resolve_max_bytes);
+        }
+        SessionEvent::Disconnected { .. } => {
+            relay.adopt(0);
+            relay.adopt_tree_limit(0);
+        }
         _ => {}
     }
 }
@@ -438,6 +457,7 @@ struct WorkerRuntime<C, A, K> {
     action_store: WorkerActionStore<A>,
     tree_cache: Option<TreeCache>,
     dir_cache: DirectoryCache,
+    recent_roots: RecentRoots,
     graveyard: Graveyard,
     sampling: SamplingRegistry,
     disk_reservations: ScratchLedger,
@@ -536,6 +556,7 @@ pub struct Worker<K = gang_clock::SystemClock> {
     disk_cas: DiskCas,
     tree_cache: Option<TreeCache>,
     dir_cache: DirectoryCache,
+    recent_roots: RecentRoots,
     graveyard: Graveyard,
     graveyard_pending: Arc<GraveyardPending>,
     disk_reservations: ScratchLedger,
@@ -638,6 +659,7 @@ where
 
         let tree_cache = open_optional_tree_cache(&spec, &graveyard, &disk_cas).await?;
         let dir_cache = DirectoryCache::new(spec.worker.directory_cache_budget);
+        let recent_roots = RecentRoots::default();
 
         #[cfg(target_os = "linux")]
         log_vfs_resources(
@@ -653,6 +675,7 @@ where
             disk_cas,
             tree_cache,
             dir_cache,
+            recent_roots,
             graveyard,
             graveyard_pending,
             disk_reservations,
@@ -726,14 +749,14 @@ where
             ..RemoteCasConfig::default()
         };
         let relay = matches!(stores, WorkerStores::Direct { .. }).then(|| {
+            let meter = opentelemetry::global::meter("gang.worker.relay");
             Arc::new(
                 Relay::new(
                     self.spec.instance_name.clone(),
                     Arc::new(self.clock.clone()),
                 )
-                .observing(small_reads(&opentelemetry::global::meter(
-                    "gang.worker.relay",
-                ))),
+                .observing(small_reads(&meter))
+                .observing_tree(tree_resolves(&meter)),
             )
         });
         let (slow_content, action_store, via_controller) = match stores {
@@ -791,6 +814,7 @@ where
             action_store,
             tree_cache: self.tree_cache.clone(),
             dir_cache: self.dir_cache.clone(),
+            recent_roots: self.recent_roots.clone(),
             graveyard: self.graveyard.clone(),
             sampling,
             disk_reservations: self.disk_reservations.clone(),
@@ -1721,6 +1745,7 @@ where
                 tiered,
                 &runtime.dir_cache,
                 remote_tree.as_ref(),
+                Some(&runtime.recent_roots),
                 &stage_config,
                 &blocking,
                 leases,
@@ -1749,6 +1774,7 @@ where
             runtime.tree_cache.as_ref(),
             &runtime.dir_cache,
             remote_tree.as_ref(),
+            Some(&runtime.recent_roots),
             &stage_config,
             &blocking,
         )
@@ -3022,6 +3048,7 @@ pub(crate) mod tests {
                 worker_id: worker_id.to_owned(),
                 leader_epoch: None,
                 small_blob_max_bytes,
+                tree_resolve_max_bytes: 0,
                 keepalive_interval: Some(prost_types::Duration {
                     seconds: 30,
                     nanos: 0,
@@ -3595,6 +3622,7 @@ pub(crate) mod tests {
                 worker_id,
                 leader_epoch: None,
                 small_blob_max_bytes: 0,
+                tree_resolve_max_bytes: 0,
                 outbound: SessionOutbound::new(outbound),
                 keepalive_interval: Duration::from_secs(1),
             })
@@ -4934,6 +4962,7 @@ pub(crate) mod tests {
             keepalive_interval: Duration::from_secs(1),
             leader_epoch: None,
             small_blob_max_bytes: 4096,
+            tree_resolve_max_bytes: 1024 * 1024,
             outbound: SessionOutbound::new(outbound),
         };
         let (ack, _acked) = oneshot::channel();
@@ -4941,8 +4970,10 @@ pub(crate) mod tests {
 
         follow_session(Some(&relay), &registered);
         assert_eq!(relay.limit(), 4096);
+        assert_eq!(relay.tree_limit(), 1024 * 1024);
         follow_session(Some(&relay), &disconnected);
         assert_eq!(relay.limit(), 0);
+        assert_eq!(relay.tree_limit(), 0);
         follow_session(None, &registered);
         Ok(())
     }

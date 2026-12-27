@@ -1494,6 +1494,16 @@ impl ContentStore for S3ContentStore {
             .map_or(0, |cache| cache.largest_admitted())
     }
 
+    fn cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+        let now = self.backend.clock.wall();
+        self.small.as_ref()?.get(digest, now)
+    }
+
+    fn peek_cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+        let now = self.backend.clock.wall();
+        self.small.as_ref()?.peek(digest, now)
+    }
+
     async fn find_missing(
         &self,
         digests: &[Digest],

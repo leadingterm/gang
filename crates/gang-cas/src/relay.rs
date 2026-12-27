@@ -13,17 +13,24 @@
 //! closes the connection when that limit is reached. The read keeps its slot until the controller
 //! answers, so a stalled controller fills the slots and the worker stops asking it.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use gang_clock::{Clock, Tick};
+use gang_reapi::build::bazel::remote::execution::v2 as reapi;
+use gang_reapi::leadingterm::gang::worker::v1 as worker_proto;
+use gang_reapi::leadingterm::gang::worker::v1::worker_cache_service_client::WorkerCacheServiceClient;
+use gang_reapi::{from_proto, to_proto};
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError};
 use gang_types::Digest;
 use parking_lot::Mutex;
+use prost::Message as _;
 use tonic::transport::Channel;
 
 use crate::codec::Compression;
@@ -37,6 +44,16 @@ pub const RELAY_HEDGE_DELAY: Duration = Duration::from_millis(10);
 /// The most relayed reads one worker has in flight at once; a read beyond it goes to the store at
 /// once. It bounds the controller to this many concurrent relayed reads per connected worker.
 pub const RELAY_MAX_IN_FLIGHT: usize = 16;
+
+/// Maximum concurrent `ResolveInputTree` RPCs per worker, drawn from [`RELAY_MAX_IN_FLIGHT`] so
+/// tree prefetching cannot starve single-blob reads and abandoned streams remain bounded.
+pub const TREE_RESOLVE_MAX_IN_FLIGHT: usize = 4;
+
+/// Maximum number of directories requested or returned in one `ResolveInputTree` RPC.
+pub const MAX_TREE_RESOLVE_DIRECTORIES: usize = 64;
+
+/// Maximum raw directory bytes requested or returned in one `ResolveInputTree` RPC.
+pub const MAX_TREE_RESOLVE_BYTES: u32 = 1024 * 1024;
 
 /// How long an overtaken relayed read may wait for the controller before it is cancelled. Far
 /// beyond the stalls seen in production (a few hundred milliseconds), so the slot is held through
@@ -86,6 +103,49 @@ impl RelayResult {
 }
 
 type Observer = Arc<dyn Fn(RelayResult, Duration) + Send + Sync>;
+type TreeObserver = Arc<dyn Fn(TreeResolveResult) + Send + Sync>;
+
+/// What became of a `ResolveInputTree` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeResolveResult {
+    /// The controller answered with a non-truncated, valid tree.
+    Served,
+    /// The controller answered with at least one valid reachable directory and `truncated = true`.
+    Partial,
+    /// The controller answered with zero directories.
+    Empty,
+    /// The controller refused, failed, timed out, or returned invalid/unreachable blobs.
+    Failed,
+    /// The controller did not answer within [`RELAY_HEDGE_DELAY`]; the worker fell back to BFS
+    /// without resetting the HTTP/2 stream.
+    Overtaken,
+}
+
+impl TreeResolveResult {
+    /// The value of the `result` attribute that names this outcome in metrics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Served => "served",
+            Self::Partial => "partial",
+            Self::Empty => "empty",
+            Self::Failed => "failed",
+            Self::Overtaken => "overtaken",
+        }
+    }
+}
+
+/// Result returned by [`Relay::resolve_input_tree`] whenever an RPC was attempted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeResolveOutcome {
+    /// Verified, decoded REAPI `Directory` entries reachable from the requested `root`.
+    /// Empty when overtaken, errored, empty, or when zero valid reachable directories were returned.
+    pub directories: Vec<(Digest, reapi::Directory)>,
+    /// True when traversal stopped early on the controller or fell back without completing.
+    pub truncated: bool,
+    /// Time waited for the controller's answer (or until [`RELAY_HEDGE_DELAY`] fired).
+    pub elapsed: Duration,
+}
 
 /// Reads small blobs from the controller of the current session.
 pub struct Relay {
@@ -98,9 +158,14 @@ pub struct Relay {
     channel: Mutex<Option<Channel>>,
     /// Largest blob to ask the controller for; zero until a session advertises one.
     limit: AtomicU64,
+    /// Largest `ResolveInputTree` response payload to ask for; zero until advertised.
+    tree_limit: AtomicU32,
     in_flight: AtomicUsize,
+    tree_in_flight: AtomicUsize,
     /// Told once for every read of a small blob, as it is decided.
     observer: Option<Observer>,
+    /// Told once for every `ResolveInputTree` call attempted, as it is decided.
+    tree_observer: Option<TreeObserver>,
 }
 
 impl fmt::Debug for Relay {
@@ -108,7 +173,9 @@ impl fmt::Debug for Relay {
         formatter
             .debug_struct("Relay")
             .field("limit", &self.limit)
+            .field("tree_limit", &self.tree_limit)
             .field("in_flight", &self.in_flight)
+            .field("tree_in_flight", &self.tree_in_flight)
             .finish_non_exhaustive()
     }
 }
@@ -122,8 +189,11 @@ impl Relay {
             clock,
             channel: Mutex::new(None),
             limit: AtomicU64::new(0),
+            tree_limit: AtomicU32::new(0),
             in_flight: AtomicUsize::new(0),
+            tree_in_flight: AtomicUsize::new(0),
             observer: None,
+            tree_observer: None,
         }
     }
 
@@ -139,6 +209,17 @@ impl Relay {
         self
     }
 
+    /// Calls `observer` once for every `ResolveInputTree` call attempted, with what became of it
+    /// after SHA-256, protobuf decode, and reachability verification.
+    #[must_use]
+    pub fn observing_tree(
+        mut self,
+        observer: impl Fn(TreeResolveResult) + Send + Sync + 'static,
+    ) -> Self {
+        self.tree_observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Replaces the connection relayed reads use; `None` while the session has none. The
     /// connection may be one that dials on first use.
     pub fn set_channel(&self, channel: Option<Channel>) {
@@ -150,10 +231,23 @@ impl Relay {
         self.limit.store(small_blob_max_bytes, Ordering::Release);
     }
 
+    /// Adopts the `ResolveInputTree` response limit the registered controller advertised; zero
+    /// disables `ResolveInputTree`.
+    pub fn adopt_tree_limit(&self, tree_resolve_max_bytes: u32) {
+        self.tree_limit
+            .store(tree_resolve_max_bytes, Ordering::Release);
+    }
+
     /// The limit in force: what the registered controller advertised, zero between sessions.
     #[must_use]
     pub fn limit(&self) -> u64 {
         self.limit.load(Ordering::Acquire)
+    }
+
+    /// The `ResolveInputTree` limit in force; zero when unsupported or between sessions.
+    #[must_use]
+    pub fn tree_limit(&self) -> u32 {
+        self.tree_limit.load(Ordering::Acquire)
     }
 
     /// Takes one of the in-flight slots for `digest`, or `None` when the blob is empty or above the
@@ -259,6 +353,127 @@ impl Relay {
         }
     }
 
+    fn observe_tree(&self, result: TreeResolveResult) {
+        if let Some(observer) = &self.tree_observer {
+            observer(result);
+        }
+    }
+
+    /// Takes a slot for a `ResolveInputTree` RPC from both [`TREE_RESOLVE_MAX_IN_FLIGHT`] and
+    /// [`RELAY_MAX_IN_FLIGHT`].
+    fn tree_slot(self: &Arc<Self>) -> Option<TreeSlot> {
+        if self.tree_in_flight.fetch_add(1, Ordering::AcqRel) >= TREE_RESOLVE_MAX_IN_FLIGHT {
+            self.tree_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        if self.in_flight.fetch_add(1, Ordering::AcqRel) >= RELAY_MAX_IN_FLIGHT {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.tree_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(TreeSlot {
+            relay: Arc::clone(self),
+        })
+    }
+
+    /// Issues a single cache-only `ResolveInputTree` RPC hedged at [`RELAY_HEDGE_DELAY`].
+    ///
+    /// Returns `None` only when no RPC was attempted (unsupported, unconfigured, empty root, or
+    /// saturated). Otherwise verifies SHA-256, protobuf decoding, and `root` reachability before
+    /// reporting [`TreeResolveResult`] to the observer and returns `Some(outcome)` carrying any
+    /// accepted directories plus `elapsed` so the caller can account for wait time even on fallback.
+    /// An overtaken RPC is NOT cancelled so its HTTP/2 stream is never reset against the
+    /// controller's rapid-reset limit; it keeps its slot until the controller answers or
+    /// [`RELAY_ABANDON_AFTER`].
+    pub async fn resolve_input_tree(
+        self: &Arc<Self>,
+        root: Digest,
+        base_roots: &[Digest],
+        max_directories: u32,
+        max_bytes: u32,
+    ) -> Option<TreeResolveOutcome> {
+        let tree_limit = self.tree_limit();
+        if tree_limit == 0 || root.is_empty() {
+            return None;
+        }
+        let max_bytes = max_bytes.min(tree_limit).min(MAX_TREE_RESOLVE_BYTES);
+        if max_directories == 0 || max_bytes == 0 {
+            return None;
+        }
+        let channel = self.channel.lock().clone()?;
+        let slot = self.tree_slot()?;
+        let root_proto = to_proto(&root).ok()?;
+        let base_protos = base_roots
+            .iter()
+            .filter(|digest| !digest.is_empty() && **digest != root)
+            .filter_map(|digest| to_proto(digest).ok())
+            .collect();
+        let request = worker_proto::ResolveInputTreeRequest {
+            instance_name: self.instance_name.clone(),
+            root_digest: Some(root_proto),
+            base_roots: base_protos,
+            max_directories,
+            max_bytes,
+        };
+        let max_decode = (max_bytes as usize).saturating_add(64 * 1024);
+        let clock = Arc::clone(&self.clock);
+        let started = self.clock.monotonic();
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            let mut client =
+                WorkerCacheServiceClient::new(channel).max_decoding_message_size(max_decode);
+            Clock::timeout(
+                &clock,
+                RELAY_ABANDON_AFTER,
+                client.resolve_input_tree(request),
+            )
+            .await
+            .map_err(|_elapsed| tonic::Status::deadline_exceeded("ResolveInputTree abandoned"))?
+            .map(tonic::Response::into_inner)
+        });
+        let mut rpc = Box::pin(async move {
+            task.await
+                .map_err(|error| tonic::Status::internal(error.to_string()))?
+        });
+        let hedge = self.clock.sleep(RELAY_HEDGE_DELAY);
+        tokio::pin!(hedge);
+        let outcome = tokio::select! {
+            biased;
+            answer = &mut rpc => Some(answer),
+            () = &mut hedge => None,
+        };
+        let elapsed = self.clock.monotonic().saturating_duration_since(started);
+        match outcome {
+            Some(Ok(response)) => {
+                let (directories, result) =
+                    verify_tree_response(root, response.directories, response.truncated);
+                self.observe_tree(result);
+                Some(TreeResolveOutcome {
+                    directories,
+                    truncated: response.truncated || result == TreeResolveResult::Failed,
+                    elapsed,
+                })
+            }
+            Some(Err(status)) => {
+                tracing::debug!(%root, %status, "ResolveInputTree failed");
+                self.observe_tree(TreeResolveResult::Failed);
+                Some(TreeResolveOutcome {
+                    directories: Vec::new(),
+                    truncated: true,
+                    elapsed,
+                })
+            }
+            None => {
+                self.observe_tree(TreeResolveResult::Overtaken);
+                Some(TreeResolveOutcome {
+                    directories: Vec::new(),
+                    truncated: true,
+                    elapsed,
+                })
+            }
+        }
+    }
+
     /// The controller's blob, or what became of the read when the store's answer is the one to
     /// use.
     fn judge(
@@ -331,6 +546,77 @@ impl Drop for Slot {
     fn drop(&mut self) {
         self.relay.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+struct TreeSlot {
+    relay: Arc<Relay>,
+}
+
+impl Drop for TreeSlot {
+    fn drop(&mut self) {
+        self.relay.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.relay.tree_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Indexes returned directory blobs by computed SHA-256, rejects malformed or empty blobs,
+/// keeps only those reachable from `root`, and classifies the outcome for `observe_tree`.
+fn verify_tree_response(
+    root: Digest,
+    raw_dirs: Vec<Bytes>,
+    truncated: bool,
+) -> (Vec<(Digest, reapi::Directory)>, TreeResolveResult) {
+    if raw_dirs.is_empty() {
+        return (Vec::new(), TreeResolveResult::Empty);
+    }
+    let mut candidates: HashMap<Digest, reapi::Directory> = HashMap::with_capacity(raw_dirs.len());
+    let mut any_invalid = false;
+    for raw in raw_dirs {
+        let digest = Digest::from_bytes(&raw);
+        if digest.is_empty() {
+            any_invalid = true;
+            continue;
+        }
+        let Ok(dir) = reapi::Directory::decode(raw) else {
+            tracing::debug!(%digest, "ignoring malformed Directory from ResolveInputTree");
+            any_invalid = true;
+            continue;
+        };
+        candidates.entry(digest).or_insert(dir);
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    if candidates.contains_key(&root) {
+        visited.insert(root);
+        queue.push_back(root);
+    }
+    let mut accepted = Vec::with_capacity(candidates.len());
+    while let Some(digest) = queue.pop_front() {
+        let Some(dir) = candidates.remove(&digest) else {
+            continue;
+        };
+        for child in &dir.directories {
+            if let Some(child_proto) = child.digest.as_ref()
+                && let Ok(child_digest) = from_proto(child_proto)
+                && !child_digest.is_empty()
+                && candidates.contains_key(&child_digest)
+                && visited.insert(child_digest)
+            {
+                queue.push_back(child_digest);
+            }
+        }
+        accepted.push((digest, dir));
+    }
+
+    let result = if any_invalid || accepted.is_empty() || !candidates.is_empty() {
+        TreeResolveResult::Failed
+    } else if truncated {
+        TreeResolveResult::Partial
+    } else {
+        TreeResolveResult::Served
+    };
+    (accepted, result)
 }
 
 #[cfg(test)]
@@ -968,6 +1254,186 @@ mod tests {
         );
         drop(slots);
         assert!(rig.relay.slot(digest).is_some(), "slots come back");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_subcap_leaves_slots_for_single_blob_reads() -> TestResult {
+        let rig = Rig::new().await?;
+        let digest = Digest::from_bytes(b"small");
+
+        let tree_slots: Vec<_> = (0..TREE_RESOLVE_MAX_IN_FLIGHT)
+            .filter_map(|_| rig.relay.tree_slot())
+            .collect();
+        assert_eq!(tree_slots.len(), TREE_RESOLVE_MAX_IN_FLIGHT);
+        assert!(rig.relay.tree_slot().is_none(), "tree subcap enforced");
+
+        let blob_slots: Vec<_> = (0..(RELAY_MAX_IN_FLIGHT - TREE_RESOLVE_MAX_IN_FLIGHT))
+            .filter_map(|_| rig.relay.slot(digest))
+            .collect();
+        assert_eq!(
+            blob_slots.len(),
+            RELAY_MAX_IN_FLIGHT - TREE_RESOLVE_MAX_IN_FLIGHT
+        );
+        assert!(rig.relay.slot(digest).is_none(), "shared pool exhausted");
+
+        drop(tree_slots);
+        assert!(rig.relay.tree_slot().is_some(), "tree slots come back");
+        drop(blob_slots);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_hedges_without_resetting_stalled_stream() -> TestResult {
+        let clock = Arc::new(TestClock::default());
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let relay = Arc::new(Relay::new(String::new(), clock.clone()).observing_tree({
+            let results = Arc::clone(&results);
+            move |result| results.lock().push(result)
+        }));
+        let mut controller = StalledController::start().await?;
+        relay.set_channel(Some(controller.channel()));
+        relay.adopt_tree_limit(MAX_TREE_RESOLVE_BYTES);
+
+        let root = Digest::from_bytes(b"root");
+        let finished = AtomicBool::new(false);
+        let call = async {
+            let answer = relay
+                .resolve_input_tree(root, &[], 64, MAX_TREE_RESOLVE_BYTES)
+                .await;
+            finished.store(true, Ordering::SeqCst);
+            answer
+        };
+        let hedge = async {
+            controller.requests_reach(1).await?;
+            while !finished.load(Ordering::SeqCst) {
+                clock.advance(RELAY_HEDGE_DELAY);
+                tokio::task::yield_now().await;
+            }
+            TestResult::Ok(())
+        };
+        let (answer, hedge_res) =
+            tokio::time::timeout(HANG_GUARD, async { tokio::join!(call, hedge) }).await?;
+        hedge_res?;
+        let outcome = answer.expect("overtaken RPC reports waited time");
+        assert!(
+            outcome.directories.is_empty(),
+            "overtaken RPC falls back to BFS"
+        );
+        assert!(outcome.truncated);
+        assert!(outcome.elapsed >= RELAY_HEDGE_DELAY);
+        assert_eq!(*results.lock(), [TreeResolveResult::Overtaken]);
+        assert_eq!(
+            controller.ended(),
+            None,
+            "stalled connection stays open with zero stream reset"
+        );
+        // Slot stays held until RELAY_ABANDON_AFTER.
+        assert_eq!(relay.tree_in_flight.load(Ordering::Acquire), 1);
+        clock.advance(RELAY_ABANDON_AFTER);
+        let freed = tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if relay.tree_in_flight.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(freed.is_ok(), "abandoned tree slot returns after bound");
+        assert_eq!(controller.ended(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_classifies_leftover_unreachable_blobs_as_failed() -> TestResult {
+        struct StubTreeServer {
+            directories: Vec<Bytes>,
+        }
+
+        #[tonic::async_trait]
+        impl worker_proto::worker_cache_service_server::WorkerCacheService for StubTreeServer {
+            async fn resolve_input_tree(
+                &self,
+                _request: tonic::Request<worker_proto::ResolveInputTreeRequest>,
+            ) -> Result<tonic::Response<worker_proto::ResolveInputTreeResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(
+                    worker_proto::ResolveInputTreeResponse {
+                        directories: self.directories.clone(),
+                        truncated: false,
+                    },
+                ))
+            }
+        }
+
+        let root_dir = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "root.txt".to_owned(),
+                digest: Some(to_proto(&Digest::from_bytes(b"root-file"))?),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let root_bytes = Bytes::from(root_dir.encode_to_vec());
+        let root_digest = Digest::from_bytes(&root_bytes);
+
+        let extra_dir = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "corrupt-or-unrelated.txt".to_owned(),
+                digest: Some(to_proto(&Digest::from_bytes(b"extra-file"))?),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let extra_bytes = Bytes::from(extra_dir.encode_to_vec());
+
+        let raw_dirs = vec![root_bytes, extra_bytes];
+        let (accepted, result) = verify_tree_response(root_digest, raw_dirs.clone(), false);
+        assert_eq!(accepted, vec![(root_digest, root_dir.clone())]);
+        assert_eq!(result, TreeResolveResult::Failed);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let (conn, _) = listener.accept().await.ok()?;
+            Some((Ok::<_, io::Error>(conn), listener))
+        });
+        let service = worker_proto::worker_cache_service_server::WorkerCacheServiceServer::new(
+            StubTreeServer {
+                directories: raw_dirs,
+            },
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let channel = Endpoint::from_shared(format!("http://{addr}"))?
+            .connect()
+            .await?;
+
+        let clock = Arc::new(TestClock::default());
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let relay = Arc::new(Relay::new(String::new(), clock).observing_tree({
+            let results = Arc::clone(&results);
+            move |result| results.lock().push(result)
+        }));
+        relay.set_channel(Some(channel));
+        relay.adopt_tree_limit(MAX_TREE_RESOLVE_BYTES);
+
+        let outcome = tokio::time::timeout(
+            HANG_GUARD,
+            relay.resolve_input_tree(root_digest, &[], 64, MAX_TREE_RESOLVE_BYTES),
+        )
+        .await?
+        .expect("RPC attempted");
+        server_task.abort();
+
+        assert_eq!(outcome.directories, vec![(root_digest, root_dir)]);
+        assert!(outcome.truncated);
+        assert_eq!(*results.lock(), [TreeResolveResult::Failed]);
         Ok(())
     }
 }

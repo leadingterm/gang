@@ -2079,6 +2079,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lru",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot",
