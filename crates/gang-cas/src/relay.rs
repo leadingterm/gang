@@ -450,7 +450,7 @@ impl Relay {
                 self.observe_tree(result);
                 Some(TreeResolveOutcome {
                     directories,
-                    truncated: response.truncated,
+                    truncated: response.truncated || result == TreeResolveResult::Failed,
                     elapsed,
                 })
             }
@@ -609,7 +609,7 @@ fn verify_tree_response(
         accepted.push((digest, dir));
     }
 
-    let result = if any_invalid || accepted.is_empty() {
+    let result = if any_invalid || accepted.is_empty() || !candidates.is_empty() {
         TreeResolveResult::Failed
     } else if truncated {
         TreeResolveResult::Partial
@@ -1342,6 +1342,98 @@ mod tests {
         .await;
         assert!(freed.is_ok(), "abandoned tree slot returns after bound");
         assert_eq!(controller.ended(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_classifies_leftover_unreachable_blobs_as_failed() -> TestResult {
+        struct StubTreeServer {
+            directories: Vec<Bytes>,
+        }
+
+        #[tonic::async_trait]
+        impl worker_proto::worker_cache_service_server::WorkerCacheService for StubTreeServer {
+            async fn resolve_input_tree(
+                &self,
+                _request: tonic::Request<worker_proto::ResolveInputTreeRequest>,
+            ) -> Result<tonic::Response<worker_proto::ResolveInputTreeResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(
+                    worker_proto::ResolveInputTreeResponse {
+                        directories: self.directories.clone(),
+                        truncated: false,
+                    },
+                ))
+            }
+        }
+
+        let root_dir = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "root.txt".to_owned(),
+                digest: Some(to_proto(&Digest::from_bytes(b"root-file"))?),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let root_bytes = Bytes::from(root_dir.encode_to_vec());
+        let root_digest = Digest::from_bytes(&root_bytes);
+
+        let extra_dir = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "corrupt-or-unrelated.txt".to_owned(),
+                digest: Some(to_proto(&Digest::from_bytes(b"extra-file"))?),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let extra_bytes = Bytes::from(extra_dir.encode_to_vec());
+
+        let raw_dirs = vec![root_bytes, extra_bytes];
+        let (accepted, result) = verify_tree_response(root_digest, raw_dirs.clone(), false);
+        assert_eq!(accepted, vec![(root_digest, root_dir.clone())]);
+        assert_eq!(result, TreeResolveResult::Failed);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let (conn, _) = listener.accept().await.ok()?;
+            Some((Ok::<_, io::Error>(conn), listener))
+        });
+        let service = worker_proto::worker_cache_service_server::WorkerCacheServiceServer::new(
+            StubTreeServer {
+                directories: raw_dirs,
+            },
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let channel = Endpoint::from_shared(format!("http://{addr}"))?
+            .connect()
+            .await?;
+
+        let clock = Arc::new(TestClock::default());
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let relay = Arc::new(Relay::new(String::new(), clock).observing_tree({
+            let results = Arc::clone(&results);
+            move |result| results.lock().push(result)
+        }));
+        relay.set_channel(Some(channel));
+        relay.adopt_tree_limit(MAX_TREE_RESOLVE_BYTES);
+
+        let outcome = tokio::time::timeout(
+            HANG_GUARD,
+            relay.resolve_input_tree(root_digest, &[], 64, MAX_TREE_RESOLVE_BYTES),
+        )
+        .await?
+        .expect("RPC attempted");
+        server_task.abort();
+
+        assert_eq!(outcome.directories, vec![(root_digest, root_dir)]);
+        assert!(outcome.truncated);
+        assert_eq!(*results.lock(), [TreeResolveResult::Failed]);
         Ok(())
     }
 }
