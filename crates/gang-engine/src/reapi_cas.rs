@@ -78,7 +78,7 @@ fn missing_response_space(items: u64) -> u64 {
     response_space(items * MAX_MISSING_DIGEST_FIELD_BYTES)
 }
 
-fn response_space(payload: u64) -> u64 {
+pub(crate) fn response_space(payload: u64) -> u64 {
     payload + framed_len(payload)
 }
 
@@ -779,7 +779,7 @@ async fn read_directory<C: ContentStore>(
         .map_err(|err| Status::data_loss(format!("corrupt Directory proto {digest}: {err}")))
 }
 
-fn directory_entry_bytes(size: u64) -> u64 {
+pub(crate) fn directory_entry_bytes(size: u64) -> u64 {
     let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
     size.saturating_add(1 + prost::length_delimiter_len(size_usize) as u64)
 }

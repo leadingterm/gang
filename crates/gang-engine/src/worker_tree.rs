@@ -20,7 +20,7 @@ use prost::Message as _;
 use tonic::{Request, Response, Status};
 
 use crate::cache_limit;
-use crate::reapi_cas::{BlobPermit, InflightBlobBudget};
+use crate::reapi_cas::{BlobPermit, InflightBlobBudget, directory_entry_bytes, response_space};
 
 /// Maximum depth descended by `ResolveInputTree` (root is depth 0; 32 covers depths `0..=31`).
 pub const MAX_TREE_RESOLVE_DEPTH: usize = 32;
@@ -57,6 +57,7 @@ pub struct WorkerTreeService<C> {
     budget: InflightBlobBudget,
     clock: Arc<dyn Clock>,
     max_response_bytes: u32,
+    data_plane: Option<tokio::runtime::Handle>,
 }
 
 impl<C> Clone for WorkerTreeService<C> {
@@ -66,6 +67,7 @@ impl<C> Clone for WorkerTreeService<C> {
             budget: self.budget.clone(),
             clock: Arc::clone(&self.clock),
             max_response_bytes: self.max_response_bytes,
+            data_plane: self.data_plane.clone(),
         }
     }
 }
@@ -95,7 +97,16 @@ impl<C: ContentStore> WorkerTreeService<C> {
             budget,
             clock,
             max_response_bytes: max_response_bytes.min(MAX_TREE_RESOLVE_BYTES),
+            data_plane: None,
         }
+    }
+
+    /// Runs `ResolveInputTree` traversals on `handle` (the data-plane runtime) instead of the
+    /// listener's executor thread.
+    #[must_use]
+    pub fn with_data_plane(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.data_plane = Some(handle);
+        self
     }
 
     /// Wraps this service in a tonic [`WorkerCacheServiceServer`].
@@ -175,7 +186,7 @@ impl<C: ContentStore> WorkerTreeService<C> {
                 state.truncated = true;
                 continue;
             };
-            let Some(permit) = self.try_reserve(raw_len) else {
+            let Some(permit) = self.try_reserve_dir(raw_len, state.total_permit.is_none()) else {
                 state.truncated = true;
                 break;
             };
@@ -189,18 +200,36 @@ impl<C: ContentStore> WorkerTreeService<C> {
                 continue;
             }
 
-            let base_maps =
-                self.load_base_maps(&base_digests, single_dir_max, deadline, &mut state);
+            let base_maps = self.load_base_maps(
+                base_digests.as_slice(),
+                single_dir_max,
+                deadline,
+                &mut state,
+            );
+            if self.clock.monotonic() >= deadline {
+                state.truncated = true;
+                break;
+            }
             state.enqueue_children(children, depth + 1, &base_maps);
         }
 
-        Ok((
-            proto::ResolveInputTreeResponse {
-                directories: state.directories,
-                truncated: state.truncated,
-            },
-            state.total_permit,
-        ))
+        let response = proto::ResolveInputTreeResponse {
+            directories: state.directories,
+            truncated: state.truncated,
+        };
+        if let Some(permit) = state.total_permit.as_mut() {
+            permit.shrink(response_space(response.encoded_len() as u64));
+        }
+        Ok((response, state.total_permit))
+    }
+
+    fn try_reserve_dir(&self, raw_len: u64, first: bool) -> Option<BlobPermit> {
+        let entry_bytes = directory_entry_bytes(raw_len);
+        // Match CasService: reserve both the decoded response and the encoded gRPC frame.
+        // On the first directory, also reserve `response_space(2)` for `truncated = true` plus
+        // the 5-byte gRPC frame header so the total stays >= response_space(encoded_len).
+        let framing = if first { response_space(2) } else { 0 };
+        self.try_reserve(entry_bytes.saturating_mul(2).saturating_add(framing))
     }
 
     fn try_reserve(&self, bytes: u64) -> Option<BlobPermit> {
@@ -227,7 +256,7 @@ impl<C: ContentStore> WorkerTreeService<C> {
                 continue;
             }
             state.base_lookups += 1;
-            let Some(raw) = self.store.cached_blob(&base_digest) else {
+            let Some(raw) = self.store.peek_cached_blob(&base_digest) else {
                 continue;
             };
             if u64::try_from(raw.len()).unwrap_or(u64::MAX) != base_digest.size() {
@@ -242,8 +271,35 @@ impl<C: ContentStore> WorkerTreeService<C> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BaseSet {
+    entries: [Digest; MAX_TREE_RESOLVE_BASE_ROOTS],
+    len: u8,
+}
+
+impl BaseSet {
+    const fn empty() -> Self {
+        Self {
+            entries: [Digest::EMPTY; MAX_TREE_RESOLVE_BASE_ROOTS],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[Digest] {
+        &self.entries[..usize::from(self.len)]
+    }
+
+    fn push(&mut self, digest: Digest) {
+        let len = usize::from(self.len);
+        if len < MAX_TREE_RESOLVE_BASE_ROOTS && !self.as_slice().contains(&digest) {
+            self.entries[len] = digest;
+            self.len += 1;
+        }
+    }
+}
+
 struct TraverseState {
-    queue: VecDeque<(Digest, usize, Vec<Digest>)>,
+    queue: VecDeque<(Digest, usize, BaseSet)>,
     visited: HashSet<Digest>,
     directories: Vec<Bytes>,
     total_bytes: u64,
@@ -255,7 +311,7 @@ struct TraverseState {
 }
 
 impl TraverseState {
-    fn new(root_digest: Digest, base_roots: Vec<Digest>, max_dirs: usize, max_bytes: u64) -> Self {
+    fn new(root_digest: Digest, base_roots: BaseSet, max_dirs: usize, max_bytes: u64) -> Self {
         let mut visited = HashSet::new();
         visited.insert(root_digest);
         let mut queue = VecDeque::new();
@@ -289,6 +345,7 @@ impl TraverseState {
         next_depth: usize,
         base_maps: &[HashMap<String, Digest>],
     ) {
+        let remaining = self.max_dirs.saturating_sub(self.directories.len());
         for (name, child_digest) in children {
             if child_digest.is_empty() {
                 continue;
@@ -299,14 +356,18 @@ impl TraverseState {
             {
                 continue;
             }
-            if !self.visited.insert(child_digest) {
+            if self.visited.contains(&child_digest) {
                 continue;
             }
-            let mut next_bases = Vec::with_capacity(base_maps.len());
+            if self.queue.len() >= remaining || self.visited.len() >= self.max_dirs {
+                self.truncated = true;
+                return;
+            }
+            self.visited.insert(child_digest);
+            let mut next_bases = BaseSet::empty();
             for base in base_maps {
                 if let Some(&base_child) = base.get(&name)
                     && !base_child.is_empty()
-                    && !next_bases.contains(&base_child)
                 {
                     next_bases.push(base_child);
                 }
@@ -316,13 +377,13 @@ impl TraverseState {
     }
 }
 
-fn parse_base_roots(raw: &[reapi::Digest], root_digest: Digest) -> Result<Vec<Digest>, Status> {
-    let mut bases = Vec::with_capacity(raw.len().min(MAX_TREE_RESOLVE_BASE_ROOTS));
+fn parse_base_roots(raw: &[reapi::Digest], root_digest: Digest) -> Result<BaseSet, Status> {
+    let mut bases = BaseSet::empty();
     for proto in raw.iter().take(MAX_TREE_RESOLVE_BASE_ROOTS) {
         let digest = from_proto(proto).map_err(|error| {
             Status::invalid_argument(format!("invalid base_roots entry: {error}"))
         })?;
-        if !digest.is_empty() && digest != root_digest && !bases.contains(&digest) {
+        if !digest.is_empty() && digest != root_digest {
             bases.push(digest);
         }
     }
@@ -347,7 +408,19 @@ impl<C: ContentStore> WorkerCacheService for WorkerTreeService<C> {
         &self,
         request: Request<proto::ResolveInputTreeRequest>,
     ) -> Result<Response<proto::ResolveInputTreeResponse>, Status> {
-        let (response, permit) = self.resolve(request.get_ref())?;
+        let (response, permit) = match &self.data_plane {
+            Some(handle) => {
+                let svc = self.clone();
+                let req = request.into_inner();
+                handle
+                    .spawn(async move { svc.resolve(&req) })
+                    .await
+                    .map_err(|error| {
+                        Status::internal(format!("tree resolve task failed: {error}"))
+                    })??
+            }
+            None => self.resolve(request.get_ref())?,
+        };
         Ok(cache_limit::charged_unary(response, permit))
     }
 }
@@ -785,6 +858,10 @@ mod tests {
             self.blobs.get(digest).cloned()
         }
 
+        fn peek_cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+            self.cached_blob(digest)
+        }
+
         async fn find_missing(&self, _: &[Digest], _: &mut Vec<Digest>) -> Result<(), PortError> {
             panic!("never called")
         }
@@ -849,5 +926,332 @@ mod tests {
         assert!(empty_resp.directories.is_empty());
         assert!(permit.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn resolve_offloads_to_data_plane_runtime_when_configured() -> TestResult {
+        use parking_lot::Mutex;
+
+        #[derive(Debug)]
+        struct ThreadRecordingStore {
+            blobs: HashMap<Digest, Bytes>,
+            threads: Mutex<Vec<Option<String>>>,
+        }
+
+        impl ContentStore for ThreadRecordingStore {
+            fn small_blob_limit(&self) -> u64 {
+                64 * 1024
+            }
+
+            fn cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+                self.threads
+                    .lock()
+                    .push(std::thread::current().name().map(str::to_owned));
+                self.blobs.get(digest).cloned()
+            }
+
+            async fn find_missing(
+                &self,
+                _: &[Digest],
+                _: &mut Vec<Digest>,
+            ) -> Result<(), PortError> {
+                panic!("never called")
+            }
+
+            async fn read(&self, _: Digest, _: ByteRange) -> Result<Option<BlobStream>, PortError> {
+                panic!("never called")
+            }
+
+            async fn write(&self, _: Digest, _: BlobStream) -> Result<(), PortError> {
+                panic!("never called")
+            }
+
+            fn usage(&self) -> Option<EngineStore> {
+                None
+            }
+        }
+
+        let tmp = MemoryContentStore::new().with_small_blob_limit(64 * 1024);
+        let (root, bytes) = put_dir(&tmp, &[], &[("f", Digest::from_bytes(b"payload"))]);
+        let mut blobs = HashMap::new();
+        blobs.insert(root, bytes);
+        let store = Arc::new(ThreadRecordingStore {
+            blobs,
+            threads: Mutex::new(Vec::new()),
+        });
+
+        let caller_rt = tokio::runtime::Builder::new_current_thread()
+            .thread_name("test-control")
+            .enable_all()
+            .build()?;
+        let data_plane_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-data-plane")
+            .enable_all()
+            .build()?;
+
+        let svc = WorkerTreeService::new(
+            Arc::clone(&store),
+            default_budget(),
+            Arc::new(TestClock::default()),
+            MAX_TREE_RESOLVE_BYTES,
+        )
+        .with_data_plane(data_plane_rt.handle().clone());
+
+        let resp = caller_rt.block_on(svc.resolve_input_tree(Request::new(req(root, &[]))))?;
+        assert_eq!(resp.get_ref().directories.len(), 1);
+        let recorded = store.threads.lock().clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0]
+                .as_deref()
+                .is_some_and(|name| name.starts_with("test-data-plane")),
+            "expected resolve on data-plane thread, got {recorded:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retain_payload_holds_response_space_until_body_is_dropped() -> TestResult {
+        use bytes::{BufMut as _, BytesMut};
+        use futures::poll;
+        use http_body_util::BodyExt as _;
+        use std::task::Poll;
+        use tonic::service::Routes;
+        use tower::ServiceExt as _;
+
+        let store = Arc::new(MemoryContentStore::new().with_small_blob_limit(64 * 1024));
+        let (child, _) = put_dir(&store, &[], &[("c", Digest::from_bytes(b"child-payload"))]);
+        let (root, _) = put_dir(&store, &[("child", child)], &[]);
+        let budget = default_budget();
+        let svc = make_service(store, budget.clone(), Arc::new(TestClock::default()));
+        let router = Routes::new(svc.into_server())
+            .into_axum_router()
+            .layer(axum::middleware::from_fn(cache_limit::retain_payload));
+
+        let request = req(root, &[]);
+        let len = u32::try_from(request.encoded_len())?;
+        let mut framed = BytesMut::new();
+        framed.put_u8(0);
+        framed.put_u32(len);
+        request.encode(&mut framed)?;
+        let http_req =
+            http::Request::post("/leadingterm.gang.worker.v1.WorkerCacheService/ResolveInputTree")
+                .header(http::header::CONTENT_TYPE, "application/grpc")
+                .body(axum::body::Body::from(framed.freeze()))?;
+
+        let mut response = router.oneshot(http_req).await?;
+        let reserved_before_poll = budget.capacity() - budget.available();
+        assert!(
+            reserved_before_poll > 0,
+            "permit must stay held before response body is polled"
+        );
+
+        let mut frame_fut = std::pin::pin!(response.body_mut().frame());
+        let Poll::Ready(Some(Ok(frame))) = poll!(frame_fut.as_mut()) else {
+            panic!("expected gRPC data frame");
+        };
+        let data = frame.into_data().expect("data frame");
+        let encoded_frame_len = data.len() as u64;
+        let decoded = proto::ResolveInputTreeResponse::decode(data.slice(5..))?;
+        assert_eq!(decoded.directories.len(), 2);
+        assert_eq!(
+            reserved_before_poll,
+            response_space(decoded.encoded_len() as u64),
+            "initial permit must equal response_space(encoded_len)"
+        );
+        assert_eq!(
+            budget.capacity() - budget.available(),
+            encoded_frame_len,
+            "permit must shrink to encoded frame size after encoding and stay held"
+        );
+
+        drop(response);
+        assert_eq!(
+            budget.available(),
+            budget.capacity(),
+            "dropping response body must return full budget capacity"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn budget_reserves_double_encoded_plus_framing_per_directory() -> TestResult {
+        let store = Arc::new(MemoryContentStore::new().with_small_blob_limit(64 * 1024));
+        let (root, root_bytes) = put_dir(&store, &[], &[("f", Digest::from_bytes(b"payload"))]);
+        let raw_len = root_bytes.len() as u64;
+        let needed = directory_entry_bytes(raw_len).saturating_mul(2) + response_space(2);
+
+        let tight = InflightBlobBudget::new(
+            NonZeroBytes::new((needed - 1).into()).ok_or("nonzero budget")?,
+        );
+        let svc = make_service(Arc::clone(&store), tight, Arc::new(TestClock::default()));
+        let (resp, permit) = svc.resolve(&req(root, &[]))?;
+        assert!(resp.truncated);
+        assert!(resp.directories.is_empty());
+        assert!(permit.is_none());
+
+        let exact =
+            InflightBlobBudget::new(NonZeroBytes::new(needed.into()).ok_or("nonzero budget")?);
+        let svc = make_service(store, exact, Arc::new(TestClock::default()));
+        let (resp, permit) = svc.resolve(&req(root, &[]))?;
+        assert!(!resp.truncated);
+        assert_eq!(resp.directories.len(), 1);
+        assert_eq!(
+            permit.expect("permit").bytes(),
+            response_space(resp.encoded_len() as u64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn base_roots_peek_neither_meters_lookups_nor_promotes_lru() -> TestResult {
+        use gang_cas::{SmallBlobCache, SmallBlobEvent};
+        use gang_clock::Timestamp;
+        use parking_lot::Mutex;
+
+        #[derive(Debug)]
+        struct SmallCacheStore {
+            cache: SmallBlobCache,
+            now: Timestamp,
+        }
+
+        impl ContentStore for SmallCacheStore {
+            fn small_blob_limit(&self) -> u64 {
+                self.cache.largest_admitted()
+            }
+
+            fn cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+                self.cache.get(digest, self.now)
+            }
+
+            fn peek_cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+                self.cache.peek(digest, self.now)
+            }
+
+            async fn find_missing(
+                &self,
+                _: &[Digest],
+                _: &mut Vec<Digest>,
+            ) -> Result<(), PortError> {
+                panic!("never called")
+            }
+
+            async fn read(&self, _: Digest, _: ByteRange) -> Result<Option<BlobStream>, PortError> {
+                panic!("never called")
+            }
+
+            async fn write(&self, _: Digest, _: BlobStream) -> Result<(), PortError> {
+                panic!("never called")
+            }
+
+            fn usage(&self) -> Option<EngineStore> {
+                None
+            }
+        }
+
+        let tmp = MemoryContentStore::new().with_small_blob_limit(64 * 1024);
+        let (same_child, _) = put_dir(&tmp, &[], &[("s", Digest::from_bytes(b"same"))]);
+        let (base_dir, base_bytes) = put_dir(&tmp, &[("same", same_child)], &[]);
+        let (hot_dir, hot_bytes) = put_dir(&tmp, &[], &[("h", Digest::from_bytes(b"hot"))]);
+        let (root_dir, root_bytes) = put_dir(
+            &tmp,
+            &[("same", same_child)],
+            &[("r", Digest::from_bytes(b"root"))],
+        );
+        let (extra_dir, extra_bytes) = put_dir(&tmp, &[], &[("e", Digest::from_bytes(b"extra"))]);
+
+        // Fit exactly 3 entries: base_dir (oldest), hot_dir, root_dir (newest).
+        let entry_charge = |len: usize| len as u64 + 640;
+        let capacity = entry_charge(base_bytes.len())
+            + entry_charge(hot_bytes.len())
+            + entry_charge(root_bytes.len());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cache = SmallBlobCache::new(capacity, 64 * 1024).observing({
+            let events = Arc::clone(&events);
+            move |event| events.lock().push(event)
+        });
+        let now = Timestamp::from_unix_millis(1);
+        let expiry = Timestamp::from_unix_millis(10);
+        cache.insert(base_dir, &base_bytes, expiry, now);
+        cache.insert(hot_dir, &hot_bytes, expiry, now);
+        cache.insert(root_dir, &root_bytes, expiry, now);
+
+        let store = Arc::new(SmallCacheStore { cache, now });
+        let svc = WorkerTreeService::new(
+            Arc::clone(&store),
+            default_budget(),
+            Arc::new(TestClock::default()),
+            MAX_TREE_RESOLVE_BYTES,
+        );
+        let (resp, _) = svc.resolve(&req(root_dir, &[base_dir]))?;
+        assert!(!resp.truncated);
+        assert_eq!(resp.directories.len(), 1);
+        assert_eq!(
+            *events.lock(),
+            [SmallBlobEvent::Hit],
+            "only the target root lookup may be metered, never the base_roots peek"
+        );
+
+        // Inserting extra_dir must evict base_dir (still LRU) rather than hot_dir.
+        store.cache.insert(extra_dir, &extra_bytes, expiry, now);
+        assert!(
+            store.cache.peek(&base_dir, now).is_none(),
+            "base_dir must stay LRU and be evicted first"
+        );
+        assert!(
+            store.cache.peek(&hot_dir, now).is_some(),
+            "hot_dir must remain cached"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_during_base_lookup_skips_enqueue_children() -> TestResult {
+        let clock = Arc::new(TestClock::default());
+        let tmp = MemoryContentStore::new().with_small_blob_limit(64 * 1024);
+        let (child, child_bytes) = put_dir(&tmp, &[], &[("c", Digest::from_bytes(b"child"))]);
+        let (base, base_bytes) = put_dir(&tmp, &[], &[("b", Digest::from_bytes(b"base"))]);
+        let (root, root_bytes) = put_dir(&tmp, &[("child", child)], &[]);
+        let mut blobs = HashMap::new();
+        blobs.insert(child, child_bytes);
+        blobs.insert(base, base_bytes);
+        blobs.insert(root, root_bytes);
+
+        let store = Arc::new(AdvancingCacheStore {
+            blobs,
+            clock: Arc::clone(&clock),
+            advance_after: 2,
+            lookups: AtomicUsize::new(0),
+        });
+        let svc = WorkerTreeService::new(store, default_budget(), clock, MAX_TREE_RESOLVE_BYTES);
+        let (resp, _) = svc.resolve(&req(root, &[base]))?;
+        assert!(resp.truncated);
+        assert_eq!(resp.directories.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn enqueue_children_caps_queue_and_visited_at_max_dirs() {
+        let store = Arc::new(MemoryContentStore::new().with_small_blob_limit(64 * 1024));
+        let mut children = Vec::new();
+        for i in 0..200 {
+            let (d, _) = put_dir(
+                &store,
+                &[],
+                &[("f", Digest::from_bytes(format!("kid-{i}").as_bytes()))],
+            );
+            children.push((format!("d{i}"), d));
+        }
+        let child_refs: Vec<(&str, Digest)> =
+            children.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        let (root, _) = put_dir(&store, &child_refs, &[]);
+
+        let mut state = TraverseState::new(root, BaseSet::empty(), 8, u64::MAX);
+        state.directories.push(Bytes::new());
+        state.enqueue_children(children, 1, &[]);
+        assert!(state.truncated);
+        assert!(state.queue.len() <= 7);
+        assert!(state.visited.len() <= 8);
     }
 }

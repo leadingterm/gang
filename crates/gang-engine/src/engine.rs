@@ -598,8 +598,14 @@ impl Engine {
         handle.set_worker_admission(spec.worker_admission.clone());
         term_guard.actor_task = Some(actor_task);
 
-        let (public_routes, worker_routes, bytestream_shutdowns) =
-            build_controller_routes(&self.config, spec, &handle, &handoff, connections.api);
+        let (public_routes, worker_routes, bytestream_shutdowns) = build_controller_routes(
+            &self.config,
+            spec,
+            &handle,
+            &handoff,
+            self.data_plane.clone(),
+            connections.api,
+        );
         let store_usage = make_store_usage_fn(&spec.stores);
 
         *self.live.lock() = Some(LiveController {
@@ -1113,6 +1119,7 @@ fn build_controller_routes<
     spec: &EngineControllerSpec<'_, C, A, U>,
     handle: &ControllerHandle,
     handoff: &HandOff,
+    data_plane: Option<tokio::runtime::Handle>,
     api: Api,
 ) -> (
     ScopedRoutes,
@@ -1191,7 +1198,14 @@ fn build_controller_routes<
         CacheAudience::Workers,
     );
     bytestream_shutdowns.push(worker_bs_shutdown);
-    let worker_routes = build_worker_routes(config, spec, handle, &budget, worker_cache_routes);
+    let worker_routes = build_worker_routes(
+        config,
+        spec,
+        handle,
+        &budget,
+        data_plane,
+        worker_cache_routes,
+    );
 
     (
         ScopedRoutes {
@@ -1208,21 +1222,26 @@ fn build_worker_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     spec: &EngineControllerSpec<'_, C, A, U>,
     handle: &ControllerHandle,
     budget: &InflightBlobBudget,
+    data_plane: Option<tokio::runtime::Handle>,
     worker_cache_routes: Routes,
 ) -> ScopedRoutes {
     let limit = config.http2.max_message_size.get().as_usize();
     let store_small_limit = spec.stores.content.small_blob_limit();
     let max_message_bytes = config.http2.max_message_size.get().get();
     let tree_resolve_max = tree_resolve_limit(store_small_limit, max_message_bytes);
-    let worker_tree = WorkerTreeService::new(
+    let mut worker_tree = WorkerTreeService::new(
         Arc::clone(&spec.stores.content),
         budget.clone(),
         Arc::clone(&spec.clock),
         tree_resolve_max,
-    )
-    .into_server()
-    .max_decoding_message_size(limit)
-    .max_encoding_message_size(limit);
+    );
+    if let Some(data_plane) = data_plane {
+        worker_tree = worker_tree.with_data_plane(data_plane);
+    }
+    let worker_tree = worker_tree
+        .into_server()
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit);
     let worker_shared = worker_cache_routes
         .add_service(worker_tree)
         .into_axum_router()
