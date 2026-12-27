@@ -304,6 +304,8 @@ pub enum SessionEvent {
         leader_epoch: Option<u64>,
         /// Largest blob the controller serves from its small-blob cache; zero when it keeps none.
         small_blob_max_bytes: u64,
+        /// Largest `ResolveInputTree` response payload in bytes; zero when unsupported or disabled.
+        tree_resolve_max_bytes: u32,
         /// Outbound sender bound to this session generation.
         outbound: SessionOutbound,
     },
@@ -610,6 +612,7 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
         keepalive_interval,
         leader_epoch,
         small_blob_max_bytes,
+        tree_resolve_max_bytes,
     } = tokio::select! {
         biased;
         revoked = wait_revoked(connected.revoked.as_ref()) => {
@@ -636,6 +639,7 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
             keepalive_interval,
             leader_epoch,
             small_blob_max_bytes,
+            tree_resolve_max_bytes,
             outbound: SessionOutbound::new(out_tx.clone()),
         })
         .await
@@ -831,6 +835,7 @@ struct Handshake {
     keepalive_interval: Duration,
     leader_epoch: Option<u64>,
     small_blob_max_bytes: u64,
+    tree_resolve_max_bytes: u32,
 }
 
 async fn connect_and_register(
@@ -861,6 +866,7 @@ async fn connect_and_register(
         keepalive_interval: keepalive,
         leader_epoch: registered.leader_epoch,
         small_blob_max_bytes: registered.small_blob_max_bytes,
+        tree_resolve_max_bytes: registered.tree_resolve_max_bytes,
     })
 }
 
@@ -1264,6 +1270,7 @@ mod tests {
                 worker_id: worker_id.to_owned(),
                 leader_epoch: None,
                 small_blob_max_bytes: 0,
+                tree_resolve_max_bytes: 0,
                 keepalive_interval: Some(prost_types::Duration {
                     seconds: i64::try_from(keepalive.as_secs()).expect("seconds"),
                     nanos: i32::try_from(keepalive.subsec_nanos()).expect("nanos"),

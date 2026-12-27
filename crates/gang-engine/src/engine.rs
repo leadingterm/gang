@@ -59,6 +59,7 @@ use crate::transport::ListenerBudget;
 use crate::worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerRuntimeSpec};
 use crate::worker_service::{WorkerGrpcService, WorkerServiceConfig};
 use crate::worker_session::{ConnectError, ConnectedChannel, SessionConnector};
+use crate::worker_tree::{WorkerTreeService, tree_resolve_limit};
 
 /// Overlapping worker generations per physical instance (e.g. during certificate renewal).
 const WORKER_GENERATIONS: u64 = 2;
@@ -1190,16 +1191,47 @@ fn build_controller_routes<
         CacheAudience::Workers,
     );
     bytestream_shutdowns.push(worker_bs_shutdown);
+    let worker_routes = build_worker_routes(config, spec, handle, &budget, worker_cache_routes);
+
+    (
+        ScopedRoutes {
+            shared: public_shared,
+            leader: public_leader,
+        },
+        worker_routes,
+        bytestream_shutdowns,
+    )
+}
+
+fn build_worker_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
+    config: &EngineConfig,
+    spec: &EngineControllerSpec<'_, C, A, U>,
+    handle: &ControllerHandle,
+    budget: &InflightBlobBudget,
+    worker_cache_routes: Routes,
+) -> ScopedRoutes {
+    let limit = config.http2.max_message_size.get().as_usize();
+    let store_small_limit = spec.stores.content.small_blob_limit();
+    let max_message_bytes = config.http2.max_message_size.get().get();
+    let tree_resolve_max = tree_resolve_limit(store_small_limit, max_message_bytes);
+    let worker_tree = WorkerTreeService::new(
+        Arc::clone(&spec.stores.content),
+        budget.clone(),
+        Arc::clone(&spec.clock),
+        tree_resolve_max,
+    )
+    .into_server()
+    .max_decoding_message_size(limit)
+    .max_encoding_message_size(limit);
     let worker_shared = worker_cache_routes
+        .add_service(worker_tree)
         .into_axum_router()
         .layer(axum::middleware::from_fn(cache_limit::retain_payload));
     let worker_svc = WorkerGrpcService::with_clock(
         handle.clone(),
         WorkerServiceConfig::from_worker_timeout(NonZeroDuration::from(config.worker_timeout))
-            .with_small_blob_max_bytes(relayable_blob_limit(
-                spec.stores.content.small_blob_limit(),
-                config.http2.max_message_size.get().get(),
-            )),
+            .with_small_blob_max_bytes(relayable_blob_limit(store_small_limit, max_message_bytes))
+            .with_tree_resolve_max_bytes(tree_resolve_max),
         Arc::clone(&spec.clock),
     )
     .into_server()
@@ -1209,17 +1241,10 @@ fn build_controller_routes<
         .add_service(worker_svc)
         .into_axum_router();
 
-    (
-        ScopedRoutes {
-            shared: public_shared,
-            leader: public_leader,
-        },
-        ScopedRoutes {
-            shared: worker_shared,
-            leader: worker_leader,
-        },
-        bytestream_shutdowns,
-    )
+    ScopedRoutes {
+        shared: worker_shared,
+        leader: worker_leader,
+    }
 }
 
 /// The largest blob a worker may be told to read through this controller: one `BatchReadBlobs`

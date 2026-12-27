@@ -71,6 +71,7 @@ struct ContentFaults {
 #[derive(Debug, Default)]
 struct ContentState {
     blobs: RwLock<HashMap<Digest, Bytes>>,
+    small_cache: RwLock<HashMap<Digest, Bytes>>,
     usage: Mutex<Option<EngineStore>>,
     faults: Mutex<ContentFaults>,
     small_blob_limit: AtomicU64,
@@ -127,6 +128,16 @@ impl MemoryContentStore {
     pub fn with_small_blob_limit(self, limit: u64) -> Self {
         self.state.small_blob_limit.store(limit, Ordering::Relaxed);
         self
+    }
+
+    /// Stores `bytes` under `digest` in the store's simulated in-memory small-blob cache.
+    pub fn cache_blob(&self, digest: Digest, bytes: impl Into<Bytes>) {
+        self.state.small_cache.write().insert(digest, bytes.into());
+    }
+
+    /// Removes `digest` from the store's simulated in-memory small-blob cache.
+    pub fn evict_cached(&self, digest: &Digest) {
+        self.state.small_cache.write().remove(digest);
     }
 
     /// Makes every read of `digests` wait until the returned [`ReadHold`] is released or dropped,
@@ -307,6 +318,10 @@ impl ReadHold {
 impl ContentStore for MemoryContentStore {
     fn small_blob_limit(&self) -> u64 {
         self.state.small_blob_limit.load(Ordering::Relaxed)
+    }
+
+    fn cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+        self.state.small_cache.read().get(digest).cloned()
     }
 
     async fn find_missing(

@@ -79,6 +79,9 @@ pub struct WorkerServiceConfig {
     /// Largest blob this controller serves from its small-blob cache, advertised in
     /// `ControllerMessage::Registered`; zero when it keeps none.
     pub small_blob_max_bytes: u64,
+    /// Largest `ResolveInputTree` response payload in bytes this controller serves from its
+    /// small-blob cache; zero when unsupported or disabled.
+    pub tree_resolve_max_bytes: u32,
 }
 
 impl Default for WorkerServiceConfig {
@@ -87,6 +90,7 @@ impl Default for WorkerServiceConfig {
             keepalive_interval: DEFAULT_WORKER_KEEPALIVE_INTERVAL,
             registration_timeout: DEFAULT_REGISTRATION_TIMEOUT,
             small_blob_max_bytes: 0,
+            tree_resolve_max_bytes: 0,
         }
     }
 }
@@ -105,6 +109,7 @@ impl WorkerServiceConfig {
             keepalive_interval,
             registration_timeout: worker_timeout,
             small_blob_max_bytes: 0,
+            tree_resolve_max_bytes: 0,
         }
     }
 
@@ -112,6 +117,14 @@ impl WorkerServiceConfig {
     #[must_use]
     pub const fn with_small_blob_max_bytes(mut self, bytes: u64) -> Self {
         self.small_blob_max_bytes = bytes;
+        self
+    }
+
+    /// Advertises the largest `ResolveInputTree` response payload the controller serves from its
+    /// small-blob cache.
+    #[must_use]
+    pub const fn with_tree_resolve_max_bytes(mut self, bytes: u32) -> Self {
+        self.tree_resolve_max_bytes = bytes;
         self
     }
 }
@@ -386,6 +399,7 @@ impl WorkerService for WorkerGrpcService {
                 keepalive_interval: Some(duration_to_proto(self.config.keepalive_interval.get())),
                 leader_epoch: registered.leader_epoch,
                 small_blob_max_bytes: self.config.small_blob_max_bytes,
+                tree_resolve_max_bytes: self.config.tree_resolve_max_bytes,
             })),
         };
 
@@ -2713,6 +2727,7 @@ mod tests {
             keepalive_interval: NonZeroDuration::from_secs(3),
             registration_timeout: NonZeroDuration::from_secs(5),
             small_blob_max_bytes: 0,
+            tree_resolve_max_bytes: 0,
         };
         let (addr, server_task) =
             spawn_worker_server(WorkerGrpcService::new(controller.clone(), svc_config)).await?;
@@ -2774,13 +2789,16 @@ mod tests {
             LearnedSlot::empty(),
             crate::actor::test_runtime(),
         );
-        let config = WorkerServiceConfig::default().with_small_blob_max_bytes(4096);
+        let config = WorkerServiceConfig::default()
+            .with_small_blob_max_bytes(4096)
+            .with_tree_resolve_max_bytes(1024 * 1024);
         let (addr, server_task) =
             spawn_worker_server(WorkerGrpcService::new(controller.clone(), config)).await?;
         let mut worker = LiveSessionClient::spawn(addr, session_config("inst-small"));
 
         let SessionEvent::Registered {
             small_blob_max_bytes,
+            tree_resolve_max_bytes,
             ..
         } = recv_event(&mut worker.events).await?
         else {
@@ -2788,6 +2806,7 @@ mod tests {
         };
 
         assert_eq!(small_blob_max_bytes, 4096);
+        assert_eq!(tree_resolve_max_bytes, 1024 * 1024);
         worker.stop_and_join().await?;
         controller.shutdown().await?;
         actor_task.await?;
@@ -3189,6 +3208,7 @@ mod tests {
             keepalive_interval: NonZeroDuration::from_secs(5),
             registration_timeout: NonZeroDuration::from_secs(2),
             small_blob_max_bytes: 0,
+            tree_resolve_max_bytes: 0,
         };
         let svc_clock = Arc::clone(&test_clock);
         let dyn_clock: Arc<dyn Clock> = svc_clock;

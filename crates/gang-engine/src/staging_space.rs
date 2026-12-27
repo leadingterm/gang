@@ -82,6 +82,7 @@ async fn probe(budget: u64, resident: bool) -> TestResult {
         None,
         &DirectoryCache::new(NonZeroBytes::mib(1)),
         None,
+        None,
         &StageConfig::default(),
         &blocking,
     )

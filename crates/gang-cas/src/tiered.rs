@@ -286,6 +286,12 @@ impl<F, S> Tiered<F, S> {
         &self.inner.slow
     }
 
+    /// Returns the controller relay handle when direct-store small-blob relaying is enabled.
+    #[must_use]
+    pub fn relay(&self) -> Option<&Arc<Relay>> {
+        self.inner.relay.as_ref()
+    }
+
     /// Opens an attempt-local read tally while retaining the worker's shared cache and flights.
     #[must_use]
     pub fn track_reads(&self) -> Self {
@@ -385,6 +391,23 @@ impl<F, S> Tiered<F, S> {
             let mut stats = reads.stats.lock();
             stats.remote_blobs += 1;
             stats.remote_bytes += bytes;
+        }
+    }
+
+    /// Accounts for `dir_count` input directories (totaling `dir_bytes`) accepted from a single
+    /// `ResolveInputTree` RPC that took `elapsed`.
+    pub fn record_tree_resolve(&self, dir_count: usize, dir_bytes: u64, elapsed: Duration) {
+        if dir_count == 0 {
+            return;
+        }
+        if let Some(reads) = &self.reads {
+            let count = u64::try_from(dir_count).unwrap_or(u64::MAX);
+            let mut stats = reads.stats.lock();
+            stats.relayed_blobs += count;
+            stats.relayed_bytes += dir_bytes;
+            stats.dir_relayed += count;
+            stats.tree_levels += 1;
+            stats.tree_wait += elapsed;
         }
     }
 

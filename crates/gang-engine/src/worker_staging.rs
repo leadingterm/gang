@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use gang_cas::{
-    BlobMode, CacheKey, CasPin, DiskCas, DownloadWindow, FetchOutcome, OwnedInput, ReadSource,
-    Tiered, TreeCache, TreeLease,
+    BlobMode, CacheKey, CasPin, DiskCas, DownloadWindow, FetchOutcome, MAX_TREE_RESOLVE_BYTES,
+    MAX_TREE_RESOLVE_DIRECTORIES, OwnedInput, ReadSource, Tiered, TreeCache, TreeLease,
 };
 use gang_config::WorkerConfig;
 #[cfg(target_os = "linux")]
@@ -312,6 +312,78 @@ struct DirectoryCacheInner {
     lru: BTreeSet<(u64, Digest)>,
 }
 
+/// Maximum number of `base_roots` sent on `ResolveInputTreeRequest`.
+const MAX_BASE_ROOTS: usize = 4;
+
+/// Maximum per-`(target, mnemonic)` entries tracked by [`RecentRoots`].
+const MAX_RECENT_KEYED_ROOTS: usize = 256;
+
+#[derive(Debug, Default)]
+struct RecentRootsInner {
+    by_key: HashMap<(String, String), Digest>,
+    key_order: VecDeque<(String, String)>,
+    global: VecDeque<Digest>,
+}
+
+/// Bounded ring/map of recently resolved `input_root_digest`s on a worker, used as `base_roots`
+/// hints for `ResolveInputTree` lockstep Merkle-diff pruning.
+#[derive(Debug, Clone, Default)]
+pub struct RecentRoots {
+    inner: Arc<Mutex<RecentRootsInner>>,
+}
+
+impl RecentRoots {
+    /// Returns up to four deduplicated recent input root digests (excluding `exclude`), preferring
+    /// the last root resolved for `(target, mnemonic)` followed by the most recent global roots.
+    #[must_use]
+    pub fn bases_for(&self, target: &str, mnemonic: &str, exclude: Digest) -> Vec<Digest> {
+        let inner = self.inner.lock();
+        let mut bases = Vec::with_capacity(MAX_BASE_ROOTS);
+        if (!target.is_empty() || !mnemonic.is_empty())
+            && let Some(&keyed) = inner.by_key.get(&(target.to_owned(), mnemonic.to_owned()))
+            && !keyed.is_empty()
+            && keyed != exclude
+        {
+            bases.push(keyed);
+        }
+        for &digest in &inner.global {
+            if bases.len() >= MAX_BASE_ROOTS {
+                break;
+            }
+            if !digest.is_empty() && digest != exclude && !bases.contains(&digest) {
+                bases.push(digest);
+            }
+        }
+        bases
+    }
+
+    /// Records a successfully resolved `root` for `(target, mnemonic)`.
+    pub fn record(&self, target: &str, mnemonic: &str, root: Digest) {
+        if root.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        if !target.is_empty() || !mnemonic.is_empty() {
+            let key = (target.to_owned(), mnemonic.to_owned());
+            if let Some(existing) = inner.by_key.get_mut(&key) {
+                *existing = root;
+            } else {
+                if inner.key_order.len() >= MAX_RECENT_KEYED_ROOTS
+                    && let Some(evicted) = inner.key_order.pop_front()
+                {
+                    inner.by_key.remove(&evicted);
+                }
+                inner.by_key.insert(key.clone(), root);
+                inner.key_order.push_back(key);
+            }
+        }
+        inner.global.retain(|existing| *existing != root);
+        inner.global.push_front(root);
+        // Keep one extra entry so excluding the most recent global root still leaves four bases.
+        inner.global.truncate(MAX_BASE_ROOTS + 1);
+    }
+}
+
 /// Byte-bounded thread-safe LRU cache for decoded REAPI `Directory` messages.
 #[derive(Debug, Clone)]
 pub struct DirectoryCache {
@@ -522,6 +594,7 @@ where
         tree_cache,
         dir_cache,
         remote_tree,
+        None,
         config,
         None,
         true,
@@ -541,6 +614,7 @@ pub(crate) async fn stage_attempt_in_worker<F, S>(
     tree_cache: Option<&TreeCache>,
     dir_cache: &DirectoryCache,
     remote_tree: Option<&RemoteTreeSource>,
+    recent_roots: Option<&RecentRoots>,
     config: &StageConfig,
     blocking: &BlockingScope,
 ) -> Result<StagedAttempt, StagingError>
@@ -555,6 +629,7 @@ where
         tree_cache,
         dir_cache,
         remote_tree,
+        recent_roots,
         config,
         Some(blocking),
         false,
@@ -572,6 +647,7 @@ async fn stage_attempt_with_scope<F, S>(
     tree_cache: Option<&TreeCache>,
     dir_cache: &DirectoryCache,
     remote_tree: Option<&RemoteTreeSource>,
+    recent_roots: Option<&RecentRoots>,
     config: &StageConfig,
     blocking: Option<&BlockingScope>,
     cleanup_dir_on_drop: bool,
@@ -590,7 +666,7 @@ where
         directories: dir_map,
         root: root_digest,
         inventory,
-    } = preflight_attempt(assign, tiered, dir_cache, remote_tree, config).await?;
+    } = preflight_attempt(assign, tiered, dir_cache, remote_tree, recent_roots, config).await?;
 
     match stage_attempt_inventory(
         attempt_id,
@@ -633,6 +709,7 @@ pub(crate) async fn preflight_attempt<F, S>(
     tiered: &Tiered<F, S>,
     dir_cache: &DirectoryCache,
     remote_tree: Option<&RemoteTreeSource>,
+    recent_roots: Option<&RecentRoots>,
     config: &StageConfig,
 ) -> Result<AttemptInputs, StagingError>
 where
@@ -646,14 +723,29 @@ where
     let cwd_rel = validate_relative_path(&command.working_directory, true)?;
     let output_paths_rel = collect_and_validate_outputs(&command, &cwd_rel)?;
 
+    let root_hint = action
+        .input_root_digest
+        .as_ref()
+        .and_then(|proto| from_proto(proto).ok())
+        .unwrap_or(Digest::EMPTY);
+    let base_roots = recent_roots
+        .filter(|_| !root_hint.is_empty())
+        .map(|roots| roots.bases_for(&assign.target, &assign.mnemonic, root_hint))
+        .unwrap_or_default();
+
     let (dir_map, root_digest) = resolve_input_tree(
         action.input_root_digest.as_ref(),
         tiered,
         dir_cache,
         remote_tree,
+        &base_roots,
         config.download_concurrency,
     )
     .await?;
+
+    if let Some(roots) = recent_roots {
+        roots.record(&assign.target, &assign.mnemonic, root_digest);
+    }
 
     let inventory = build_inventory(root_digest, &dir_map, config.max_input_tree_nodes.get())?;
 
@@ -678,6 +770,7 @@ pub(crate) async fn stage_lazy_in_worker<F, S, K>(
     tiered: &Tiered<F, S>,
     dir_cache: &DirectoryCache,
     remote_tree: Option<&RemoteTreeSource>,
+    recent_roots: Option<&RecentRoots>,
     config: &StageConfig,
     blocking: &BlockingScope,
     leases: AttemptLeases,
@@ -700,7 +793,7 @@ where
         root,
         inventory,
         ..
-    } = preflight_attempt(assign, tiered, dir_cache, remote_tree, config).await?;
+    } = preflight_attempt(assign, tiered, dir_cache, remote_tree, recent_roots, config).await?;
     let mount_settings =
         MountSettings::new(vfs, config.max_input_tree_nodes, leases.caller_tasks());
     let authorized = inventory
@@ -1208,6 +1301,7 @@ async fn resolve_input_tree<F, S>(
     tiered: &Tiered<F, S>,
     dir_cache: &DirectoryCache,
     remote_tree: Option<&RemoteTreeSource>,
+    base_roots: &[Digest],
     concurrency: NonZeroUsize,
 ) -> Result<(HashMap<Digest, reapi::Directory>, Digest), StagingError>
 where
@@ -1228,13 +1322,25 @@ where
         return Ok((dir_map, Digest::EMPTY));
     }
 
-    if !dir_cache.contains(&root_digest)
-        && let Some(remote) = remote_tree
-    {
-        fetch_tree_via_grpc(remote, root_digest, dir_cache, &mut dir_map, |bytes| {
-            tiered.record_remote_directory(bytes);
-        })
-        .await?;
+    if !dir_cache.contains(&root_digest) {
+        if let Some(remote) = remote_tree {
+            fetch_tree_via_grpc(remote, root_digest, dir_cache, &mut dir_map, |bytes| {
+                tiered.record_remote_directory(bytes);
+            })
+            .await?;
+        } else if let Some(relay) = tiered.relay()
+            && relay.tree_limit() > 0
+        {
+            prefetch_tree_via_relay(
+                relay,
+                root_digest,
+                base_roots,
+                tiered,
+                dir_cache,
+                &mut dir_map,
+            )
+            .await;
+        }
     }
 
     let mut frontier = vec![root_digest];
@@ -1292,6 +1398,74 @@ where
         dir_map.retain(|digest, _| queued.contains(digest));
     }
     Ok((dir_map, root_digest))
+}
+
+async fn prefetch_tree_via_relay<F, S>(
+    relay: &Arc<gang_cas::Relay>,
+    root_digest: Digest,
+    base_roots: &[Digest],
+    tiered: &Tiered<F, S>,
+    dir_cache: &DirectoryCache,
+    dir_map: &mut HashMap<Digest, reapi::Directory>,
+) where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    let max_dirs = u32::try_from(MAX_TREE_RESOLVE_DIRECTORIES).unwrap_or(u32::MAX);
+    let max_bytes = relay.tree_limit().min(MAX_TREE_RESOLVE_BYTES);
+    let Some(outcome) = relay
+        .resolve_input_tree(root_digest, base_roots, max_dirs, max_bytes)
+        .await
+    else {
+        return;
+    };
+
+    // Index valid blobs by computed SHA-256 first, then accept only those reachable from
+    // `root_digest`. Corrupt bytes (whose digest diverges) and unrelated blobs are ignored.
+    let mut candidates: HashMap<Digest, (reapi::Directory, u64)> =
+        HashMap::with_capacity(outcome.directories.len());
+    for raw in outcome.directories {
+        let digest = Digest::from_bytes(&raw);
+        if digest.is_empty() {
+            continue;
+        }
+        let size = digest.size();
+        let Ok(dir) = reapi::Directory::decode(raw) else {
+            tracing::debug!(%digest, "ignoring malformed Directory from ResolveInputTree");
+            continue;
+        };
+        candidates.entry(digest).or_insert((dir, size));
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    if candidates.contains_key(&root_digest) {
+        visited.insert(root_digest);
+        queue.push_back(root_digest);
+    }
+    let mut accepted_count = 0_usize;
+    let mut accepted_bytes = 0_u64;
+    while let Some(digest) = queue.pop_front() {
+        let Some((dir, size)) = candidates.remove(&digest) else {
+            continue;
+        };
+        for child in &dir.directories {
+            if let Some(child_proto) = child.digest.as_ref()
+                && let Ok(child_digest) = from_proto(child_proto)
+                && !child_digest.is_empty()
+                && candidates.contains_key(&child_digest)
+                && visited.insert(child_digest)
+            {
+                queue.push_back(child_digest);
+            }
+        }
+        dir_cache.insert(digest, Arc::new(dir.clone()));
+        dir_map.insert(digest, dir);
+        accepted_count += 1;
+        accepted_bytes = accepted_bytes.saturating_add(size);
+    }
+
+    tiered.record_tree_resolve(accepted_count, accepted_bytes, outcome.elapsed);
 }
 
 async fn fetch_directory_level<F, S>(
@@ -2244,11 +2418,16 @@ mod tests {
     use prost::Message as _;
     use tempfile::TempDir;
 
-    use gang_cas::ScratchLedger;
+    use gang_cas::{MAX_TREE_RESOLVE_BYTES, ScratchLedger};
+    use parking_lot::Mutex;
+    use std::io;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::watch;
+    use tonic::transport::Channel;
 
     use super::{
-        BlockingScope, DirectoryCache, StageConfig, StagedAttempt, StagingError, stage_attempt,
-        stage_attempt_with_scope,
+        BlockingScope, DirectoryCache, RecentRoots, StageConfig, StagedAttempt, StagingError,
+        resolve_input_tree, stage_attempt, stage_attempt_with_scope,
     };
     use crate::cas_fixture::CasFixture;
 
@@ -3072,6 +3251,7 @@ mod tests {
             None,
             &dir_cache,
             None,
+            None,
             &simple_config(1),
             None,
             true,
@@ -3278,7 +3458,7 @@ mod tests {
                 let clock = TestClock::default();
                 let deadline = clock.wall() + Duration::from_secs(5);
                 let lazy = super::stage_lazy_in_worker(
-                    &assign, &lazy_root, &missing_entrypoint, &tiered, &directories, None,
+                    &assign, &lazy_root, &missing_entrypoint, &tiered, &directories, None, None,
                     &config, &BlockingScope::new(), transfers.admit().unwrap(), &vfs,
                     clock, deadline, &mut None,
                 ).await;
@@ -4524,8 +4704,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_joins_blocking_materialization_before_dir_exists()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::future::Future as _;
-        use std::task::Poll;
+        use std::{future::Future as _, task::Poll};
 
         struct ReleaseLatch {
             done: parking_lot::Mutex<bool>,
@@ -4567,13 +4746,12 @@ mod tests {
             arguments: vec!["/bin/true".to_owned()],
             ..Default::default()
         };
-        let cmd_digest = store_proto(&slow, &cmd);
+        let (attempt_id, cmd_digest) = (AttemptId::generate()?, store_proto(&slow, &cmd));
         let action = reapi::Action {
             command_digest: Some(to_proto(&cmd_digest)?),
             input_root_digest: Some(to_proto(&root)?),
             ..Default::default()
         };
-        let attempt_id = AttemptId::generate()?;
         let assign = make_assign(
             attempt_id.as_str(),
             store_proto(&slow, &action),
@@ -4595,14 +4773,14 @@ mod tests {
             latch_hook.wait();
         });
 
-        let blocking = BlockingScope::new();
-        let stage_cfg = simple_config(64);
+        let (blocking, stage_cfg) = (BlockingScope::new(), simple_config(64));
         let staging_future = stage_attempt_with_scope(
             &assign,
             &work_root,
             &tiered,
             None,
             &dir_cache,
+            None,
             None,
             &stage_cfg,
             Some(&blocking),
@@ -4675,14 +4853,14 @@ mod tests {
         )?;
 
         let work_root = tmp.path().join("work");
-        let blocking = BlockingScope::new();
-        let stage_cfg = simple_config(64);
+        let (blocking, stage_cfg) = (BlockingScope::new(), simple_config(64));
         let staged = stage_attempt_with_scope(
             &assign,
             &work_root,
             &tiered,
             None,
             &dir_cache,
+            None,
             None,
             &stage_cfg,
             Some(&blocking),
@@ -4708,6 +4886,7 @@ mod tests {
             &tiered,
             None,
             &dir_cache,
+            None,
             None,
             &stage_cfg,
             Some(&cancelled),
@@ -4798,6 +4977,7 @@ mod tests {
             &tiered,
             None,
             &dir_cache,
+            None,
             None,
             &simple_config(64),
             None,
@@ -4946,6 +5126,364 @@ mod tests {
         assert!(large_cache.get(&root_digest).is_some());
 
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn recent_roots_prefers_target_mnemonic_dedups_and_caps_at_four() {
+        let roots = RecentRoots::default();
+        let d1 = Digest::from_bytes(b"r1");
+        let d2 = Digest::from_bytes(b"r2");
+        let d3 = Digest::from_bytes(b"r3");
+        let d4 = Digest::from_bytes(b"r4");
+        let d5 = Digest::from_bytes(b"r5");
+        let d6 = Digest::from_bytes(b"r6");
+
+        roots.record("//a:b", "Rustc", d1);
+        roots.record("//c:d", "Cpp", d2);
+        roots.record("//e:f", "Cpp", d3);
+        roots.record("//g:h", "Cpp", d4);
+        roots.record("//i:j", "Cpp", d5);
+
+        let bases = roots.bases_for("//a:b", "Rustc", d6);
+        assert_eq!(bases, vec![d1, d5, d4, d3]);
+
+        // Excluding the keyed root omits it and keeps global order deduplicated.
+        let bases_excl = roots.bases_for("//a:b", "Rustc", d1);
+        assert_eq!(bases_excl, vec![d5, d4, d3, d2]);
+    }
+
+    #[derive(Clone, Debug)]
+    struct TestTreeServer {
+        inner: crate::worker_tree::WorkerTreeService<MemoryContentStore>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        mode: Arc<Mutex<TreeServerMode>>,
+        released: watch::Sender<bool>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TreeServerMode {
+        Normal,
+        Fail,
+        Hold,
+        Corrupt,
+    }
+
+    #[tonic::async_trait]
+    impl worker_proto::worker_cache_service_server::WorkerCacheService for TestTreeServer {
+        async fn resolve_input_tree(
+            &self,
+            request: tonic::Request<worker_proto::ResolveInputTreeRequest>,
+        ) -> Result<tonic::Response<worker_proto::ResolveInputTreeResponse>, tonic::Status>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mode = *self.mode.lock();
+            match mode {
+                TreeServerMode::Fail => return Err(tonic::Status::unavailable("boom")),
+                TreeServerMode::Hold => {
+                    let mut rx = self.released.subscribe();
+                    let _ = rx.wait_for(|v| *v).await;
+                }
+                TreeServerMode::Normal | TreeServerMode::Corrupt => {}
+            }
+            let mut resp = self.inner.resolve_input_tree(request).await?;
+            if mode == TreeServerMode::Corrupt {
+                let mut corrupted = Vec::new();
+                for blob in &resp.get_ref().directories {
+                    let mut bytes = blob.to_vec();
+                    if let Some(first) = bytes.first_mut() {
+                        *first ^= 0xff;
+                    }
+                    corrupted.push(bytes::Bytes::from(bytes));
+                }
+                resp.get_mut().directories = corrupted;
+            }
+            Ok(resp)
+        }
+    }
+
+    async fn spawn_tree_server(
+        store: Arc<MemoryContentStore>,
+        clock: Arc<dyn gang_clock::Clock>,
+    ) -> TestResult<(Channel, TestTreeServer, tokio::task::JoinHandle<()>)> {
+        use tokio::net::TcpListener;
+        use tonic::transport::{Endpoint, Server};
+
+        let svc = TestTreeServer {
+            inner: crate::worker_tree::WorkerTreeService::new(
+                store,
+                crate::reapi_cas::InflightBlobBudget::new(NonZeroBytes::mib(4)),
+                clock,
+                MAX_TREE_RESOLVE_BYTES,
+            ),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mode: Arc::new(Mutex::new(TreeServerMode::Normal)),
+            released: watch::channel(false).0,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let incoming = futures::stream::unfold(listener, |l| async move {
+            let (sock, _) = l.accept().await.ok()?;
+            Some((Ok::<_, io::Error>(sock), l))
+        });
+        let server_svc = svc.clone();
+        let task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    worker_proto::worker_cache_service_server::WorkerCacheServiceServer::new(
+                        server_svc,
+                    ),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let channel = Endpoint::from_shared(format!("http://{addr}"))?
+            .connect()
+            .await?;
+        Ok((channel, svc, task))
+    }
+
+    fn build_spine(
+        store: &MemoryContentStore,
+        siblings: &[(&str, Digest)],
+        leaf_payload: &[u8],
+    ) -> TestResult<(Digest, Vec<Digest>)> {
+        let file = Digest::from_bytes(leaf_payload);
+        store.plant(file, leaf_payload.to_vec());
+        let leaf = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "leaf.rs".to_owned(),
+                digest: Some(to_proto(&file)?),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let leaf_bytes = bytes::Bytes::from(leaf.encode_to_vec());
+        let mut cur = Digest::from_bytes(&leaf_bytes);
+        store.plant(cur, leaf_bytes.clone());
+        store.cache_blob(cur, leaf_bytes);
+        let mut spine = vec![cur];
+        for level in 0..7 {
+            let mut dirs: Vec<reapi::DirectoryNode> = siblings
+                .iter()
+                .map(|(n, d)| reapi::DirectoryNode {
+                    name: (*n).to_owned(),
+                    digest: Some(to_proto(d).expect("valid digest")),
+                })
+                .collect();
+            dirs.push(reapi::DirectoryNode {
+                name: format!("d{level}"),
+                digest: Some(to_proto(&cur)?),
+            });
+            let parent = reapi::Directory {
+                directories: dirs,
+                ..Default::default()
+            };
+            let bytes = bytes::Bytes::from(parent.encode_to_vec());
+            cur = Digest::from_bytes(&bytes);
+            store.plant(cur, bytes.clone());
+            store.cache_blob(cur, bytes);
+            spine.push(cur);
+        }
+        Ok((cur, spine))
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_fetches_8_level_dirty_spine_in_one_level() -> TestResult {
+        let tmp = TempDir::new()?;
+        let store = Arc::new(MemoryContentStore::new().with_small_blob_limit(64 * 1024));
+        let clock = Arc::new(gang_clock::TestClock::default());
+
+        let sib_leaf = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "s.rs".to_owned(),
+                digest: Some(to_proto(&Digest::from_bytes(b"sib"))?),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sib_bytes = bytes::Bytes::from(sib_leaf.encode_to_vec());
+        let sib_digest = Digest::from_bytes(&sib_bytes);
+        store.plant(sib_digest, sib_bytes.clone());
+        store.cache_blob(sib_digest, sib_bytes);
+
+        let (base_root, _base_spine) = build_spine(&store, &[("sib", sib_digest)], b"v1")?;
+        let (new_root, _new_spine) = build_spine(&store, &[("sib", sib_digest)], b"v2")?;
+
+        let (channel, server, server_task) =
+            spawn_tree_server(Arc::clone(&store), clock.clone()).await?;
+        let relay = Arc::new(gang_cas::Relay::new(String::new(), clock.clone()));
+        relay.set_channel(Some(channel));
+        relay.adopt_tree_limit(MAX_TREE_RESOLVE_BYTES);
+
+        let disk = open_test_cas(tmp.path(), 1024 * 1024).await?;
+        let tiered = Tiered::with_clock(disk, (*store).clone(), Some(relay), clock).track_reads();
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
+        dir_cache.insert(sib_digest, Arc::new(sib_leaf));
+
+        let root_proto = to_proto(&new_root)?;
+        let (dir_map, got_root) = resolve_input_tree(
+            Some(&root_proto),
+            &tiered,
+            &dir_cache,
+            None,
+            &[base_root],
+            NonZeroUsize::new(4).expect("nonzero"),
+        )
+        .await?;
+
+        assert_eq!(got_root, new_root);
+        assert_eq!(dir_map.len(), 9, "8 dirty spine dirs + 1 cached sibling");
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.read_calls(), 0, "zero store reads for directories");
+        let stats = tiered.read_stats();
+        assert_eq!(
+            stats.tree_levels, 1,
+            "8-level dirty spine resolved in 1 RTT"
+        );
+        assert_eq!(stats.dir_relayed, 8);
+        assert_eq!(
+            stats.dir_cache_hits, 1,
+            "unchanged sibling served from dir_cache"
+        );
+        assert_eq!(stats.dir_s3, 0);
+        assert_eq!(stats.relayed_blobs, 8);
+        assert!(stats.relayed_bytes > 0);
+
+        server_task.abort();
+        Ok(())
+    }
+
+    async fn resolve_with_relay(
+        cas_dir: &Path,
+        store: &MemoryContentStore,
+        relay: Arc<gang_cas::Relay>,
+        clock: Arc<gang_clock::TestClock>,
+        root: &reapi::Digest,
+    ) -> TestResult<(HashMap<Digest, reapi::Directory>, gang_cas::ReadStats)> {
+        let disk = open_test_cas(cas_dir, 1024 * 1024).await?;
+        let tiered = Tiered::with_clock(disk, store.clone(), Some(relay), clock).track_reads();
+        let cache = DirectoryCache::new(NonZeroBytes::mib(1));
+        let (dirs, _) = resolve_input_tree(
+            Some(root),
+            &tiered,
+            &cache,
+            None,
+            &[],
+            NonZeroUsize::new(4).expect("nonzero"),
+        )
+        .await?;
+        Ok((dirs, tiered.read_stats()))
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_falls_back_on_partial_and_disabled() -> TestResult {
+        let tmp = TempDir::new()?;
+        let store = Arc::new(MemoryContentStore::new().with_small_blob_limit(64 * 1024));
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (root, spine) = build_spine(&store, &[], b"payload")?;
+        let (channel, server, server_task) =
+            spawn_tree_server(Arc::clone(&store), clock.clone()).await?;
+        let root_proto = to_proto(&root)?;
+
+        // Partial (truncated): evict depths below top 3 from small-blob cache.
+        for d in spine.iter().take(5) {
+            store.evict_cached(d);
+        }
+        let relay = Arc::new(gang_cas::Relay::new(String::new(), clock.clone()));
+        relay.set_channel(Some(channel));
+        relay.adopt_tree_limit(MAX_TREE_RESOLVE_BYTES);
+        let (dirs, stats) = resolve_with_relay(
+            &tmp.path().join("partial"),
+            &store,
+            relay.clone(),
+            clock.clone(),
+            &root_proto,
+        )
+        .await?;
+        assert_eq!(dirs.len(), 8);
+        assert_eq!(stats.dir_relayed, 3, "top 3 served by ResolveInputTree");
+        assert_eq!(stats.dir_s3, 5, "remaining 5 fetched via Tiered");
+        assert_eq!(stats.tree_levels, 6, "1 RPC + 5 BFS levels");
+
+        // Disabled (tree_resolve_max_bytes == 0, v0.4.18 controller): 0 RPCs sent.
+        let calls_before = server.calls.load(Ordering::SeqCst);
+        relay.adopt_tree_limit(0);
+        let (dirs, stats) = resolve_with_relay(
+            &tmp.path().join("disabled"),
+            &store,
+            relay,
+            clock,
+            &root_proto,
+        )
+        .await?;
+        assert_eq!(dirs.len(), 8);
+        assert_eq!(server.calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(stats.tree_levels, 8);
+
+        server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_input_tree_falls_back_on_error_corrupt_and_hedge() -> TestResult {
+        let tmp = TempDir::new()?;
+        let store = Arc::new(MemoryContentStore::new().with_small_blob_limit(64 * 1024));
+        let clock = Arc::new(gang_clock::TestClock::default());
+        let (root, _spine) = build_spine(&store, &[], b"payload")?;
+        let (channel, server, server_task) =
+            spawn_tree_server(Arc::clone(&store), clock.clone()).await?;
+        let root_proto = to_proto(&root)?;
+        let relay = Arc::new(gang_cas::Relay::new(String::new(), clock.clone()));
+        relay.set_channel(Some(channel));
+        relay.adopt_tree_limit(MAX_TREE_RESOLVE_BYTES);
+
+        // RPC error fallback.
+        *server.mode.lock() = TreeServerMode::Fail;
+        let (dirs, stats) = resolve_with_relay(
+            &tmp.path().join("error"),
+            &store,
+            relay.clone(),
+            clock.clone(),
+            &root_proto,
+        )
+        .await?;
+        assert_eq!(dirs.len(), 8);
+        assert_eq!((stats.dir_relayed, stats.dir_s3), (0, 8));
+
+        // Corrupt bytes (fail-closed SHA-256 verification).
+        *server.mode.lock() = TreeServerMode::Corrupt;
+        let (dirs, stats) = resolve_with_relay(
+            &tmp.path().join("corrupt"),
+            &store,
+            relay.clone(),
+            clock.clone(),
+            &root_proto,
+        )
+        .await?;
+        assert_eq!(dirs.len(), 8);
+        assert_eq!((stats.dir_relayed, stats.dir_s3), (0, 8));
+
+        // Hedged timeout fallback.
+        server.released.send_replace(false);
+        *server.mode.lock() = TreeServerMode::Hold;
+        let calls_before = server.calls.load(Ordering::SeqCst);
+        let hedge_path = tmp.path().join("hedge");
+        let resolve_fut =
+            resolve_with_relay(&hedge_path, &store, relay, clock.clone(), &root_proto);
+        let advance = async {
+            while server.calls.load(Ordering::SeqCst) == calls_before {
+                tokio::task::yield_now().await;
+            }
+            clock.advance(gang_cas::RELAY_HEDGE_DELAY);
+        };
+        let (res, ()) = tokio::join!(resolve_fut, advance);
+        let (dirs, stats) = res?;
+        assert_eq!(dirs.len(), 8);
+        assert_eq!((stats.dir_relayed, stats.dir_s3), (0, 8));
+        server.released.send_replace(true);
+
+        server_task.abort();
         Ok(())
     }
 }
