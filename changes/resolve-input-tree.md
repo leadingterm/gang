@@ -5,4 +5,4 @@
 
 ### Upgrade notes
 
-- `Registered.tree_resolve_max_bytes` (worker protocol field 5, `uint32`) and `WorkerCacheService/ResolveInputTree` are additive and mixed-version safe. A v0.4.18 worker ignores `tree_resolve_max_bytes` from a v0.4.19 controller and never calls `ResolveInputTree`; a v0.4.19 worker sees `tree_resolve_max_bytes == 0` from a v0.4.18 controller, skips `ResolveInputTree`, and runs existing BFS + Relay.
+- `Registered.tree_resolve_max_bytes` (worker protocol field 5, `uint32`) and `WorkerCacheService/ResolveInputTree` are additive and mixed-version safe. A v0.4.18 worker ignores `tree_resolve_max_bytes` from a v0.4.19 controller and never calls `ResolveInputTree`; a v0.4.19 worker sees `tree_resolve_max_bytes == 0` from a v0.4.18 controller, skips `ResolveInputTree`, and runs existing BFS + Relay. If a v0.4.19 worker's relay channel reaches a v0.4.18 controller follower during a rolling upgrade, `ResolveInputTree` returns `UNIMPLEMENTED` (counted as `result="failed"`) and falls back cleanly to BFS until all controller replicas upgrade.
