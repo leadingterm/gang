@@ -337,14 +337,20 @@ impl<C: ContentStore> Inliner<C> {
             .content
             .read(digest, ByteRange::FULL)
             .await
-            .inspect_err(|error| tracing::debug!(%error, %digest, "inline read failed"))
+            .inspect_err(|error| tracing::warn!(%error, %digest, "inline read failed"))
             .ok()??;
         let bytes = stream
             .collect()
             .await
-            .inspect_err(|error| tracing::debug!(%error, %digest, "inline read failed"))
+            .inspect_err(|error| tracing::warn!(%error, %digest, "inline read failed"))
             .ok()?;
-        (bytes.len() as u64 == digest.size()).then_some(bytes)
+        let expected = digest.size();
+        let actual = bytes.len();
+        if actual as u64 != expected {
+            tracing::warn!(%digest, expected, actual, "inline read size mismatch");
+            return None;
+        }
+        Some(bytes)
     }
 }
 
@@ -746,6 +752,7 @@ mod tests {
 
         assert!(got.output_files[0].contents.is_empty());
         assert_eq!(got.output_files[0].digest, stored.output_files[0].digest);
+        assert_eq!(rig.results(), [Series::new("unreadable", "counter", 1)]);
         Ok(())
     }
 
@@ -763,6 +770,13 @@ mod tests {
 
         assert!(got.output_files[0].contents.is_empty());
         assert_eq!(got.stdout_raw, Bytes::from_static(b"standard output"));
+        assert_eq!(
+            rig.results(),
+            [
+                Series::new("filled", "counter", 2),
+                Series::new("unreadable", "counter", 1),
+            ]
+        );
         Ok(())
     }
 
