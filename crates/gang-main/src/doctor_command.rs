@@ -62,6 +62,7 @@ pub(crate) fn diagnose(
     let mut stream = Stream::new(out);
     let report = runtime::block_on(async {
         let shutdown = gang_os::shutdown_signal().map_err(MainError::Signals)?;
+        let workspace = workspace_from_owned_rc(&owned_rc);
         let doctor = Doctor::new(
             bazel,
             &probe,
@@ -71,6 +72,7 @@ pub(crate) fn diagnose(
             options,
             owned_rc,
         )
+        .with_workspace(workspace)
         .with_refresh_failure(refresh_failure);
         let mut observe = |event: Event<'_>| stream.observe(event);
         let diagnosis = doctor.diagnose_with(&mut observe);
@@ -93,6 +95,18 @@ fn doctor_directory(env: impl Fn(&str) -> Option<OsString>) -> (Option<PathBuf>,
             root.join(gang_client::GANG_DIR).join(gang_client::GANG_RC)
         });
     (directory, owned_rc)
+}
+
+/// Recovers the workspace root from its owned `<workspace>/.gang/bazelrc` path.
+fn workspace_from_owned_rc(owned_rc: &std::path::Path) -> Option<PathBuf> {
+    let gang_dir = owned_rc.parent()?;
+    if owned_rc.file_name()? != gang_client::GANG_RC
+        || gang_dir.file_name()? != gang_client::GANG_DIR
+    {
+        return None;
+    }
+    let root = gang_dir.parent()?;
+    (!root.as_os_str().is_empty()).then(|| root.to_path_buf())
 }
 
 /// The exit code of a run: success only when a report exists and no check failed. An
@@ -305,6 +319,15 @@ mod tests {
             owned,
             workspace.path().join(".gang").join("bazelrc"),
             "doctor must use BUILD_WORKING_DIRECTORY for the owned rc"
+        );
+        assert_eq!(
+            workspace_from_owned_rc(&owned),
+            Some(workspace.path().to_path_buf())
+        );
+        assert_eq!(workspace_from_owned_rc(std::path::Path::new("")), None);
+        assert_eq!(
+            workspace_from_owned_rc(std::path::Path::new(".gang/bazelrc")),
+            None
         );
     }
 

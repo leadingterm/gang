@@ -1,7 +1,8 @@
 //! The `gang doctor` run: asks the server, Bazel, and the credential helper what they see, and
 //! turns the answers into a [`Report`] through the pure checks of [`crate::doctor_checks`].
 
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use gang_clock::Clock;
 use gang_tls::ServerTrust;
@@ -55,6 +56,7 @@ pub struct Doctor<'a, B, S, K> {
     trust: ServerTrust<'a>,
     options: &'a ClientOptions,
     owned_rc: PathBuf,
+    workspace: Option<PathBuf>,
     refresh_failure: Result<Option<RefreshFailure>, String>,
 }
 
@@ -78,8 +80,16 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
             trust,
             options,
             owned_rc,
+            workspace: None,
             refresh_failure: Ok(None),
         }
+    }
+
+    /// Sets the workspace root used to expand `%workspace%` in `--credential_helper` paths.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: Option<PathBuf>) -> Self {
+        self.workspace = workspace;
+        self
     }
 
     /// Reports the background token refresh as the client directory holds it: the failure of
@@ -246,10 +256,27 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
         let Some(helper) = helper_for(&gang, options) else {
             return needs_helper();
         };
+        let helper = expand_helper(helper, self.workspace.as_deref());
         observe(Event::Started(Check::Credentials));
-        let outcome = self.probe.credential(helper, &info.remote_cache).await;
-        credentials(&gang, helper, &outcome)
+        let outcome = self.probe.credential(&helper, &info.remote_cache).await;
+        credentials(&gang, &helper, &outcome)
     }
+}
+
+/// Expands a leading `%workspace%` token in a Bazel `--credential_helper` path when the
+/// workspace root is known.
+fn expand_helper<'a>(helper: &'a str, workspace: Option<&Path>) -> Cow<'a, str> {
+    let Some(workspace) = workspace else {
+        return Cow::Borrowed(helper);
+    };
+    if helper == "%workspace%" {
+        return Cow::Owned(workspace.to_string_lossy().into_owned());
+    }
+    if let Some(rest) = helper.strip_prefix("%workspace%/") {
+        let joined = workspace.join(rest.trim_start_matches('/'));
+        return Cow::Owned(joined.to_string_lossy().into_owned());
+    }
+    Cow::Borrowed(helper)
 }
 
 /// Hands `finding` to `observe` and keeps it for the report.
@@ -592,6 +619,75 @@ mod tests {
 
         assert_eq!(probe.calls(), vec!["/opt/gang/bin/helper".to_owned()]);
         assert_eq!(finding(&report, Check::Credentials).status, Status::Ok);
+    }
+
+    #[tokio::test]
+    async fn credential_probe_expands_workspace_token_in_helper() {
+        let clock = TestClock::new(now());
+        let server = server();
+        let options = ClientOptions::default();
+        let workspace = PathBuf::from("/repo");
+
+        let bazel = FakeBazel {
+            options: Some(options_with_helper(
+                "%workspace%/tools/gang-credential-helper.sh",
+            )),
+        };
+        let probe = healthy_server(Some(now()));
+        let report = Doctor::new(
+            &bazel,
+            &probe,
+            &clock,
+            &server,
+            ServerTrust::System,
+            &options,
+            PathBuf::new(),
+        )
+        .with_workspace(Some(workspace.clone()))
+        .diagnose()
+        .await;
+        assert_eq!(
+            probe.calls(),
+            vec!["/repo/tools/gang-credential-helper.sh".to_owned()]
+        );
+        let row = finding(&report, Check::Credentials);
+        assert_eq!(row.status, Status::Ok);
+        assert!(
+            row.summary
+                .contains("/repo/tools/gang-credential-helper.sh"),
+            "{}",
+            row.summary
+        );
+
+        let probe_none = healthy_server(Some(now()));
+        let _ = Doctor::new(
+            &bazel,
+            &probe_none,
+            &clock,
+            &server,
+            ServerTrust::System,
+            &options,
+            PathBuf::new(),
+        )
+        .diagnose()
+        .await;
+        assert_eq!(
+            probe_none.calls(),
+            vec!["%workspace%/tools/gang-credential-helper.sh".to_owned()]
+        );
+
+        assert_eq!(
+            expand_helper("%workspace%", Some(&workspace)),
+            Cow::Borrowed("/repo")
+        );
+        assert_eq!(
+            expand_helper("%workspace%foo", Some(&workspace)),
+            Cow::Borrowed("%workspace%foo")
+        );
+        assert_eq!(
+            expand_helper("/opt/gang/bin/helper", Some(&workspace)),
+            Cow::Borrowed("/opt/gang/bin/helper")
+        );
     }
 
     #[tokio::test]
