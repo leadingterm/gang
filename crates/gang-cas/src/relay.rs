@@ -13,6 +13,7 @@
 //! closes the connection when that limit is reached. The read keeps its slot until the controller
 //! answers, so a stalled controller fills the slots and the worker stops asking it.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -22,12 +23,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gang_clock::{Clock, Tick};
+use gang_reapi::build::bazel::remote::execution::v2 as reapi;
 use gang_reapi::leadingterm::gang::worker::v1 as worker_proto;
 use gang_reapi::leadingterm::gang::worker::v1::worker_cache_service_client::WorkerCacheServiceClient;
-use gang_reapi::to_proto;
+use gang_reapi::{from_proto, to_proto};
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError};
 use gang_types::Digest;
 use parking_lot::Mutex;
+use prost::Message as _;
 use tonic::transport::Channel;
 
 use crate::codec::Compression;
@@ -100,18 +103,18 @@ impl RelayResult {
 }
 
 type Observer = Arc<dyn Fn(RelayResult, Duration) + Send + Sync>;
-type TreeObserver = Arc<dyn Fn(TreeResolveResult, Duration) + Send + Sync>;
+type TreeObserver = Arc<dyn Fn(TreeResolveResult) + Send + Sync>;
 
 /// What became of a `ResolveInputTree` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeResolveResult {
-    /// The controller answered with a non-truncated tree.
+    /// The controller answered with a non-truncated, valid tree.
     Served,
-    /// The controller answered with at least one directory and `truncated = true`.
+    /// The controller answered with at least one valid reachable directory and `truncated = true`.
     Partial,
     /// The controller answered with zero directories.
     Empty,
-    /// The controller refused, failed, or timed out.
+    /// The controller refused, failed, timed out, or returned invalid/unreachable blobs.
     Failed,
     /// The controller did not answer within [`RELAY_HEDGE_DELAY`]; the worker fell back to BFS
     /// without resetting the HTTP/2 stream.
@@ -132,14 +135,15 @@ impl TreeResolveResult {
     }
 }
 
-/// Answer returned by [`Relay::resolve_input_tree`] when the controller replies before the hedge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result returned by [`Relay::resolve_input_tree`] whenever an RPC was attempted.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TreeResolveOutcome {
-    /// Raw serialized REAPI `Directory` blobs returned by the controller (verify SHA-256 before use).
-    pub directories: Vec<Bytes>,
-    /// True when traversal stopped early on the controller.
+    /// Verified, decoded REAPI `Directory` entries reachable from the requested `root`.
+    /// Empty when overtaken, errored, empty, or when zero valid reachable directories were returned.
+    pub directories: Vec<(Digest, reapi::Directory)>,
+    /// True when traversal stopped early on the controller or fell back without completing.
     pub truncated: bool,
-    /// Time waited for the controller's answer.
+    /// Time waited for the controller's answer (or until [`RELAY_HEDGE_DELAY`] fired).
     pub elapsed: Duration,
 }
 
@@ -206,11 +210,11 @@ impl Relay {
     }
 
     /// Calls `observer` once for every `ResolveInputTree` call attempted, with what became of it
-    /// and how long the worker waited before accepting it or falling back to BFS.
+    /// after SHA-256, protobuf decode, and reachability verification.
     #[must_use]
     pub fn observing_tree(
         mut self,
-        observer: impl Fn(TreeResolveResult, Duration) + Send + Sync + 'static,
+        observer: impl Fn(TreeResolveResult) + Send + Sync + 'static,
     ) -> Self {
         self.tree_observer = Some(Arc::new(observer));
         self
@@ -349,9 +353,9 @@ impl Relay {
         }
     }
 
-    fn observe_tree(&self, result: TreeResolveResult, elapsed: Duration) {
+    fn observe_tree(&self, result: TreeResolveResult) {
         if let Some(observer) = &self.tree_observer {
-            observer(result, elapsed);
+            observer(result);
         }
     }
 
@@ -374,10 +378,13 @@ impl Relay {
 
     /// Issues a single cache-only `ResolveInputTree` RPC hedged at [`RELAY_HEDGE_DELAY`].
     ///
-    /// Returns `None` if unsupported, unconfigured, saturated, errored, or overtaken by the hedge
-    /// delay so the caller immediately proceeds with level-by-level BFS. An overtaken RPC is NOT
-    /// cancelled so its HTTP/2 stream is never reset against the controller's rapid-reset limit;
-    /// it keeps its slot until the controller answers or [`RELAY_ABANDON_AFTER`].
+    /// Returns `None` only when no RPC was attempted (unsupported, unconfigured, empty root, or
+    /// saturated). Otherwise verifies SHA-256, protobuf decoding, and `root` reachability before
+    /// reporting [`TreeResolveResult`] to the observer and returns `Some(outcome)` carrying any
+    /// accepted directories plus `elapsed` so the caller can account for wait time even on fallback.
+    /// An overtaken RPC is NOT cancelled so its HTTP/2 stream is never reset against the
+    /// controller's rapid-reset limit; it keeps its slot until the controller answers or
+    /// [`RELAY_ABANDON_AFTER`].
     pub async fn resolve_input_tree(
         self: &Arc<Self>,
         root: Digest,
@@ -438,28 +445,31 @@ impl Relay {
         let elapsed = self.clock.monotonic().saturating_duration_since(started);
         match outcome {
             Some(Ok(response)) => {
-                let result = if response.directories.is_empty() {
-                    TreeResolveResult::Empty
-                } else if response.truncated {
-                    TreeResolveResult::Partial
-                } else {
-                    TreeResolveResult::Served
-                };
-                self.observe_tree(result, elapsed);
+                let (directories, result) =
+                    verify_tree_response(root, response.directories, response.truncated);
+                self.observe_tree(result);
                 Some(TreeResolveOutcome {
-                    directories: response.directories,
+                    directories,
                     truncated: response.truncated,
                     elapsed,
                 })
             }
             Some(Err(status)) => {
                 tracing::debug!(%root, %status, "ResolveInputTree failed");
-                self.observe_tree(TreeResolveResult::Failed, elapsed);
-                None
+                self.observe_tree(TreeResolveResult::Failed);
+                Some(TreeResolveOutcome {
+                    directories: Vec::new(),
+                    truncated: true,
+                    elapsed,
+                })
             }
             None => {
-                self.observe_tree(TreeResolveResult::Overtaken, elapsed);
-                None
+                self.observe_tree(TreeResolveResult::Overtaken);
+                Some(TreeResolveOutcome {
+                    directories: Vec::new(),
+                    truncated: true,
+                    elapsed,
+                })
             }
         }
     }
@@ -547,6 +557,66 @@ impl Drop for TreeSlot {
         self.relay.in_flight.fetch_sub(1, Ordering::AcqRel);
         self.relay.tree_in_flight.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Indexes returned directory blobs by computed SHA-256, rejects malformed or empty blobs,
+/// keeps only those reachable from `root`, and classifies the outcome for `observe_tree`.
+fn verify_tree_response(
+    root: Digest,
+    raw_dirs: Vec<Bytes>,
+    truncated: bool,
+) -> (Vec<(Digest, reapi::Directory)>, TreeResolveResult) {
+    if raw_dirs.is_empty() {
+        return (Vec::new(), TreeResolveResult::Empty);
+    }
+    let mut candidates: HashMap<Digest, reapi::Directory> = HashMap::with_capacity(raw_dirs.len());
+    let mut any_invalid = false;
+    for raw in raw_dirs {
+        let digest = Digest::from_bytes(&raw);
+        if digest.is_empty() {
+            any_invalid = true;
+            continue;
+        }
+        let Ok(dir) = reapi::Directory::decode(raw) else {
+            tracing::debug!(%digest, "ignoring malformed Directory from ResolveInputTree");
+            any_invalid = true;
+            continue;
+        };
+        candidates.entry(digest).or_insert(dir);
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    if candidates.contains_key(&root) {
+        visited.insert(root);
+        queue.push_back(root);
+    }
+    let mut accepted = Vec::with_capacity(candidates.len());
+    while let Some(digest) = queue.pop_front() {
+        let Some(dir) = candidates.remove(&digest) else {
+            continue;
+        };
+        for child in &dir.directories {
+            if let Some(child_proto) = child.digest.as_ref()
+                && let Ok(child_digest) = from_proto(child_proto)
+                && !child_digest.is_empty()
+                && candidates.contains_key(&child_digest)
+                && visited.insert(child_digest)
+            {
+                queue.push_back(child_digest);
+            }
+        }
+        accepted.push((digest, dir));
+    }
+
+    let result = if any_invalid || accepted.is_empty() {
+        TreeResolveResult::Failed
+    } else if truncated {
+        TreeResolveResult::Partial
+    } else {
+        TreeResolveResult::Served
+    };
+    (accepted, result)
 }
 
 #[cfg(test)]
@@ -1219,7 +1289,7 @@ mod tests {
         let results = Arc::new(Mutex::new(Vec::new()));
         let relay = Arc::new(Relay::new(String::new(), clock.clone()).observing_tree({
             let results = Arc::clone(&results);
-            move |result, _elapsed| results.lock().push(result)
+            move |result| results.lock().push(result)
         }));
         let mut controller = StalledController::start().await?;
         relay.set_channel(Some(controller.channel()));
@@ -1245,7 +1315,13 @@ mod tests {
         let (answer, hedge_res) =
             tokio::time::timeout(HANG_GUARD, async { tokio::join!(call, hedge) }).await?;
         hedge_res?;
-        assert!(answer.is_none(), "overtaken RPC falls back to BFS");
+        let outcome = answer.expect("overtaken RPC reports waited time");
+        assert!(
+            outcome.directories.is_empty(),
+            "overtaken RPC falls back to BFS"
+        );
+        assert!(outcome.truncated);
+        assert!(outcome.elapsed >= RELAY_HEDGE_DELAY);
         assert_eq!(*results.lock(), [TreeResolveResult::Overtaken]);
         assert_eq!(
             controller.ended(),

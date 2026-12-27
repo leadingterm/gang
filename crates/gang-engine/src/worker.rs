@@ -309,12 +309,12 @@ fn small_reads(meter: &Meter) -> impl Fn(RelayResult, Duration) + Send + Sync + 
 
 /// Reports `ResolveInputTree` attempts on `gang.worker.relay.tree_resolves` by `result`:
 /// `served`, `partial`, `empty`, `failed`, or `overtaken`.
-fn tree_resolves(meter: &Meter) -> impl Fn(TreeResolveResult, Duration) + Send + Sync + 'static {
+fn tree_resolves(meter: &Meter) -> impl Fn(TreeResolveResult) + Send + Sync + 'static {
     let calls = meter
         .u64_counter("gang.worker.relay.tree_resolves")
         .with_description("ResolveInputTree calls attempted by the worker, by outcome.")
         .build();
-    move |result, _elapsed| {
+    move |result| {
         calls.add(1, &[KeyValue::new("result", result.name())]);
     }
 }
