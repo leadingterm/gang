@@ -324,6 +324,10 @@ impl ContentStore for MemoryContentStore {
         self.state.small_cache.read().get(digest).cloned()
     }
 
+    fn peek_cached_blob(&self, digest: &Digest) -> Option<Bytes> {
+        self.state.small_cache.read().get(digest).cloned()
+    }
+
     async fn find_missing(
         &self,
         digests: &[Digest],

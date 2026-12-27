@@ -149,6 +149,22 @@ impl SmallBlobCache {
         found
     }
 
+    /// Returns a fresh entry without reporting a lookup or updating its recency. An entry past its
+    /// expiry is removed, as [`Self::get`] would.
+    pub fn peek(&self, digest: &Digest, now: Timestamp) -> Option<Bytes> {
+        let mut state = self.state.lock();
+        match state.entries.peek(digest) {
+            Some((bytes, expiry)) if now < *expiry => Some(bytes.clone()),
+            Some(_) => {
+                if let Some((bytes, _)) = state.entries.pop(digest) {
+                    state.bytes -= bytes.len() as u64 + NODE_OVERHEAD_BYTES;
+                }
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Whether a fresh entry is held, for a caller that wants to know and not to read: it is no
     /// lookup, so it is not reported to the observer, copies nothing and leaves the entry's
     /// recency alone. An entry past its expiry is removed, as [`Self::get`] would.
@@ -315,6 +331,47 @@ mod tests {
             cache.resident_bytes(),
             ENTRY_OVERHEAD_BYTES + 2 + INDEX_OVERHEAD_BYTES,
             "the expired entry was released, the index charge stays"
+        );
+    }
+
+    #[test]
+    fn peeking_returns_fresh_bytes_without_lookup_or_lru_promotion() {
+        let (cache, events) = observed(2 * (ENTRY_OVERHEAD_BYTES + 2), 3);
+        let now = Timestamp::from_unix_millis(1);
+        let expiry = Timestamp::from_unix_millis(2);
+        let (a, b, c) = (
+            Digest::from_bytes(b"aa"),
+            Digest::from_bytes(b"bb"),
+            Digest::from_bytes(b"cc"),
+        );
+        cache.insert(a, b"aa", expiry, now);
+        cache.insert(b, b"bb", expiry, now);
+
+        assert_eq!(cache.peek(&a, now), Some(Bytes::from_static(b"aa")));
+        assert_eq!(cache.peek(&c, now), None);
+        assert!(
+            events.lock().is_empty(),
+            "peeking must not report lookup events"
+        );
+
+        cache.insert(c, b"cc", expiry, now);
+        assert_eq!(
+            cache.peek(&a, now),
+            None,
+            "peeking `a` must not promote it ahead of `b`"
+        );
+        assert_eq!(cache.peek(&b, now), Some(Bytes::from_static(b"bb")));
+
+        assert_eq!(cache.peek(&b, expiry), None, "past its expiry");
+        assert_eq!(
+            cache.resident_bytes(),
+            ENTRY_OVERHEAD_BYTES + 2 + INDEX_OVERHEAD_BYTES,
+            "expired entry released while index charge stays"
+        );
+        assert_eq!(
+            *events.lock(),
+            [SmallBlobEvent::Evicted],
+            "only eviction from inserting `c` was observed"
         );
     }
 
